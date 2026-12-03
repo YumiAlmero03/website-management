@@ -1229,3 +1229,28 @@ erDiagram
     social_profiles ||--o{ publication_records : "SET NULL keeps snapshot"
     social_posts ||--o{ publication_records : "SET NULL keeps history"
 ```
+
+## Phase 6 Automation Engine
+
+Revision `20261202_0013` adds `automation_controls`, `automation_rules`,
+`automation_jobs`, and `automation_events` on the existing MySQL schema.
+The singleton control row stores pause and health timestamps. Each site and
+handler has at most one rule. Jobs have a unique idempotency key and a unique
+live key while active. Status, due-time, lease, and history indexes support
+dispatch, recovery, and dashboard queries.
+
+```mermaid
+erDiagram
+    WEBSITES ||--o{ AUTOMATION_RULES : owns
+    AUTOMATION_RULES ||--o{ AUTOMATION_JOBS : schedules
+    WEBSITES ||--o{ AUTOMATION_JOBS : scopes
+    WEBSITES o|--o{ AUTOMATION_EVENTS : scopes
+    AUTOMATION_JOBS o|--o{ AUTOMATION_EVENTS : records
+```
+
+Website and rule relationships preserve active automation history. Events can
+outlive resolved job records under retention. Daily counts are queried from
+actual domain and automation records. Before destructive maintenance, export
+the dedicated database from aaPanel and verify it by restoring it into an
+isolated database. The app's encryption key and private storage should be
+backed up with the existing procedure in [Deployment](DEPLOYMENT.md).

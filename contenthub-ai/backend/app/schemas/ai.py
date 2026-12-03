@@ -296,6 +296,10 @@ class GenerateSocialRequest(BaseModel):
     trigger_type: str = Field(default="manual", max_length=32)
 
 
+class GenerateArticleRequest(BaseModel):
+    provider_id: int | None = Field(default=None, ge=1)
+
+
 class GenerateSocialDestinationsPreview(BaseModel):
     website_id: int
     website_name: str

@@ -1,0 +1,60 @@
+import type {
+  ManualPostingTask,
+  ManualPostingTaskInput,
+  Medium,
+  MediumCategory,
+  MediumInput,
+  MediumLimits,
+  MediumPlatform,
+  MediumPostingTargets,
+} from '~/types/mediums'
+
+type MediumQuery = {
+  category?: MediumCategory
+  search?: string
+  website_id?: number
+  include_archived?: boolean
+  is_active?: boolean
+}
+
+const root = '/api/v1/mediums'
+
+export function useMediumsApi() {
+  const { request } = useApiClient()
+  const path = (id: number) => `${root}/${id}`
+  const manualPath = `${root}/manual-tasks`
+
+  return {
+    list: (query: MediumQuery = {}) => request<{ items: Medium[] }>(root, { query }),
+    platforms: () => request<{ items: MediumPlatform[] }>(`${root}/platforms`),
+    createPlatform: (body: { category: MediumCategory; key: string; name: string; is_active: boolean }) =>
+      request<MediumPlatform>(`${root}/platforms`, { method: 'POST', body }),
+    savePlatform: (id: number, body: { name?: string; is_active?: boolean }) =>
+      request<MediumPlatform>(`${root}/platforms/${id}`, { method: 'PATCH', body }),
+    save: (id: number | null, body: Partial<MediumInput>) =>
+      request<Medium>(id === null ? root : path(id), { method: id === null ? 'POST' : 'PATCH', body }),
+    archive: (id: number) => request<Medium>(`${path(id)}/archive`, { method: 'POST' }),
+    setAssignment: (id: number, websiteId: number, assigned: boolean) =>
+      request<Medium>(`${path(id)}/websites/${websiteId}`, { method: assigned ? 'PUT' : 'DELETE' }),
+    attachSocialProfile: (id: number, websiteId: number, profileId: number | null = null) =>
+      request<Medium>(`${path(id)}/websites/${websiteId}/social-profile`, {
+        method: 'POST',
+        body: { profile_id: profileId },
+      }),
+    targets: (id: number, date?: string, websiteId?: number) =>
+      request<MediumPostingTargets>(`${path(id)}/posting-targets`, { query: { date, website_id: websiteId } }),
+    saveAllocation: (id: number, websiteId: number, body: MediumLimits) =>
+      request<Medium>(`${path(id)}/websites/${websiteId}/allocation`, { method: 'PUT', body: { ...body } }),
+    manualTasks: (query: { website_id?: number; status?: string } = {}, mediumId?: number) =>
+      request<{ items: ManualPostingTask[] }>(mediumId ? `${path(mediumId)}/manual-tasks` : manualPath, { query }),
+    createManualTask: (mediumId: number, body: ManualPostingTaskInput) =>
+      request<ManualPostingTask>(`${path(mediumId)}/manual-tasks`, { method: 'POST', body: { ...body } }),
+    completeManualTask: (taskId: number, publishedUrl: string | null) =>
+      request<ManualPostingTask>(`${manualPath}/${taskId}/complete`, {
+        method: 'POST',
+        body: { published_url: publishedUrl },
+      }),
+    cancelManualTask: (taskId: number) =>
+      request<ManualPostingTask>(`${manualPath}/${taskId}/cancel`, { method: 'POST' }),
+  }
+}

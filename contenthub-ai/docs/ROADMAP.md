@@ -60,14 +60,23 @@ Development proceeds strictly one phase at a time. Each phase ends with validati
 - Ordinary pages do not use the restricted Google Indexing API; only supported Search Console inspection/request workflows are used.
 - A successful inspection verdict plus indexed coverage state is the only condition recorded as confirmed indexed.
 
-## Phase 5 — Editorial Planner & Article Editor
+## Phase 5 — Editorial Planner & Article Editor *(In Progress — Not Ready for Review)*
+- Implemented Search Console analytics/cache, deterministic keyword opportunities and content-gap analysis, Google Trends RSS display, website-scoped editorial settings/topics/weekly and monthly plans, protected APIs, Tiptap editing, SEO checklist validation, revisions, source/link workflows, and export.
+- Implemented persistent Gemini article generation through the existing AI job service and approval-gated WordPress/Blogger background publishing with encrypted credentials, duplicate prevention, permalink capture, and mocked integration tests.
+- Development DB was already at migration `20261128_0012`; no migration was applied during this work. Isolated MySQL migration/CRUD tests validate the schema and the fixed downgrade.
+- Phase 5 remains incomplete: authenticated browser verification, credentialed live Search Console/Gemini checks, remaining richer planner/semantic grouping requirements, Hashnode API-contract verification, and administrator review remain outstanding.
 - Keyword research & Google Search Console / Google Trends RSS integration
 - Content gap analysis, topic clustering, content pillars, weekly/monthly editorial plans
 - Topic-first approval workflow before outline or full article generation
 - Tiptap free/open-source Article Editor with configurable non-blocking SEO guideline warnings, revisions, and Markdown/HTML/JSON export
-- Priority 1 article publishers: WordPress REST API & Blogger API (+ manual fallback)
+- Priority 1 article publishers: WordPress REST API & Blogger API (+ manual fallback); Hashnode is blocked pending official API verification.
 
-## Phase 6 — Automation, Resource Guardian & Analytics
+## Phase 6 — Automation, Resource Guardian & Analytics *(Authorized, in progress)*
+
+The administrator approved Phase 6 while continuing to evaluate Phase 5. The
+initial manual QA results and affected dependencies remain in
+[Deferred Issues](./DEFERRED_ISSUES.md). Phase 6 engine readiness is assessed
+separately from individual integration readiness.
 - MySQL persistent job queue (`publishing_jobs`, `scheduled_tasks`) with transactional claiming, idempotency keys, retries, backoff, heartbeats, stale job recovery, and ambiguous publish verification
 - Separate Python background worker (`backend/workers/`) supervised by Supervisor
 - Active Resource Guardian enforcement via `psutil`

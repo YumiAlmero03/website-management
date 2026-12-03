@@ -46,6 +46,13 @@ class MultiProfileSocialBatchOutput(BaseModel):
     drafts: list[GeneratedProfileDraftItem] = Field(min_length=1)
 
 
+class GeneratedArticleOutput(BaseModel):
+    title: str = Field(min_length=3, max_length=500)
+    seo_title: str = Field(default="", max_length=255)
+    meta_description: str = Field(default="", max_length=500)
+    body_html: str = Field(min_length=100, max_length=500_000)
+
+
 @dataclass(frozen=True)
 class ValidatedAssembledDraft:
     social_profile_id: int

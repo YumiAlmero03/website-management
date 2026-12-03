@@ -1,0 +1,411 @@
+import json
+from types import SimpleNamespace
+
+import pytest
+from cryptography.fernet import Fernet
+from sqlalchemy.exc import SQLAlchemyError
+
+from app.core.exceptions import ConflictError
+from app.models.base import utc_now_naive
+from app.services.ai.exceptions import AiQuotaExhaustedError
+from app.services.ai.generation_service import AiGenerationService
+from app.services.ai.provider import ProviderGenerationResult
+
+
+def _article() -> SimpleNamespace:
+    return SimpleNamespace(
+        id=3,
+        website_id=7,
+        topic_id=9,
+        title="A test article",
+        slug="a-test-article",
+        focus_keyphrase="test topic",
+        secondary_keywords_json=["test keyword"],
+        seo_title="",
+        meta_description="",
+        body_html="",
+        body_markdown="",
+        status="draft",
+        featured_media_id=None,
+    )
+
+
+def _output() -> dict[str, str]:
+    words = " ".join(["article"] * 320)
+    return {
+        "title": "Generated test article",
+        "seo_title": "Generated SEO title",
+        "meta_description": "A generated description for this test article.",
+        "body_html": f"<h1>Test topic</h1><p>{words}</p>",
+    }
+
+
+class _AiRepo:
+    def __init__(self) -> None:
+        self.provider = SimpleNamespace(
+            id=5,
+            provider_type="gemini",
+            is_active=True,
+            generation_enabled=True,
+            selected_model="gemini-test",
+            default_temperature=0.4,
+            max_output_tokens=2048,
+            request_timeout_seconds=45,
+            response_caching_enabled=False,
+        )
+        self.jobs: dict[int, SimpleNamespace] = {}
+        self.logs: list[dict] = []
+        self.next_id = 1
+
+    def get_provider_by_id(self, _provider_id: int):
+        return self.provider
+
+    def list_providers(self):
+        return [self.provider]
+
+    def get_job_by_idempotency_key(self, key: str):
+        return next((job for job in self.jobs.values() if job.idempotency_key == key), None)
+
+    def list_jobs(self, *, website_id=None, page=1, page_size=25, status=None):
+        rows = list(self.jobs.values())
+        if website_id is not None:
+            rows = [job for job in rows if job.website_id == website_id]
+        if status:
+            rows = [job for job in rows if job.status == status]
+        return rows[:page_size], len(rows)
+
+    def create_job(self, data: dict):
+        now = utc_now_naive()
+        job = SimpleNamespace(
+            id=self.next_id,
+            created_at=now,
+            updated_at=now,
+            started_at=None,
+            completed_at=None,
+            next_retry_at=None,
+            worker_id=None,
+            heartbeat_at=None,
+            defer_reason=None,
+            error_code=None,
+            error_message=None,
+            **data,
+        )
+        self.jobs[job.id] = job
+        self.next_id += 1
+        return job
+
+    def get_job_by_id(self, job_id: int, *, for_update: bool = False):
+        return self.jobs.get(job_id)
+
+    def get_latest_article_job(self, website_id: int, article_id: int):
+        return next((
+            job for job in reversed(self.jobs.values())
+            if job.website_id == website_id and job.job_type == "article_generation"
+            and job.job_payload_json["article_id"] == article_id
+        ), None)
+
+    def rollback(self):
+        pass
+
+    def recover_stale_jobs(self, *, stale_minutes: int):
+        return []
+
+    def count_processing_jobs(self):
+        return sum(job.status == "processing" for job in self.jobs.values())
+
+    def claim_job(self, job_id: int, *, worker_id: str):
+        job = self.jobs[job_id]
+        if job.status not in {"queued", "deferred"}:
+            return None
+        job.status = "processing"
+        job.worker_id = worker_id
+        job.attempt_count += 1
+        job.started_at = job.started_at or utc_now_naive()
+        job.heartbeat_at = utc_now_naive()
+        return job
+
+    def update_job(self, job_id: int, data: dict):
+        job = self.jobs[job_id]
+        for key, value in data.items():
+            setattr(job, key, value)
+        job.updated_at = utc_now_naive()
+        return job
+
+    def get_knowledge_profile(self, _website_id: int):
+        return None
+
+    def create_log(self, data: dict, *, commit: bool = True):
+        self.logs.append(data)
+        return SimpleNamespace(**data)
+
+
+class _EditorialRepo:
+    def __init__(self, article: SimpleNamespace) -> None:
+        self.article = article
+        self.topic = SimpleNamespace(
+            id=9,
+            website_id=7,
+            title="Test topic",
+            status="approved",
+            focus_keyphrase="test topic",
+            secondary_keywords_json=["test keyword"],
+            search_intent="informational",
+            content_category="guides",
+            article_type="article",
+            brief_json={"outline": ["Introduction", "Conclusion"]},
+            estimated_word_count=1200,
+        )
+        self.saved_data: dict | None = None
+
+    def get_article(self, _website_id: int, article_id: int, *, for_update: bool = False):
+        return self.article if article_id == self.article.id else None
+
+    def get_topic(self, _website_id: int, topic_id: int):
+        return self.topic if topic_id == self.topic.id else None
+
+    def list_sources(self, _article_id: int):
+        return []
+
+    def list_links(self, _article_id: int):
+        return []
+
+    def get_settings(self, _website_id: int):
+        return None
+
+    def save_article(self, article, data: dict, **_kwargs):
+        self.saved_data = data
+        for key, value in data.items():
+            setattr(article, key, value)
+        return article
+
+
+class _ProviderClient:
+    def __init__(self, ai_repo: _AiRepo, editorial_repo: _EditorialRepo) -> None:
+        self.ai_repo = ai_repo
+        self.editorial_repo = editorial_repo
+        self.response = _output()
+        self.on_generate = None
+        self.calls = 0
+
+    def generate_structured(self, **_kwargs):
+        self.calls += 1
+        if self.on_generate:
+            self.on_generate()
+        return ProviderGenerationResult(
+            raw_text=json.dumps(self.response),
+            model_name="gemini-test",
+            latency_ms=20,
+            measured_input_tokens=100,
+            measured_output_tokens=500,
+            total_measured_tokens=600,
+            raw_usage_available=True,
+        )
+
+
+def _service(*, article: SimpleNamespace | None = None):
+    article = article or _article()
+    ai_repo = _AiRepo()
+    editorial_repo = _EditorialRepo(article)
+    provider_client = _ProviderClient(ai_repo, editorial_repo)
+    website = SimpleNamespace(
+        id=7,
+        name="Example site",
+        domain="example.test",
+        brand_name="Example",
+        brand_description="A test website",
+        target_audience="Readers",
+        target_country="US",
+        primary_language="en",
+        tone="clear",
+        restricted_keywords=[],
+        writing_guidelines="Use plain language.",
+        ai_instructions="Be accurate.",
+    )
+    settings = SimpleNamespace(
+        automation_managed_schedules=False,
+        app_encryption_key=Fernet.generate_key().decode(),
+        app_timezone="UTC",
+        ai_cache_ttl_days=30,
+        ai_job_max_attempts=3,
+        ai_job_stale_timeout_minutes=15,
+        resource_max_concurrent_generation=2,
+        content_max_context_chars=10000,
+    )
+    service = AiGenerationService(
+        settings=settings,
+        ai_repo=ai_repo,
+        website_repo=SimpleNamespace(get_by_id=lambda _website_id: website),
+        category_repo=SimpleNamespace(),
+        content_repo=SimpleNamespace(get_by_id=lambda _content_id: None),
+        social_profile_repo=SimpleNamespace(),
+        social_post_repo=SimpleNamespace(),
+        activity_repo=SimpleNamespace(create=lambda **_kwargs: None),
+        health_service=SimpleNamespace(),
+        settings_service=SimpleNamespace(),
+        provider_client=provider_client,
+        dispatcher=lambda _job_id: None,
+        editorial_repo=editorial_repo,
+    )
+    service._guardian_allows = lambda: (True, "healthy")
+    service._resolve_provider_and_key = lambda _provider_id: (ai_repo.provider, "test-secret")
+    service.quota_manager.ensure_available = lambda *_args, **_kwargs: None
+    return service, ai_repo, editorial_repo, provider_client
+
+
+def _enqueue(service: AiGenerationService):
+    return service.enqueue_article_generation(
+        7,
+        3,
+        provider_id=None,
+        user_id=11,
+        ip_address="127.0.0.1",
+        dispatch=False,
+    )
+
+
+def test_article_generation_uses_background_job_and_keeps_draft_unapproved() -> None:
+    service, ai_repo, editorial_repo, provider = _service()
+    queued = _enqueue(service)
+
+    result = service.execute_job(queued.id)
+
+    assert result.status == "completed"
+    assert result.result_summary["word_count"] >= 300
+    assert editorial_repo.article.body_html.startswith("<h1>")
+    assert editorial_repo.article.body_markdown
+    assert editorial_repo.article.seo_title == "Generated SEO title"
+    assert editorial_repo.article.status == "draft"
+    assert provider.calls == 1
+    assert ai_repo.logs[0]["task_type"] == "article_generation"
+
+
+def test_article_generation_refuses_to_replace_existing_manual_content() -> None:
+    article = _article()
+    article.body_html = "<p>Manually written copy</p>"
+    service, _ai_repo, _editorial_repo, provider = _service(article=article)
+
+    with pytest.raises(ConflictError):
+        _enqueue(service)
+
+    assert article.body_html == "<p>Manually written copy</p>"
+    assert provider.calls == 0
+
+
+def test_article_generation_requires_approved_topic() -> None:
+    service, ai_repo, editorial_repo, provider = _service()
+    editorial_repo.topic.status = "idea"
+
+    with pytest.raises(ConflictError, match="Approve the editorial topic"):
+        _enqueue(service)
+
+    assert ai_repo.jobs == {}
+    assert provider.calls == 0
+
+
+def test_article_generation_is_idempotent_for_the_same_article_snapshot() -> None:
+    service, ai_repo, _editorial_repo, _provider = _service()
+
+    first = _enqueue(service)
+    second = _enqueue(service)
+
+    assert first.id == second.id
+    assert len(ai_repo.jobs) == 1
+
+
+def test_article_generation_defers_before_provider_call_when_quota_is_exhausted() -> None:
+    service, _ai_repo, _editorial_repo, provider = _service()
+    queued = _enqueue(service)
+    service.quota_manager.ensure_available = lambda *_args, **_kwargs: (_ for _ in ()).throw(
+        AiQuotaExhaustedError("Daily quota reached.")
+    )
+
+    result = service.execute_job(queued.id)
+
+    assert result.status == "deferred"
+    assert result.next_retry_at is not None
+    assert provider.calls == 0
+
+
+def test_article_generation_preserves_edits_made_while_provider_is_running() -> None:
+    service, _ai_repo, editorial_repo, provider = _service()
+    queued = _enqueue(service)
+
+    def edit_article() -> None:
+        editorial_repo.article.body_html = "<p>New manual edit</p>"
+        editorial_repo.article.body_markdown = "New manual edit"
+
+    provider.on_generate = edit_article
+    result = service.execute_job(queued.id)
+
+    assert result.status == "failed"
+    assert result.error_code == "ARTICLE_CHANGED"
+    assert editorial_repo.article.body_html == "<p>New manual edit</p>"
+    assert editorial_repo.saved_data is None
+
+
+def test_article_generation_does_not_save_a_response_after_cancellation() -> None:
+    service, ai_repo, editorial_repo, provider = _service()
+    queued = _enqueue(service)
+    provider.on_generate = lambda: setattr(ai_repo.jobs[queued.id], "status", "cancelled")
+
+    result = service.execute_job(queued.id)
+
+    assert result.status == "cancelled"
+    assert editorial_repo.article.body_html == ""
+    assert editorial_repo.saved_data is None
+
+
+
+def test_article_generation_lookup_finds_legacy_progress_and_terminal_jobs() -> None:
+    service, ai_repo, _editorial_repo, _provider = _service()
+    queued = _enqueue(service)
+    for stage in ("processing", "deferred", "failed", "completed", "cancelled"):
+        ai_repo.update_job(queued.id, {
+            "status": stage,
+            "result_summary_json": {"stage": stage, "progress": 25},
+        })
+        latest = service.get_article_generation(7, 3)
+        assert latest is not None
+        assert latest.status == stage
+        assert latest.id == queued.id
+        assert latest.result_summary["article_id"] == 3
+
+
+def test_article_save_failure_sets_job_to_failed(monkeypatch: pytest.MonkeyPatch) -> None:
+    service, _ai_repo, editorial_repo, provider = _service()
+    queued = _enqueue(service)
+
+    def fail_save(*_args, **_kwargs):
+        raise SQLAlchemyError("Database could not save article")
+
+    monkeypatch.setattr(editorial_repo, "save_article", fail_save)
+    result = service.execute_job(queued.id)
+
+    assert provider.calls == 1
+    assert result.status == "failed"
+    assert result.error_code == "ARTICLE_GENERATION_STORAGE_FAILED"
+    assert editorial_repo.article.body_html == ""
+
+
+
+def test_article_generation_uses_gemini_when_localai_is_default() -> None:
+    service, repo, _editorial_repo, _provider = _service()
+    localai = SimpleNamespace(
+        id=9, provider_type="localai", is_active=True, generation_enabled=True
+    )
+    repo.list_providers = lambda: [localai, repo.provider]
+
+    queued = _enqueue(service)
+
+    assert queued.ai_provider_id == repo.provider.id
+
+
+
+def test_legacy_tiptap_empty_paragraph_does_not_block_generation() -> None:
+    article = _article()
+    article.body_html = "<p></p>"
+    service, _repo, _editorial_repo, _provider = _service(article=article)
+
+    queued = _enqueue(service)
+
+    assert service.execute_job(queued.id).status == "completed"

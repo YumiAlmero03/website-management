@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ArrowRight, RefreshCw } from 'lucide-vue-next'
 import type { DashboardSummary } from '~/types/api'
+import type { DailyActivity } from '~/types/automation'
 import { extractErrorMessage, formatDateTime, formatMegabytes } from '~/utils/format'
 
 const { request } = useApiClient()
@@ -12,12 +13,44 @@ const selectedCategoryId = ref<string>('all')
 const loading = ref(true)
 const refreshing = ref(false)
 const errorMessage = ref<string | null>(null)
+const dailyActivity = ref<DailyActivity | null>(null)
+const dailyLoading = ref(true)
+const dailyError = ref('')
+let dashboardVersion = 0
+let dailyVersion = 0
 
 const futureModules = computed(() =>
   (summary.value?.modules || []).filter((m) => m.status !== 'active'),
 )
 
+function dashboardQuery() {
+  const query: Record<string, number> = {}
+  if (selectedCategoryId.value !== 'all') query.category_id = Number(selectedCategoryId.value)
+  if (uiStore.selectedWebsiteId !== null) query.website_id = uiStore.selectedWebsiteId
+  return query
+}
+
+async function loadDailyActivity(query = dashboardQuery()) {
+  const version = ++dailyVersion
+  dailyLoading.value = true
+  dailyActivity.value = null
+  dailyError.value = ''
+  try {
+    const response = await request<DailyActivity>('/api/v1/dashboard/daily-activity', { query })
+    if (version === dailyVersion) dailyActivity.value = response
+  }
+  catch (error) {
+    if (version === dailyVersion) {
+      dailyError.value = extractErrorMessage(error, 'Failed to fetch daily activity.')
+    }
+  }
+  finally {
+    if (version === dailyVersion) dailyLoading.value = false
+  }
+}
+
 async function loadDashboard(showToast = false) {
+  const version = ++dashboardVersion
   if (summary.value) {
     refreshing.value = true
   }
@@ -25,17 +58,14 @@ async function loadDashboard(showToast = false) {
     loading.value = true
   }
   errorMessage.value = null
+  const query = dashboardQuery()
+  void loadDailyActivity(query)
 
   try {
-    const query: Record<string, number> = {}
-    if (selectedCategoryId.value !== 'all') {
-      query.category_id = Number(selectedCategoryId.value)
-    }
-    if (uiStore.selectedWebsiteId !== null) {
-      query.website_id = uiStore.selectedWebsiteId
-    }
-    summary.value = await request<DashboardSummary>('/api/v1/dashboard/summary', { query })
-    uiStore.setPendingApprovalsCount(summary.value.phase2_metrics.pending_content_approvals ?? 0)
+    const response = await request<DashboardSummary>('/api/v1/dashboard/summary', { query })
+    if (version !== dashboardVersion) return
+    summary.value = response
+    uiStore.setPendingApprovalsCount(response.phase2_metrics.pending_content_approvals ?? 0)
     if (showToast) {
       toast.add({
         title: 'Dashboard refreshed',
@@ -45,11 +75,15 @@ async function loadDashboard(showToast = false) {
     }
   }
   catch (err) {
-    errorMessage.value = extractErrorMessage(err, 'Failed to fetch dashboard summary.')
+    if (version === dashboardVersion) {
+      errorMessage.value = extractErrorMessage(err, 'Failed to fetch dashboard summary.')
+    }
   }
   finally {
-    loading.value = false
-    refreshing.value = false
+    if (version === dashboardVersion) {
+      loading.value = false
+      refreshing.value = false
+    }
   }
 }
 
@@ -103,6 +137,13 @@ onMounted(() => {
       :message="errorMessage"
       retryable
       @retry="loadDashboard(false)"
+    />
+
+    <DashboardDailyActivity
+      :activity="dailyActivity"
+      :loading="dailyLoading"
+      :error="dailyError"
+      @retry="loadDailyActivity()"
     />
 
     <div
@@ -472,7 +513,7 @@ onMounted(() => {
               Upcoming Modules (Phases 5–6 — Not Yet Implemented)
             </h2>
             <p class="text-xs text-slate-500 dark:text-slate-400">
-              Editorial AI drafting, Google Search Console integrations, SEO analytics, and advanced automation rules arrive in Phases 5 and 6.
+              Review capability status before relying on these modules for scheduled work.
             </p>
           </div>
           <UBadge

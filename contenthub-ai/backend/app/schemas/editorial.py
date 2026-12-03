@@ -1,0 +1,385 @@
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from typing import Annotated, Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, field_validator, model_validator
+
+from app.models.base import ensure_utc
+from app.schemas.common import PaginationMeta
+
+EditorialStatus = Literal[
+    "idea",
+    "planned",
+    "in_progress",
+    "draft",
+    "pending_review",
+    "approved",
+    "scheduled",
+    "published",
+    "needs_update",
+    "archived",
+    "rejected",
+]
+SecondaryKeyword = Annotated[str, Field(min_length=1, max_length=255)]
+MediumPostType = Literal["backlink_post", "random_post"]
+
+
+class EditorialSettings(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    primary_language: str = Field(default="en", min_length=2, max_length=32)
+    secondary_languages: list[str] = Field(default_factory=list, max_length=10)
+    target_country: str | None = Field(default=None, max_length=64)
+    target_audience: str | None = Field(default=None, max_length=255)
+    writing_tone: str | None = Field(default=None, max_length=120)
+    content_categories: list[str] = Field(default_factory=list, max_length=30)
+    default_article_length: int = Field(default=1200, ge=300, le=6000)
+    articles_per_week: int = Field(default=2, ge=0, le=30)
+    articles_per_month: int = Field(default=8, ge=0, le=100)
+    publication_days: list[int] = Field(default_factory=list, max_length=7)
+    publication_times: list[str] = Field(default_factory=list, max_length=7)
+    default_author: str | None = Field(default=None, max_length=150)
+    editorial_guidelines: str | None = Field(default=None, max_length=8000)
+    restricted_topics: list[str] = Field(default_factory=list, max_length=50)
+    required_disclaimers: list[str] = Field(default_factory=list, max_length=20)
+    internal_linking_requirements: str | None = Field(default=None, max_length=2000)
+    seo_preferences: dict[str, Any] = Field(default_factory=dict)
+    article_structure_preferences: str | None = Field(default=None, max_length=4000)
+    image_requirements: str | None = Field(default=None, max_length=2000)
+
+    @field_validator("publication_days")
+    @classmethod
+    def validate_publication_days(cls, value: list[int]) -> list[int]:
+        if any(day < 0 or day > 6 for day in value):
+            raise ValueError("publication_days values must be between 0 (Monday) and 6 (Sunday).")
+        return sorted(set(value))
+
+
+class EditorialSettingsResponse(EditorialSettings):
+    website_id: int
+    inherited_website_profile: dict[str, Any] = Field(default_factory=dict)
+    updated_at: datetime | None = None
+
+
+class EditorialPlanGenerateRequest(BaseModel):
+    plan_type: Literal["weekly", "monthly", "custom"] = "weekly"
+    starts_at: datetime
+    ends_at: datetime
+    article_count: int | None = Field(default=None, ge=1, le=100)
+    medium_id: int | None = Field(default=None, gt=0)
+    post_type: MediumPostType | None = None
+
+    @model_validator(mode="after")
+    def validate_range(self) -> EditorialPlanGenerateRequest:
+        if self.starts_at.utcoffset() is None or self.ends_at.utcoffset() is None:
+            raise ValueError("Plan dates must include a timezone.")
+        if self.ends_at <= self.starts_at:
+            raise ValueError("ends_at must be later than starts_at.")
+        return self
+
+
+class EditorialPlanResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    website_id: int
+    medium_id: int | None = None
+    post_type: MediumPostType | None = None
+    title: str
+    plan_type: str
+    starts_at: datetime
+    ends_at: datetime
+    status: str
+    created_at: datetime
+    updated_at: datetime
+
+    @field_validator("starts_at", "ends_at", "created_at", "updated_at")
+    @classmethod
+    def utc_timestamps(cls, value: datetime) -> datetime:
+        return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
+class EditorialTopicCreateRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    title: str = Field(min_length=3, max_length=500)
+    focus_keyphrase: str = Field(default="", max_length=255)
+    secondary_keywords: list[SecondaryKeyword] = Field(default_factory=list, max_length=20)
+    search_intent: Literal[
+        "informational", "navigational", "commercial", "transactional", "unknown"
+    ] = "unknown"
+    content_category: str | None = Field(default=None, max_length=150)
+    article_type: str = Field(default="article", max_length=32)
+    target_publish_at: datetime | None = None
+    medium_id: int | None = Field(default=None, gt=0)
+    post_type: MediumPostType | None = None
+    content_source_id: int | None = Field(default=None, gt=0)
+    target_content_id: int | None = Field(default=None, gt=0)
+    priority: Literal["low", "normal", "high", "urgent"] = "normal"
+    target_platform: Literal["wordpress", "blogger", "hashnode", "custom", "manual"] = "manual"
+    target_url: HttpUrl | None = None
+    estimated_word_count: int | None = Field(default=None, ge=300, le=6000)
+    author_name: str | None = Field(default=None, max_length=150)
+    status: EditorialStatus = "idea"
+
+
+class EditorialTopicUpdateRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    title: str | None = Field(default=None, min_length=3, max_length=500)
+    focus_keyphrase: str | None = Field(default=None, max_length=255)
+    secondary_keywords: list[SecondaryKeyword] | None = Field(default=None, max_length=20)
+    search_intent: (
+        Literal["informational", "navigational", "commercial", "transactional", "unknown"] | None
+    ) = None
+    content_category: str | None = Field(default=None, max_length=150)
+    article_type: str | None = Field(default=None, max_length=32)
+    target_publish_at: datetime | None = None
+    priority: Literal["low", "normal", "high", "urgent"] | None = None
+    target_platform: Literal["wordpress", "blogger", "hashnode", "custom", "manual"] | None = None
+    target_url: HttpUrl | None = None
+    estimated_word_count: int | None = Field(default=None, ge=300, le=6000)
+    author_name: str | None = Field(default=None, max_length=150)
+    status: EditorialStatus | None = None
+    brief: dict[str, Any] | None = None
+
+
+class EditorialTopicResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    website_id: int
+    plan_id: int | None
+    opportunity_id: int | None
+    medium_id: int | None = None
+    post_type: MediumPostType | None = None
+    content_source_id: int | None = None
+    source_item_id: int | None = None
+    target_content_id: int | None = None
+    reservation_id: int | None = None
+    title: str
+    focus_keyphrase: str
+    secondary_keywords_json: list[str]
+    search_intent: str
+    content_category: str | None
+    article_type: str
+    brief_json: dict[str, Any] | None
+    target_publish_at: datetime | None
+    priority: str
+    target_platform: str
+    target_url: str | None
+    estimated_word_count: int
+    author_name: str | None
+    status: str
+    created_at: datetime
+    updated_at: datetime
+
+    @field_validator("target_publish_at", "created_at", "updated_at")
+    @classmethod
+    def utc_timestamps(cls, value: datetime | None) -> datetime | None:
+        return ensure_utc(value)
+
+
+class EditorialTopicListResponse(BaseModel):
+    items: list[EditorialTopicResponse]
+    meta: PaginationMeta
+
+
+class ArticleSaveRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=500)
+    slug: str = Field(default="", max_length=255)
+    focus_keyphrase: str = Field(default="", max_length=255)
+    secondary_keywords: list[str] = Field(default_factory=list, max_length=20)
+    seo_title: str = Field(default="", max_length=255)
+    meta_description: str = Field(default="", max_length=500)
+    body_html: str = Field(default="", max_length=500_000)
+    body_markdown: str = Field(default="", max_length=500_000)
+    status: Literal["draft", "pending_review", "archived"] = "draft"
+    featured_media_id: int | None = Field(default=None, ge=1)
+    change_note: str | None = Field(default=None, max_length=500)
+
+
+class ArticleResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    website_id: int
+    topic_id: int
+    featured_media_id: int | None
+    title: str
+    slug: str
+    focus_keyphrase: str
+    secondary_keywords_json: list[str]
+    seo_title: str
+    meta_description: str
+    body_html: str
+    body_markdown: str
+    status: str
+    created_at: datetime
+    updated_at: datetime
+
+
+class ArticleListResponse(BaseModel):
+    items: list[ArticleResponse]
+    meta: PaginationMeta
+
+
+class ArticleRevisionResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    article_id: int
+    revision_number: int
+    content_json: dict[str, Any]
+    change_note: str | None
+    changed_by: int | None
+    created_at: datetime
+
+
+class ArticleSourceCreateRequest(BaseModel):
+    source_url: HttpUrl | None = None
+    reference_notes: str | None = Field(default=None, max_length=4000)
+
+    @model_validator(mode="after")
+    def require_source(self) -> ArticleSourceCreateRequest:
+        if not self.source_url and not self.reference_notes:
+            raise ValueError("Provide a source URL or reference notes.")
+        return self
+
+
+class ArticleSourceNotesRequest(BaseModel):
+    title: str = Field(default="", max_length=500)
+    publisher: str | None = Field(default=None, max_length=255)
+    reference_notes: str = Field(min_length=1, max_length=4000)
+
+
+class ArticleSourceResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    article_id: int
+    source_url: str | None
+    title: str
+    publisher: str | None
+    retrieved_at: datetime | None
+    published_at: datetime | None
+    extracted_text: str
+    reference_notes: str | None
+    created_at: datetime
+
+
+class SeoValidationResult(BaseModel):
+    score: int
+    score_disclaimer: str
+    checks: list[dict[str, Any]]
+    word_count: int
+
+
+class ArticleLinkResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    article_id: int
+    target_website_content_id: int | None
+    target_url: str
+    anchor_text: str
+    link_type: str
+    rel_attribute: str | None
+    status: str
+    evidence_json: dict[str, Any]
+
+
+class ArticlePublishingProfileCreateRequest(BaseModel):
+    platform: Literal["wordpress", "telegraph", "blogger", "hashnode", "custom", "manual"]
+    name: str = Field(min_length=1, max_length=150)
+    medium_id: int | None = Field(default=None, gt=0)
+    destination_url: HttpUrl | None = None
+    api_url: HttpUrl | None = None
+    account_id: str | None = Field(default=None, max_length=255)
+    credentials: dict[str, str] = Field(default_factory=dict)
+    settings: dict[str, Any] = Field(default_factory=dict)
+    enabled: bool = False
+
+
+class ArticlePublishingProfileUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=150)
+    destination_url: HttpUrl | None = None
+    api_url: HttpUrl | None = None
+    account_id: str | None = Field(default=None, max_length=255)
+    credentials: dict[str, str] | None = None
+    settings: dict[str, Any] | None = None
+    enabled: bool | None = None
+
+
+class ArticlePublishingProfileResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    website_id: int
+    medium_id: int | None = None
+    platform: str
+    name: str
+    destination_url: str | None
+    api_url: str | None
+    account_id: str | None
+    has_credentials: bool
+    settings_json: dict[str, Any]
+    enabled: bool
+    connection_status: str
+    last_verified_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class ArticlePublishRequest(BaseModel):
+    requested_status: Literal["draft", "publish"] = "draft"
+    idempotency_key: str | None = Field(default=None, max_length=160)
+
+
+class TelegraphAccountCreateRequest(BaseModel):
+    confirmed: Literal[True]
+
+
+class ArticlePublicationResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    article_id: int
+    profile_id: int | None
+    job_id: int | None
+    idempotency_key: str
+    platform: str
+    external_id: str | None
+    published_url: str | None
+    status: str
+    api_verified: bool
+    administrator_reported: bool
+    published_at: datetime | None
+    response_json: dict[str, Any]
+
+
+class ArticlePublicationJobResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    article_id: int
+    profile_id: int
+    idempotency_key: str
+    status: str
+    requested_status: str
+    attempts: int
+    available_at: datetime
+    started_at: datetime | None
+    completed_at: datetime | None
+    error_message: str | None
+    result_json: dict[str, Any] | None
+
+
+class ManualArticlePublishRequest(BaseModel):
+    published_url: HttpUrl
+
+
+class ArticlePublishQueueResponse(BaseModel):
+    job: ArticlePublicationJobResponse
+    notice: str

@@ -144,6 +144,7 @@ class WebsiteUpdateRequest(BaseModel):
 class ContentBreakdownCounts(BaseModel):
     total_discovered: int = 0
     total_extracted: int = 0
+    indexed: int = 0
     homepage: int = 0
     page: int = 0
     game_page: int = 0

@@ -843,6 +843,15 @@ def test_schedule_reschedule_cancel_manual_publish_views_history_csv_and_dashboa
     assert canc.json()["publishing_status"] == "approved"
 
     # 2. Mark published manually without any API credentials
+    profile_url = "https://t.me/bygame_channel"
+    memory_repos["social_profiles"].update(manual_prof["id"], {"profile_url": profile_url})
+    invalid = client.post(
+        f"/api/v1/social-posts/{post.id}/mark-published",
+        headers={"X-CSRF-Token": csrf},
+        json={"published_url": profile_url + "/"},
+    )
+    assert invalid.status_code == 422
+    assert "individual published post URL" in invalid.json()["detail"]
     marked = client.post(
         f"/api/v1/social-posts/{post.id}/mark-published",
         headers={"X-CSRF-Token": csrf},
@@ -856,10 +865,16 @@ def test_schedule_reschedule_cancel_manual_publish_views_history_csv_and_dashboa
     assert marked.json()["publishing_status"] == "manually_published"
     assert marked.json()["verification_status"] == "self_reported"
     assert marked.json()["published_url"] == "https://t.me/bygame_channel/998"
+    assert marked.json()["external_post_id"] == "tg-998"
+    assert marked.json()["google_index_status"] == "not_verifiable"
+    assert marked.json()["backlink_target_url"] == "https://bygame.ph/blog/manual-post"
+    assert marked.json()["backlink_status"] == "not_checked"
 
     # View filter checks
     pub_view = client.get("/api/v1/social-posts?view=published").json()
     assert any(item["id"] == post.id for item in pub_view["items"])
+    assert pub_view["stats"]["published"] == 1
+    assert pub_view["stats"]["manually_published"] == 1
     manual_view = client.get("/api/v1/social-posts?view=manual_publishing").json()
     assert isinstance(manual_view["items"], list)
 
@@ -883,8 +898,153 @@ def test_schedule_reschedule_cancel_manual_publish_views_history_csv_and_dashboa
 
     # 4. Dashboard summary exposes Phase 4 active status & metrics
     dash = client.get("/api/v1/dashboard/summary").json()
-    assert dash["current_phase"] == 4
+    assert dash["current_phase"] == 6
     assert dash["phase4_metrics"]["published_today"] >= 1
     active_keys = {m["key"]: m["status"] for m in dash["modules"]}
     assert active_keys["publishing_calendar"] == "active"
     assert active_keys["connected_accounts"] == "active"
+
+
+def test_optional_media_attachments_and_sync_broken_featured_image(
+    auth_client: tuple[TestClient, str],
+    memory_repos: dict[str, Any],
+) -> None:
+    from app.core.dependencies import get_http_fetcher
+    from app.services.scanner.security import FetchedResponse
+
+    client, csrf = auth_client
+    site = _create_website(client, csrf)
+
+    # Create a broken featured image asset (404) linked to source content
+    broken_asset = memory_repos["media"].create(
+        website_id=site["id"],
+        file_name="broken-old.webp",
+        file_path=None,
+        source_url="https://bygame.ph/uploads/blogs/broken-old.webp",
+        mime_type="image/webp",
+        file_size=None,
+        width=None,
+        height=None,
+        alt_text="Old broken image",
+        checksum="broken-old-checksum",
+    )
+
+    ig_prof = _create_connected_profile(
+        client,
+        csrf,
+        memory_repos,
+        site["id"],
+        platform_key="instagram",
+        profile_name="ByGame IG Optional Media",
+        publishing_method="api",
+        target_id="ig_999",
+    )
+    patch_prof = client.patch(
+        f"/api/v1/social-profiles/{ig_prof['id']}",
+        headers={"X-CSRF-Token": csrf},
+        json={"default_media_required": True},
+    )
+    assert patch_prof.status_code == 200, patch_prof.text
+    memory_repos["publishing"].upsert_connection(
+        social_profile_id=ig_prof["id"],
+        website_id=site["id"],
+        platform_id=ig_prof["platform_id"],
+        data={
+            "auth_type": "oauth2",
+            "connection_status": "connected",
+            "eligibility_status": "eligible",
+            "target_resource_id": "ig_999",
+            "target_resource_name": "ByGame IG Optional Media",
+        },
+    )
+
+    content, post = _seed_post_with_approvals(
+        memory_repos,
+        website_id=site["id"],
+        profile=ig_prof,
+        url="https://bygame.ph/blog/poker-guide",
+        featured_media_id=None,
+    )
+    memory_repos["contents"].update(content.id, {"featured_media_id": broken_asset.id})
+
+    # 1. Media attachments are optional: preflight passes with 0 media
+    pf = client.get(f"/api/v1/social-posts/{post.id}/preflight").json()
+    assert pf["errors"] == []
+    assert pf["ready"] is True
+    media_chk = next(c for c in pf["checks"] if c["name"] == "media_attachments")
+    assert media_chk["passed"] is True
+    assert "optional" in media_chk["detail"].lower()
+    assert any("image attachment" in w.lower() for w in pf["warnings"])
+
+    # 2. Sync featured image detects 404 on old URL, re-fetches HTML, and attaches valid image
+    class _FakeSyncFetcher:
+        resolver = staticmethod(lambda _h, _p: ["93.184.216.34"])
+
+        def fetch(self, url: str, **_kwargs: Any) -> FetchedResponse:
+            if url == "https://bygame.ph/uploads/blogs/broken-old.webp":
+                return FetchedResponse(
+                    url=url,
+                    final_url=url,
+                    status_code=404,
+                    headers={"content-type": "text/html"},
+                    content=b"Not Found",
+                )
+            if url == "https://bygame.ph/blog/poker-guide":
+                html = (
+                    '<html><head><meta property="og:image" '
+                    'content="https://bygame.ph/uploads/blogs/live-fixed.webp" />'
+                    "</head><body><h1>Poker Guide</h1></body></html>"
+                )
+                return FetchedResponse(
+                    url=url,
+                    final_url=url,
+                    status_code=200,
+                    headers={"content-type": "text/html; charset=utf-8"},
+                    content=html.encode("utf-8"),
+                )
+            if url == "https://bygame.ph/uploads/blogs/live-fixed.webp":
+                return FetchedResponse(
+                    url=url,
+                    final_url=url,
+                    status_code=200,
+                    headers={"content-type": "image/webp"},
+                    content=b"RIFF....WEBP",
+                )
+            raise AssertionError(f"Unexpected URL fetched: {url}")
+
+    client.app.dependency_overrides[get_http_fetcher] = lambda: _FakeSyncFetcher()
+    try:
+        synced = client.post(
+            f"/api/v1/social-posts/{post.id}/sync-featured-image",
+            headers={"X-CSRF-Token": csrf},
+        )
+    finally:
+        client.app.dependency_overrides.pop(get_http_fetcher, None)
+
+    assert synced.status_code == 200, synced.text
+    synced_body = synced.json()
+    assert synced_body["featured_image_url"] == "https://bygame.ph/uploads/blogs/live-fixed.webp"
+    assert (
+        synced_body["source_featured_image_url"]
+        == "https://bygame.ph/uploads/blogs/live-fixed.webp"
+    )
+    assert synced_body["media_count"] == 1
+    assert len(synced_body["media_attachments"]) == 1
+    assert (
+        synced_body["media_attachments"][0]["preview_url"]
+        == "https://bygame.ph/uploads/blogs/live-fixed.webp"
+    )
+
+    # 3. Clearing media via PUT /media with empty list succeeds cleanly
+    cleared = client.put(
+        f"/api/v1/social-posts/{post.id}/media",
+        headers={"X-CSRF-Token": csrf},
+        json={"attachments": []},
+    )
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json() == []
+    after_clear = client.get(f"/api/v1/social-posts/{post.id}").json()
+    assert after_clear["featured_media_id"] is None
+    assert after_clear["featured_image_url"] is None
+    assert after_clear["media_count"] == 0
+    assert after_clear["media_attachments"] == []

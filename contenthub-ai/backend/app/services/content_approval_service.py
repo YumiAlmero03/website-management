@@ -343,6 +343,7 @@ class ContentApprovalService:
         featured_image_url: str | None = None,
         featured_image_alt: str | None = None,
         changed: bool = False,
+        suggest_keywords: bool = True,
     ) -> None:
         """Generate suggestions on extraction while preserving approved/rejected decisions."""
         if content.is_excluded or content.content_type not in APPROVAL_ELIGIBLE_CONTENT_TYPES:
@@ -411,7 +412,7 @@ class ContentApprovalService:
             existing_kw is not None
             and (existing_kw.is_admin_locked or existing_kw.approval_status == "approved")
         )
-        if not preserve_keywords:
+        if suggest_keywords and not preserve_keywords:
             kw_status = (
                 existing_kw.approval_status
                 if (existing_kw and existing_kw.approval_status == "approved")
@@ -1021,6 +1022,7 @@ class ContentApprovalService:
         auto_note: str | None = None
         if (
             payload.trigger_auto_generation
+            and not self.settings.automation_managed_schedules
             and self.ai_generation_service is not None
             and saved_app.auto_generation_triggered_at is None
         ):

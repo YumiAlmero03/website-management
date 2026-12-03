@@ -7,7 +7,12 @@ from app.core.dependencies import (
     require_admin,
     require_csrf,
 )
-from app.schemas.indexing import IndexingAccountTestResponse, IndexingStatusResponse
+from app.schemas.indexing import (
+    IndexingAccountTestResponse,
+    IndexingStatusResponse,
+    RecordedIndexingRequest,
+    RecordIndexingRequest,
+)
 from app.services.auth_service import AuthenticatedSession
 from app.services.indexing_service import IndexingService
 
@@ -52,3 +57,18 @@ def indexing_status(
     service: Annotated[IndexingService, Depends(get_indexing_service)],
 ) -> IndexingStatusResponse:
     return IndexingStatusResponse(**service.get_status(website_id))
+
+
+@router.post(
+    "/websites/{website_id}/requests",
+    response_model=RecordedIndexingRequest,
+    dependencies=[Depends(require_csrf)],
+)
+def record_indexing_request(
+    website_id: int,
+    payload: RecordIndexingRequest,
+    service: Annotated[IndexingService, Depends(get_indexing_service)],
+) -> RecordedIndexingRequest:
+    return RecordedIndexingRequest(**service.record_indexing_request(
+        website_id, payload.content_id, requested_at=payload.requested_at,
+    ))

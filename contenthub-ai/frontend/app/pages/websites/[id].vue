@@ -320,16 +320,17 @@ async function testGscAccount() {
   }
 }
 
-watch(() => indexingStatus.value.state, (state) => {
-  if (state === 'completed') {
+watch(() => indexingStatus.value.state, (state, prevState) => {
+  const wasActive = prevState === 'queued' || prevState === 'processing'
+  if (state === 'completed' && wasActive) {
     toast.add({
       title: 'Indexing completed',
       description: `${indexingStatus.value.processed} processed · ${indexingStatus.value.indexed} indexed · ${indexingStatus.value.skipped} skipped · ${indexingStatus.value.ready} ready to request · ${indexingStatus.value.failed} failed`,
       color: 'success',
     })
-    if (activeTab.value === 'content') void loadSection('content', true)
+    void refreshWebsiteContent()
   }
-  if (state === 'deferred') {
+  if (state === 'deferred' && wasActive) {
     toast.add({
       title: 'Indexing deferred',
       description: 'Resource Guardian paused the job. Select Deferred to resume it later.',
@@ -400,7 +401,13 @@ async function loadSection(section: Section, force = false) {
         const res = await request<ContentListResponse>('/api/v1/contents', {
           query: { website_id: id, tab: contentTabFilter.value, page: 1, page_size: 25 },
         })
-        if (isCurrent()) websiteContents.value = res.items
+        if (isCurrent()) {
+          websiteContents.value = res.items
+          if (website.value?.id === id) {
+            website.value.content_counts.indexed = res.stats.indexed_count
+            website.value.content_counts.blog_index = res.stats.blog_index_count
+          }
+        }
         break
       }
       case 'scanner': {
@@ -456,6 +463,30 @@ const activeSectionState = computed(() =>
 
 function loadActiveSection(force = false) {
   if (activeSection.value) void loadSection(activeSection.value, force)
+}
+
+async function refreshWebsiteContent() {
+  if (!website.value || loading.value) return
+  if (activeTab.value === 'content') {
+    await loadSection('content', true)
+    return
+  }
+  const version = workspaceVersion
+  try {
+    const data = await request<Website>(`/api/v1/websites/${websiteId.value}`)
+    if (version === workspaceVersion && website.value?.id === data.id) {
+      website.value.content_counts = data.content_counts
+    }
+  }
+  catch (err) {
+    if (version === workspaceVersion) {
+      toast.add({
+        title: 'Could not refresh website totals',
+        description: extractErrorMessage(err, 'Failed to refresh website content counts.'),
+        color: 'error',
+      })
+    }
+  }
 }
 
 async function loadAll() {
@@ -826,7 +857,9 @@ watch(contentTabFilter, () => {
 })
 
 watch(activeTab, () => {
-  if (website.value && !loading.value) loadActiveSection()
+  if (!website.value || loading.value) return
+  if (activeTab.value === 'overview') void refreshWebsiteContent()
+  else loadActiveSection(activeTab.value === 'content')
 })
 
 watch(keywordSearch, () => {
@@ -867,10 +900,12 @@ onMounted(() => {
   else if (qTab === 'keyword-bank' || qTab === 'keyword_bank') {
     activeTab.value = 'keyword_bank'
   }
+  window.addEventListener('focus', refreshWebsiteContent)
   void loadAll()
 })
 
 onUnmounted(() => {
+  window.removeEventListener('focus', refreshWebsiteContent)
   stopPolling()
   stopIndexingPolling()
   workspaceVersion++
@@ -1085,6 +1120,13 @@ onUnmounted(() => {
             <p class="text-[11px] text-slate-500">Discovered URLs</p>
             <p class="mt-1 text-lg font-semibold">{{ website.content_counts.total_discovered }}</p>
           </div>
+          <NuxtLink
+            :to="{ path: '/content-library', query: { website_id: website.id, google_index_status: 'indexed' } }"
+            class="rounded-lg border border-slate-200 bg-white p-3.5 hover:border-teal-500 dark:border-slate-800 dark:bg-slate-900"
+          >
+            <p class="text-[11px] text-slate-500">Indexed URLs</p>
+            <p class="mt-1 text-lg font-semibold">{{ website.content_counts.indexed }}</p>
+          </NuxtLink>
           <div class="rounded-lg border border-slate-200 bg-white p-3.5 dark:border-slate-800 dark:bg-slate-900">
             <p class="text-[11px] text-slate-500">Homepage</p>
             <p class="mt-1 text-lg font-semibold">{{ website.content_counts.homepage }}</p>
@@ -1260,6 +1302,7 @@ onUnmounted(() => {
                 <th class="px-4 py-2.5 font-medium">Title & URL</th>
                 <th class="px-4 py-2.5 font-medium">Type</th>
                 <th class="px-4 py-2.5 font-medium">Extraction</th>
+                <th class="px-4 py-2.5 font-medium">Google Index Status</th>
                 <th class="px-4 py-2.5 font-medium">Sources</th>
                 <th class="px-4 py-2.5 font-medium">Words</th>
               </tr>
@@ -1277,7 +1320,7 @@ onUnmounted(() => {
                   >
                     {{ item.title }}
                   </NuxtLink>
-                  <p class="font-mono text-[11px] text-slate-500">{{ item.canonical_url }}</p>
+                  <p class="font-mono text-[11px] text-slate-500">{{ item.url }}</p>
                 </td>
                 <td class="px-4 py-2.5">
                   <UBadge
@@ -1293,6 +1336,18 @@ onUnmounted(() => {
                     :status="item.extraction_status === 'extracted' ? 'ok' : item.extraction_status === 'pending' ? 'warning' : 'error'"
                     :label="item.extraction_status"
                   />
+                </td>
+                <td class="px-4 py-2.5">
+                  <UBadge
+                    :color="item.google_index_status === 'indexed' ? 'success' : 'neutral'"
+                    variant="subtle"
+                    size="xs"
+                  >
+                    {{ item.google_index_status.replaceAll('_', ' ') }}
+                  </UBadge>
+                  <p v-if="item.google_index_coverage_state" class="mt-1 text-[11px] text-slate-500">
+                    {{ item.google_index_coverage_state }}
+                  </p>
                 </td>
                 <td class="px-4 py-2.5 font-mono text-[11px] text-slate-500">
                   {{ item.discovery_sources.join(', ') }}
@@ -1793,10 +1848,10 @@ onUnmounted(() => {
 
         <section class="space-y-4 rounded-lg border border-slate-200 p-4 dark:border-slate-700">
           <div>
-            <h3 class="text-sm font-semibold">Google Index Checker — Articles &amp; Posts</h3>
+            <h3 class="text-sm font-semibold">Google Index Checker</h3>
             <p class="mt-1 text-slate-500">
-              Configure the authorized Search Console property and service account used to inspect this website's article and post URLs.
-              Credentials are encrypted before storage. This uses URL Inspection, not the restricted Indexing API.
+              Configure the authorized Search Console property and service account used to inspect this website's URLs.
+              The daily scheduler inspects up to 200 URLs across sites and prioritizes uninspected URLs. Credentials are encrypted before storage.
             </p>
           </div>
           <div class="flex flex-wrap items-center gap-3">

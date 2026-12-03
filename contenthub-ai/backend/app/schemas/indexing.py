@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class IndexingStatusResponse(BaseModel):
@@ -19,3 +19,14 @@ class IndexingAccountTestResponse(BaseModel):
     account_email: str
     property_url: str
     verified_at: datetime
+
+
+class RecordIndexingRequest(BaseModel):
+    content_id: int = Field(gt=0)
+    requested_at: datetime | None = None
+
+
+class RecordedIndexingRequest(BaseModel):
+    content_id: int
+    url: str
+    requested_at: datetime

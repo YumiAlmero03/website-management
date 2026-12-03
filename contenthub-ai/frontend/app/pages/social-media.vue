@@ -8,16 +8,21 @@ import {
   Copy,
   Download,
   ExternalLink,
+  Eye,
   History,
+  ImageOff,
   ImagePlus,
+  RefreshCw,
   RotateCcw,
   Save,
   ScrollText,
   Send,
   ShieldAlert,
+  Trash2,
   Wrench,
   XCircle,
 } from 'lucide-vue-next'
+import type { PreviewMediaItem } from '~/components/SocialPostPreviewCard.vue'
 import type {
   MediaAsset,
   MediaAssetListResponse,
@@ -48,12 +53,31 @@ import {
 } from '~/utils/ai'
 import { extractErrorMessage, formatDateTime } from '~/utils/format'
 
+const backlinkLabels: Record<string, string> = {
+  not_checked: 'Not checked',
+  found: 'Link verified',
+  missing: 'Link absent from accessible HTML',
+  check_failed: 'Could not verify the post page',
+}
+const indexLabels: Record<string, string> = {
+  indexed: 'Indexed',
+  not_indexed: 'Not indexed',
+  ready_to_request: 'Ready to request',
+  uninspected: 'Uninspected',
+  queued: 'Queued',
+  unsupported_property: 'Not Verifiable',
+  not_verifiable: 'Not Verifiable',
+  technical_issue: 'Technical issue',
+  failed: 'Check failed',
+}
+
 const route = useRoute()
 const { request } = useApiClient()
 const uiStore = useUiStore()
 const toast = useToast()
 
-const activeSection = ref<'queue' | 'history'>('queue')
+const activeSection = ref<'queue' | 'history' | 'manual'>('queue')
+const cardDisplayMode = ref<'preview' | 'raw'>('preview')
 const viewTab = ref<string>('drafts')
 const platformFilter = ref<string>('all')
 const profileFilter = ref<string>('all')
@@ -101,9 +125,18 @@ const editModalOpen = ref(false)
 const editTarget = ref<SocialPostItem | null>(null)
 const savingEdit = ref(false)
 const generatingImage = ref(false)
+const syncingFeaturedImageId = ref<number | null>(null)
+const editPreviewMode = ref<'post' | 'raw'>('post')
 const websiteAssets = ref<MediaAsset[]>([])
 const selectedMediaIds = ref<number[]>([])
 const postAttachments = ref<SocialPostMediaAttachment[]>([])
+const brokenMediaAssetIds = ref<Record<number, boolean>>({})
+const brokenPostThumbIds = ref<Record<number, boolean>>({})
+
+// Full-Size Social Post View Modal
+const previewModalOpen = ref(false)
+const previewTarget = ref<SocialPostItem | null>(null)
+const previewPlatformOverride = ref<string>('')
 const editForm = ref({
   title: '',
   caption: '',
@@ -175,7 +208,7 @@ const VIEW_TABS = computed(() => [
   { key: 'approved', label: `Approved (${stats.value.approved})` },
   { key: 'scheduled', label: `Scheduled (${stats.value.scheduled})` },
   { key: 'publishing', label: `Publishing (${stats.value.publishing})` },
-  { key: 'published', label: `Published (${stats.value.published + stats.value.manually_published})` },
+  { key: 'published', label: `Published (${stats.value.published})` },
   {
     key: 'failed',
     label: `Failed / Verify (${stats.value.failed_publishing + stats.value.verification_required})`,
@@ -226,6 +259,70 @@ const editedPreviewAssembled = computed(() => {
 const editedCharCount = computed(() =>
   estimateAssembledLength(editedPreviewAssembled.value, editTarget.value?.platform_key),
 )
+
+const editedHashtagsList = computed(() =>
+  editForm.value.hashtags_text
+    .split(',')
+    .map((h) => h.trim())
+    .filter(Boolean),
+)
+
+const editPreviewMediaItems = computed<PreviewMediaItem[]>(() => {
+  const byId = new Map(websiteAssets.value.map((a) => [a.id, a]))
+  const out: PreviewMediaItem[] = []
+  for (const id of selectedMediaIds.value) {
+    const asset = byId.get(id)
+    if (asset) {
+      const url = mediaAssetPreviewUrl(asset)
+      if (url) {
+        out.push({ url, alt: asset.alt_text, fileName: asset.file_name })
+      }
+      continue
+    }
+    const existingAtt = postAttachments.value.find((a) => a.media_asset_id === id)
+    if (existingAtt?.preview_url) {
+      out.push({
+        url: existingAtt.preview_url,
+        alt: existingAtt.alt_text,
+        fileName: existingAtt.file_name,
+      })
+    }
+  }
+  return out
+})
+
+function buildPostPreviewMedia(post: SocialPostItem): PreviewMediaItem[] {
+  if (post.media_attachments && post.media_attachments.length > 0) {
+    return post.media_attachments
+      .filter((att) => Boolean(att.preview_url))
+      .map((att) => ({
+        url: att.preview_url!,
+        alt: att.alt_text,
+        fileName: att.file_name,
+      }))
+  }
+  if (post.featured_image_url) {
+    return [{ url: post.featured_image_url, alt: post.source_title || post.title || 'Post image' }]
+  }
+  return []
+}
+
+function getPostTimestampLabel(post: SocialPostItem): string {
+  const tz = getEffectiveTimezone(post)
+  if (post.published_at) {
+    return formatDateTime(post.published_at, tz)
+  }
+  if (post.scheduled_for) {
+    return `Scheduled · ${formatDateTime(post.scheduled_for, tz)}`
+  }
+  return 'Draft preview'
+}
+
+function openPreviewModal(post: SocialPostItem) {
+  previewTarget.value = post
+  previewPlatformOverride.value = post.platform_key || 'facebook'
+  previewModalOpen.value = true
+}
 
 function profileForPost(post: SocialPostItem): SocialProfileItem | null {
   return allProfiles.value.find((p) => p.id === post.social_profile_id) || null
@@ -372,6 +469,8 @@ async function openEditModal(post: SocialPostItem) {
   }
   selectedMediaIds.value = []
   websiteAssets.value = []
+  brokenMediaAssetIds.value = {}
+  editPreviewMode.value = 'post'
   editModalOpen.value = true
   try {
     const [mediaRes, attRes] = await Promise.all([
@@ -380,7 +479,46 @@ async function openEditModal(post: SocialPostItem) {
       }),
       request<SocialPostMediaAttachment[]>(`/api/v1/social-posts/${post.id}/media`),
     ])
-    websiteAssets.value = mediaRes.items
+    const assetsList: MediaAsset[] = [...mediaRes.items]
+    const knownIds = new Set(assetsList.map((a) => a.id))
+
+    const priorityIds = new Set<number>()
+    if (post.source_featured_media_id) {
+      priorityIds.add(post.source_featured_media_id)
+    }
+    if (post.featured_media_id) {
+      priorityIds.add(post.featured_media_id)
+    }
+    for (const att of attRes) {
+      priorityIds.add(att.media_asset_id)
+    }
+    const missingPriorityIds = [...priorityIds].filter((id) => !knownIds.has(id))
+    if (missingPriorityIds.length > 0) {
+      const fetchedExtras = await Promise.all(
+        missingPriorityIds.map((id) =>
+          request<MediaAsset>(`/api/v1/media/${id}`).catch(() => null),
+        ),
+      )
+      for (const extra of fetchedExtras) {
+        if (extra && !knownIds.has(extra.id)) {
+          assetsList.unshift(extra)
+          knownIds.add(extra.id)
+        }
+      }
+    }
+
+    // Pin source post's featured image first so it's always easy to find
+    if (post.source_featured_media_id) {
+      const idx = assetsList.findIndex((a) => a.id === post.source_featured_media_id)
+      if (idx > 0) {
+        const [featured] = assetsList.splice(idx, 1)
+        if (featured) {
+          assetsList.unshift(featured)
+        }
+      }
+    }
+
+    websiteAssets.value = assetsList
     postAttachments.value = attRes
     if (attRes.length > 0) {
       selectedMediaIds.value = attRes.map((a) => a.media_asset_id)
@@ -400,6 +538,79 @@ function toggleMediaAsset(assetId: number) {
   }
   else {
     selectedMediaIds.value = [...selectedMediaIds.value, assetId]
+  }
+}
+
+function clearSelectedMedia() {
+  selectedMediaIds.value = []
+}
+
+async function syncFeaturedImage(post: SocialPostItem, forceRefresh = false) {
+  syncingFeaturedImageId.value = post.id
+  try {
+    const updated = await request<SocialPostItem>(
+      `/api/v1/social-posts/${post.id}/sync-featured-image`,
+      {
+        method: 'POST',
+        query: {
+          force_refresh: forceRefresh,
+          attach_to_post: true,
+        },
+      },
+    )
+    posts.value = posts.value.map((p) => (p.id === updated.id ? updated : p))
+    if (previewTarget.value?.id === updated.id) {
+      previewTarget.value = updated
+    }
+    if (editTarget.value?.id === updated.id) {
+      editTarget.value = updated
+      if (updated.featured_media_id) {
+        const syncedAsset = await request<MediaAsset>(
+          `/api/v1/media/${updated.featured_media_id}`,
+        ).catch(() => null)
+        if (syncedAsset) {
+          websiteAssets.value = [
+            syncedAsset,
+            ...websiteAssets.value.filter((a) => a.id !== syncedAsset.id),
+          ]
+          brokenMediaAssetIds.value = {
+            ...brokenMediaAssetIds.value,
+            [syncedAsset.id]: false,
+          }
+        }
+        selectedMediaIds.value = [
+          updated.featured_media_id,
+          ...selectedMediaIds.value.filter(
+            (id) =>
+              id !== updated.featured_media_id
+              && id !== post.source_featured_media_id
+              && id !== post.featured_media_id,
+          ),
+        ]
+        postAttachments.value = await request<SocialPostMediaAttachment[]>(
+          `/api/v1/social-posts/${updated.id}/media`,
+        ).catch(() => postAttachments.value)
+      }
+    }
+    brokenPostThumbIds.value = { ...brokenPostThumbIds.value, [updated.id]: false }
+    toast.add({
+      title: 'Featured image synced',
+      description: 'Attached the live featured image from the source post.',
+      color: 'success',
+    })
+  }
+  catch (err) {
+    toast.add({
+      title: 'Could not sync featured image',
+      description: extractErrorMessage(
+        err,
+        'Unable to fetch a valid featured image from the source post.',
+      ),
+      color: 'error',
+    })
+  }
+  finally {
+    syncingFeaturedImageId.value = null
   }
 }
 
@@ -467,6 +678,9 @@ async function saveEditedDraft() {
       utmParams.utm_content = editForm.value.utm_content.trim()
     }
 
+    const clearMedia = selectedMediaIds.value.length === 0 && (
+      postAttachments.value.length > 0 || editTarget.value.featured_media_id !== null
+    )
     const updated = await request<SocialPostItem>(`/api/v1/social-posts/${editTarget.value.id}`, {
       method: 'PATCH',
       body: {
@@ -476,6 +690,7 @@ async function saveEditedDraft() {
         hashtags: tags,
         alternative_captions: altCaps,
         utm_params: utmParams,
+        clear_featured_media: clearMedia,
       },
     })
 
@@ -484,6 +699,7 @@ async function saveEditedDraft() {
     const changedMedia =
       selectedMediaIds.value.length !== origMediaIds.length
       || selectedMediaIds.value.some((id, idx) => origMediaIds[idx] !== id)
+      || clearMedia
     if (changedMedia) {
       await request<SocialPostMediaAttachment[]>(
         `/api/v1/social-posts/${editTarget.value.id}/media`,
@@ -1046,9 +1262,21 @@ onMounted(async () => {
         >
           Publication History Log
         </button>
+        <button
+          type="button"
+          :class="[
+            'rounded-md px-3 py-1.5 font-medium transition-colors',
+            activeSection === 'manual'
+              ? 'bg-teal-600 text-white'
+              : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800',
+          ]"
+          @click="activeSection = 'manual'"
+        >
+          Manual Medium Tasks
+        </button>
       </div>
 
-      <div class="flex flex-wrap items-center gap-2">
+      <div v-if="activeSection !== 'manual'" class="flex flex-wrap items-center gap-2">
         <UInput
           v-if="activeSection === 'queue'"
           v-model="searchFilter"
@@ -1075,22 +1303,52 @@ onMounted(async () => {
     </div>
 
     <!-- QUEUE SECTION (9 Views) -->
-    <template v-if="activeSection === 'queue'">
-      <div class="flex flex-wrap gap-1.5">
-        <button
-          v-for="tab in VIEW_TABS"
-          :key="tab.key"
-          type="button"
-          :class="[
-            'rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors',
-            viewTab === tab.key
-              ? 'border-teal-600 bg-teal-50 text-teal-800 dark:bg-teal-950/60 dark:text-teal-200'
-              : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300',
-          ]"
-          @click="viewTab = tab.key"
-        >
-          {{ tab.label }}
-        </button>
+    <MediumManualTasks v-if="activeSection === 'manual'" :website-id="uiStore.selectedWebsiteId" />
+    <template v-else-if="activeSection === 'queue'">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap gap-1.5">
+          <button
+            v-for="tab in VIEW_TABS"
+            :key="tab.key"
+            type="button"
+            :class="[
+              'rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors',
+              viewTab === tab.key
+                ? 'border-teal-600 bg-teal-50 text-teal-800 dark:bg-teal-950/60 dark:text-teal-200'
+                : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300',
+            ]"
+            @click="viewTab = tab.key"
+          >
+            {{ tab.label }}
+          </button>
+        </div>
+
+        <div class="inline-flex items-center rounded-md border border-slate-200 bg-white p-0.5 text-[11px] dark:border-slate-800 dark:bg-slate-900">
+          <button
+            type="button"
+            :class="[
+              'rounded px-2.5 py-1 font-medium transition-colors',
+              cardDisplayMode === 'preview'
+                ? 'bg-teal-600 text-white'
+                : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800',
+            ]"
+            @click="cardDisplayMode = 'preview'"
+          >
+            Post View
+          </button>
+          <button
+            type="button"
+            :class="[
+              'rounded px-2.5 py-1 font-medium transition-colors',
+              cardDisplayMode === 'raw'
+                ? 'bg-teal-600 text-white'
+                : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800',
+            ]"
+            @click="cardDisplayMode = 'raw'"
+          >
+            Raw Text
+          </button>
+        </div>
       </div>
 
       <AppErrorState
@@ -1107,8 +1365,10 @@ onMounted(async () => {
 
       <AppEmptyState
         v-else-if="posts.length === 0"
-        title="No social posts in this view"
-        description="Approve discovered content & keywords, generate drafts in Content Library, or switch views."
+        :title="viewTab === 'published' ? 'No published posts yet' : 'No social posts in this view'"
+        :description="viewTab === 'published'
+          ? 'Published posts appear here after API publishing or after you record a published URL.'
+          : 'Approve discovered content and keywords, generate drafts in Content Library, or switch views.'"
       >
         <template #actions>
           <UButton to="/content-approval" color="primary" size="xs">Content Approval Queue</UButton>
@@ -1164,28 +1424,77 @@ onMounted(async () => {
               </span>
             </div>
 
-            <div
-              v-if="post.featured_image_url"
-              class="flex items-center justify-between gap-2 rounded bg-slate-50 p-2 dark:bg-slate-950/60"
-            >
-              <div class="flex min-w-0 items-center gap-2">
-                <img :src="post.featured_image_url" alt="Attached media" class="h-10 w-10 rounded object-cover">
-                <span class="truncate text-[11px] text-slate-500">
-                  {{ post.media_count || 1 }} Media Attachment(s)
-                </span>
-              </div>
-              <a
-                :href="post.featured_image_url"
-                download
-                target="_blank"
-                class="inline-flex items-center gap-1 rounded border border-slate-200 px-2 py-1 text-[11px] hover:bg-white dark:border-slate-700"
-              >
-                <Download class="h-3 w-3" />
-                Media
-              </a>
-            </div>
+            <SocialPostPreviewCard
+              v-if="cardDisplayMode === 'preview'"
+              :platform-key="post.platform_key"
+              :platform-display-name="post.platform_display_name"
+              :profile-name="post.social_profile_name"
+              :website-name="post.website_name"
+              :title="post.title"
+              :caption="post.caption"
+              :cta-text="post.cta_text"
+              :hashtags="post.hashtags"
+              :source-url="post.target_url_with_utm || post.source_url"
+              :source-title="post.source_title"
+              :media-items="buildPostPreviewMedia(post)"
+              :timestamp-label="getPostTimestampLabel(post)"
+              :can-refresh-featured-image="Boolean(post.website_content_id || post.source_url)"
+              :refreshing-image="syncingFeaturedImageId === post.id"
+              compact
+              @refresh-featured-image="syncFeaturedImage(post, true)"
+            />
 
-            <pre class="max-h-44 overflow-y-auto whitespace-pre-wrap rounded-md bg-slate-50 p-3 font-sans text-xs text-slate-800 dark:bg-slate-950/60 dark:text-slate-200">{{ post.assembled_content }}</pre>
+            <template v-else>
+              <div
+                v-if="post.featured_image_url"
+                class="flex items-center justify-between gap-2 rounded bg-slate-50 p-2 dark:bg-slate-950/60"
+              >
+                <div class="flex min-w-0 items-center gap-2">
+                  <img
+                    v-if="!brokenPostThumbIds[post.id]"
+                    :src="post.featured_image_url"
+                    alt="Attached media"
+                    class="h-10 w-10 rounded object-cover"
+                    @error="brokenPostThumbIds = { ...brokenPostThumbIds, [post.id]: true }"
+                  >
+                  <div
+                    v-else
+                    class="flex h-10 w-10 shrink-0 items-center justify-center rounded bg-rose-50 text-rose-500 dark:bg-rose-950/40"
+                    title="Image failed to load"
+                  >
+                    <ImageOff class="h-4 w-4" />
+                  </div>
+                  <span class="truncate text-[11px] text-slate-500">
+                    {{ post.media_count || 1 }} Media Attachment(s)
+                    <span v-if="brokenPostThumbIds[post.id]" class="text-rose-500">· Broken image</span>
+                  </span>
+                </div>
+                <div class="flex items-center gap-1.5">
+                  <UButton
+                    v-if="brokenPostThumbIds[post.id] && (post.website_content_id || post.source_url)"
+                    color="primary"
+                    variant="soft"
+                    size="xs"
+                    :loading="syncingFeaturedImageId === post.id"
+                    @click="syncFeaturedImage(post, true)"
+                  >
+                    <RefreshCw class="mr-1 h-3 w-3" />
+                    Re-fetch
+                  </UButton>
+                  <a
+                    :href="post.featured_image_url"
+                    download
+                    target="_blank"
+                    class="inline-flex items-center gap-1 rounded border border-slate-200 px-2 py-1 text-[11px] hover:bg-white dark:border-slate-700"
+                  >
+                    <Download class="h-3 w-3" />
+                    Media
+                  </a>
+                </div>
+              </div>
+
+              <pre class="max-h-44 overflow-y-auto whitespace-pre-wrap rounded-md bg-slate-50 p-3 font-sans text-xs text-slate-800 dark:bg-slate-950/60 dark:text-slate-200">{{ post.assembled_content }}</pre>
+            </template>
 
             <!-- Scheduling / Outcome / Error Metadata -->
             <div class="flex flex-wrap items-center gap-3 text-[11px] text-slate-500">
@@ -1204,10 +1513,25 @@ onMounted(async () => {
               >
                 Live Post URL <ExternalLink class="h-3 w-3" />
               </a>
+              <span v-else-if="post.published_at">Post URL unavailable</span>
+              <span v-if="post.external_post_id && post.published_at">Post ID {{ post.external_post_id }}</span>
               <span v-if="post.target_url_with_utm" class="truncate font-mono text-[10px] text-slate-400" :title="post.target_url_with_utm">
                 UTM Active
               </span>
             </div>
+
+            <dl v-if="post.published_at" class="grid gap-2 text-[11px] text-slate-600 sm:grid-cols-2 dark:text-slate-300">
+              <div>
+                <dt class="font-medium">Backlink</dt>
+                <dd>{{ backlinkLabels[post.backlink_status] ?? 'Not checked' }}</dd>
+                <dd v-if="post.backlink_target_url" class="break-all text-slate-500">{{ post.backlink_target_url }}</dd>
+                <dd v-if="post.backlink_checked_at" class="text-slate-500">{{ formatDateTime(post.backlink_checked_at) }}</dd>
+              </div>
+              <div>
+                <dt class="font-medium">Google Index</dt>
+                <dd>{{ indexLabels[post.google_index_status ?? ''] ?? 'Post URL unavailable' }}</dd>
+              </div>
+            </dl>
 
             <div
               v-if="post.last_publish_error"
@@ -1225,12 +1549,28 @@ onMounted(async () => {
           <!-- Action Footer -->
           <div class="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3 dark:border-slate-800">
             <div class="flex flex-wrap gap-1.5">
+              <UButton color="neutral" variant="outline" size="xs" @click="openPreviewModal(post)">
+                <Eye class="mr-1 h-3 w-3" />
+                Post View
+              </UButton>
               <UButton v-if="post.assembled_content" color="neutral" variant="outline" size="xs" @click="copyPostText(post)">
                 <Copy class="mr-1 h-3 w-3" />
                 Copy
               </UButton>
               <UButton color="neutral" variant="outline" size="xs" @click="openEditModal(post)">
                 Edit / Media / UTM
+              </UButton>
+              <UButton
+                v-if="post.media_count === 0 && (post.website_content_id || post.source_url)"
+                color="neutral"
+                variant="ghost"
+                size="xs"
+                :loading="syncingFeaturedImageId === post.id"
+                title="Attach source post featured image"
+                @click="syncFeaturedImage(post, false)"
+              >
+                <ImagePlus class="mr-1 h-3 w-3" />
+                Grab Featured Image
               </UButton>
               <UButton color="neutral" variant="ghost" size="xs" title="Revision History" @click="openRevisions(post)">
                 <History class="h-3.5 w-3.5" />
@@ -1478,31 +1818,57 @@ onMounted(async () => {
             </p>
           </div>
 
-          <!-- Media Picker -->
+          <!-- Media Picker (Optional) -->
           <div class="space-y-2 rounded border border-slate-200 p-2.5 dark:border-slate-700">
-            <div class="flex items-center justify-between">
+            <div class="flex flex-wrap items-center justify-between gap-2">
               <span class="inline-flex items-center gap-1 font-semibold">
                 <ImagePlus class="h-3.5 w-3.5 text-teal-600" />
-                Attach Media Assets ({{ selectedMediaIds.length }} selected)
+                Attach Media Assets
+                <span class="font-normal text-slate-500">(Optional · {{ selectedMediaIds.length }} selected)</span>
               </span>
-              <UButton
-                type="button"
-                color="primary"
-                variant="outline"
-                size="xs"
-                :loading="generatingImage"
-                :disabled="generatingImage || !editForm.caption.trim()"
-                @click="generateSocialImage"
-              >
-                <ImagePlus class="mr-1 h-3.5 w-3.5" />
-                Generate Image
-              </UButton>
+              <div class="flex flex-wrap items-center gap-1.5">
+                <UButton
+                  v-if="editTarget && (editTarget.website_content_id || editTarget.source_url)"
+                  type="button"
+                  color="neutral"
+                  variant="outline"
+                  size="xs"
+                  :loading="syncingFeaturedImageId === editTarget.id"
+                  @click="syncFeaturedImage(editTarget, true)"
+                >
+                  <RefreshCw class="mr-1 h-3 w-3" />
+                  Grab Post Image
+                </UButton>
+                <UButton
+                  v-if="selectedMediaIds.length > 0"
+                  type="button"
+                  color="neutral"
+                  variant="ghost"
+                  size="xs"
+                  @click="clearSelectedMedia"
+                >
+                  <Trash2 class="mr-1 h-3 w-3" />
+                  Clear Media
+                </UButton>
+                <UButton
+                  type="button"
+                  color="primary"
+                  variant="outline"
+                  size="xs"
+                  :loading="generatingImage"
+                  :disabled="generatingImage || !editForm.caption.trim()"
+                  @click="generateSocialImage"
+                >
+                  <ImagePlus class="mr-1 h-3.5 w-3.5" />
+                  Generate Image
+                </UButton>
+              </div>
             </div>
             <p class="text-[10px] text-slate-500 dark:text-slate-400">
-              Uses Gemini Imagen; provider usage may incur charges.
+              Media attachments are optional. Click any asset to attach or remove it, or grab the latest featured image from the source post. Generating an image uses Gemini Imagen and may incur provider charges.
             </p>
             <p v-if="websiteAssets.length === 0" class="text-[11px] text-slate-500 dark:text-slate-400">
-              No media assets are available for this website.
+              No media assets are available for this website yet. You can still publish without an attachment.
             </p>
             <div v-else class="grid max-h-36 grid-cols-3 gap-2 overflow-y-auto sm:grid-cols-4">
               <button
@@ -1510,7 +1876,7 @@ onMounted(async () => {
                 :key="asset.id"
                 type="button"
                 :class="[
-                  'flex flex-col items-center rounded border p-1 text-left transition-colors',
+                  'relative flex flex-col items-center rounded border p-1 text-left transition-colors',
                   selectedMediaIds.includes(asset.id)
                     ? 'border-teal-600 bg-teal-50 dark:bg-teal-950/60'
                     : 'border-slate-200 hover:border-slate-400 dark:border-slate-700',
@@ -1518,22 +1884,68 @@ onMounted(async () => {
                 @click="toggleMediaAsset(asset.id)"
               >
                 <img
-                  v-if="mediaAssetPreviewUrl(asset)"
+                  v-if="mediaAssetPreviewUrl(asset) && !brokenMediaAssetIds[asset.id]"
                   :src="mediaAssetPreviewUrl(asset)"
                   :alt="asset.alt_text || asset.file_name"
                   class="h-12 w-full rounded object-cover"
+                  @error="brokenMediaAssetIds = { ...brokenMediaAssetIds, [asset.id]: true }"
                 >
-                <div v-else class="flex h-12 w-full items-center justify-center rounded bg-slate-100 text-[10px] text-slate-400">
-                  No preview
+                <div v-else class="flex h-12 w-full flex-col items-center justify-center rounded bg-slate-100 text-[9px] text-slate-400 dark:bg-slate-800">
+                  <ImageOff class="h-3.5 w-3.5 text-rose-400" />
+                  <span>{{ brokenMediaAssetIds[asset.id] ? 'Broken' : 'No preview' }}</span>
                 </div>
+                <span
+                  v-if="editTarget?.source_featured_media_id === asset.id"
+                  class="absolute top-1 left-1 rounded bg-teal-600/90 px-1 py-0.5 text-[8px] font-semibold text-white"
+                >
+                  Featured
+                </span>
                 <span class="mt-1 w-full truncate text-[10px]">{{ asset.file_name }}</span>
               </button>
             </div>
           </div>
 
-          <div>
-            <label class="mb-1 block font-medium">Final Output Preview</label>
-            <pre class="max-h-28 overflow-y-auto whitespace-pre-wrap rounded bg-slate-50 p-2 font-sans text-xs dark:bg-slate-950/60">{{ editedPreviewAssembled }}</pre>
+          <!-- Live Social Post View / Raw Preview -->
+          <div class="space-y-1.5">
+            <div class="flex items-center justify-between">
+              <label class="font-medium">Live Post Preview</label>
+              <div class="inline-flex rounded border border-slate-200 bg-white p-0.5 text-[10px] dark:border-slate-700 dark:bg-slate-900">
+                <button
+                  type="button"
+                  :class="['rounded px-2 py-0.5 font-medium', editPreviewMode === 'post' ? 'bg-teal-600 text-white' : 'text-slate-500']"
+                  @click="editPreviewMode = 'post'"
+                >
+                  Post View
+                </button>
+                <button
+                  type="button"
+                  :class="['rounded px-2 py-0.5 font-medium', editPreviewMode === 'raw' ? 'bg-teal-600 text-white' : 'text-slate-500']"
+                  @click="editPreviewMode = 'raw'"
+                >
+                  Raw Text
+                </button>
+              </div>
+            </div>
+            <SocialPostPreviewCard
+              v-if="editPreviewMode === 'post' && editTarget"
+              :platform-key="editTarget.platform_key"
+              :platform-display-name="editTarget.platform_display_name"
+              :profile-name="editTarget.social_profile_name"
+              :website-name="editTarget.website_name"
+              :title="editForm.title || editTarget.title"
+              :caption="editForm.caption"
+              :cta-text="editForm.cta_text || null"
+              :hashtags="editedHashtagsList"
+              :source-url="editUtmPreview || editTarget.source_url"
+              :source-title="editTarget.source_title"
+              :media-items="editPreviewMediaItems"
+              :timestamp-label="getPostTimestampLabel(editTarget)"
+              :can-refresh-featured-image="Boolean(editTarget.website_content_id || editTarget.source_url)"
+              :refreshing-image="syncingFeaturedImageId === editTarget.id"
+              compact
+              @refresh-featured-image="syncFeaturedImage(editTarget, true)"
+            />
+            <pre v-else class="max-h-28 overflow-y-auto whitespace-pre-wrap rounded bg-slate-50 p-2 font-sans text-xs dark:bg-slate-950/60">{{ editedPreviewAssembled }}</pre>
           </div>
 
           <div class="flex justify-end gap-2 pt-2">
@@ -1767,6 +2179,98 @@ onMounted(async () => {
             <UButton type="submit" color="warning" size="xs">Confirm Reject</UButton>
           </div>
         </form>
+      </template>
+    </UModal>
+
+    <!-- Full-Size Social Post View Modal -->
+    <UModal
+      v-model:open="previewModalOpen"
+      :title="`Post View — ${previewTarget?.social_profile_name || previewTarget?.website_name || ''}`"
+    >
+      <template #body>
+        <div v-if="previewTarget" class="space-y-3 text-xs">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-1">
+              <button
+                v-for="plat in [
+                  { key: 'facebook', label: 'Facebook' },
+                  { key: 'twitter', label: 'X / Twitter' },
+                  { key: 'instagram', label: 'Instagram' },
+                  { key: 'linkedin', label: 'LinkedIn' },
+                  { key: 'threads', label: 'Threads' },
+                  { key: 'pinterest', label: 'Pinterest' },
+                ]"
+                :key="plat.key"
+                type="button"
+                :class="[
+                  'rounded-md border px-2 py-1 text-[11px] font-medium transition-colors',
+                  previewPlatformOverride === plat.key
+                    ? 'border-teal-600 bg-teal-50 text-teal-800 dark:bg-teal-950/60 dark:text-teal-200'
+                    : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300',
+                ]"
+                @click="previewPlatformOverride = plat.key"
+              >
+                {{ plat.label }}
+              </button>
+            </div>
+            <UButton
+              v-if="previewTarget.website_content_id || previewTarget.source_url"
+              type="button"
+              color="neutral"
+              variant="outline"
+              size="xs"
+              :loading="syncingFeaturedImageId === previewTarget.id"
+              @click="syncFeaturedImage(previewTarget, true)"
+            >
+              <RefreshCw class="mr-1 h-3 w-3" />
+              Sync Featured Image
+            </UButton>
+          </div>
+
+          <SocialPostPreviewCard
+            :platform-key="previewPlatformOverride || previewTarget.platform_key"
+            :platform-display-name="previewTarget.platform_display_name"
+            :profile-name="previewTarget.social_profile_name"
+            :website-name="previewTarget.website_name"
+            :title="previewTarget.title"
+            :caption="previewTarget.caption"
+            :cta-text="previewTarget.cta_text"
+            :hashtags="previewTarget.hashtags"
+            :source-url="previewTarget.target_url_with_utm || previewTarget.source_url"
+            :source-title="previewTarget.source_title"
+            :media-items="buildPostPreviewMedia(previewTarget)"
+            :timestamp-label="getPostTimestampLabel(previewTarget)"
+            :can-refresh-featured-image="Boolean(previewTarget.website_content_id || previewTarget.source_url)"
+            :refreshing-image="syncingFeaturedImageId === previewTarget.id"
+            @refresh-featured-image="syncFeaturedImage(previewTarget, true)"
+          />
+
+          <div class="flex justify-end gap-2 pt-1">
+            <UButton
+              v-if="previewTarget.assembled_content"
+              type="button"
+              color="neutral"
+              variant="outline"
+              size="xs"
+              @click="copyPostText(previewTarget)"
+            >
+              <Copy class="mr-1 h-3 w-3" />
+              Copy Text
+            </UButton>
+            <UButton
+              type="button"
+              color="neutral"
+              variant="outline"
+              size="xs"
+              @click="previewModalOpen = false; openEditModal(previewTarget)"
+            >
+              Edit / Media / UTM
+            </UButton>
+            <UButton type="button" color="primary" size="xs" @click="previewModalOpen = false">
+              Close
+            </UButton>
+          </div>
+        </div>
       </template>
     </UModal>
 

@@ -70,3 +70,16 @@ Assuming Git, Nginx, MySQL, Python 3.12, Node 22.12+, and PM2 are already instal
 - **Official API Publishers & Manual Workflow:** Facebook Pages (`v27.0`), Instagram Graph (`v27.0`), Google Business Profile (`v1`/`v4`), Threads, LinkedIn (`/rest/posts`), Pinterest (`v5`), X (`v2` with explicit pay-per-use opt-in), and zero-cost Manual Publishing (`Copy Content` + `Download Media` + `Mark as Published`).
 - **OAuth 2.0 / PKCE & Security:** Single-use hashed `OAuthStateSession`, Fernet secret storage, `TrustedPublisherHttpClient` HTTPS host allowlist, Pillow image normalization preserving originals, and 24-hour tokenized `/api/v1/public-media/{token}` delivery.
 - **Durable Publishing & Scheduling:** 11-point preflight verification, MySQL `SELECT ... FOR UPDATE` job claiming, timeout -> `VerificationRequired` reconciliation, aaPanel Cron (`python -m app.cli run-due-publishes`), FullCalendar Standard monthly/weekly/daily UI (`/publishing-calendar`), Connected Accounts (`/connected-accounts`), and permanent `publication_records` history + CSV export.
+
+
+## Phase 6 Automation Engine
+
+Open **Automation** to configure independent website rules, preview a dry run,
+inspect job history, or pause the engine. The Dashboard daily activity section
+uses saved application records. Individual rules start disabled, and deferred
+integrations show their dependency status.
+
+- [Automation operation and data flow](docs/AUTOMATION_ENGINE.md)
+- [aaPanel Cron and Supervisor setup](docs/AAPANEL_SCHEDULER_SETUP.md)
+- [Phase 6 verification](docs/PHASE_6_VERIFICATION.md)
+- [Deferred administrator QA](docs/DEFERRED_ISSUES.md)

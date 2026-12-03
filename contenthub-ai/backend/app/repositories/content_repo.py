@@ -68,6 +68,8 @@ class ContentRepositoryProtocol(Protocol):
         self, website_id: int, *, limit: int | None = None
     ) -> list[WebsiteContent]: ...
 
+    def list_active_titles_and_urls(self, website_id: int) -> list[tuple[str, str]]: ...
+
     def count_by_website(self, website_id: int) -> int: ...
 
     def count_all(
@@ -233,6 +235,7 @@ class SQLAlchemyContentRepository:
         counts = {
             "total_discovered": count_active(),
             "total_extracted": count_active(content.extraction_status == "extracted"),
+            "indexed_count": count_active(content.google_index_status == "indexed"),
             **{
                 f"{kind}_count": count_active(content.content_type == kind)
                 for kind in content_types
@@ -323,6 +326,14 @@ class SQLAlchemyContentRepository:
         if limit is not None:
             stmt = stmt.limit(limit)
         return list(self.db.execute(stmt).scalars().all())
+
+    def list_active_titles_and_urls(self, website_id: int) -> list[tuple[str, str]]:
+        stmt = select(WebsiteContent.title, WebsiteContent.url).where(
+            WebsiteContent.website_id == website_id,
+            WebsiteContent.is_excluded.is_(False),
+            WebsiteContent.status.not_in(("archived", "excluded")),
+        )
+        return [(title, url) for title, url in self.db.execute(stmt).tuples()]
 
     def count_by_website(self, website_id: int) -> int:
         stmt = (

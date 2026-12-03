@@ -95,7 +95,11 @@ class AiRepositoryProtocol(Protocol):
 
     # Jobs
     def create_job(self, data: dict[str, Any]) -> AiGenerationJob: ...
-    def get_job_by_id(self, job_id: int) -> AiGenerationJob | None: ...
+    def get_job_by_id(self, job_id: int, *, for_update: bool = False) -> AiGenerationJob | None: ...
+    def get_latest_article_job(
+        self, website_id: int, article_id: int
+    ) -> AiGenerationJob | None: ...
+    def rollback(self) -> None: ...
     def get_job_by_idempotency_key(self, idempotency_key: str) -> AiGenerationJob | None: ...
     def list_jobs(
         self,
@@ -106,7 +110,7 @@ class AiRepositoryProtocol(Protocol):
         page_size: int = 25,
     ) -> tuple[list[AiGenerationJob], int]: ...
     def list_due_jobs(
-        self, *, now: datetime | None = None, limit: int = 20
+        self, *, now: datetime | None = None, limit: int = 20, manual_only: bool = False
     ) -> list[AiGenerationJob]: ...
     def claim_job(self, job_id: int, *, worker_id: str) -> AiGenerationJob | None: ...
     def count_processing_jobs(self) -> int: ...
@@ -115,7 +119,9 @@ class AiRepositoryProtocol(Protocol):
     def count_jobs_by_status(self, status: str) -> int: ...
 
     # Logs & Usage
-    def create_log(self, data: dict[str, Any]) -> AiGenerationLog: ...
+    def create_log(
+        self, data: dict[str, Any], *, commit: bool = True
+    ) -> AiGenerationLog: ...
     def get_log_by_id(self, log_id: int) -> AiGenerationLog | None: ...
     def list_logs(
         self,
@@ -536,8 +542,28 @@ class SQLAlchemyAiRepository:
         self.db.refresh(row)
         return row
 
-    def get_job_by_id(self, job_id: int) -> AiGenerationJob | None:
+    def get_job_by_id(self, job_id: int, *, for_update: bool = False) -> AiGenerationJob | None:
+        if for_update:
+            return self.db.get(
+                AiGenerationJob, job_id, with_for_update=True, populate_existing=True
+            )
         return self.db.get(AiGenerationJob, job_id)
+
+    def get_latest_article_job(self, website_id: int, article_id: int) -> AiGenerationJob | None:
+        stmt = (
+            select(AiGenerationJob)
+            .where(
+                AiGenerationJob.website_id == website_id,
+                AiGenerationJob.job_type == "article_generation",
+                AiGenerationJob.job_payload_json["article_id"].as_integer() == article_id,
+            )
+            .order_by(AiGenerationJob.id.desc())
+            .limit(1)
+        )
+        return self.db.execute(stmt).scalar_one_or_none()
+
+    def rollback(self) -> None:
+        self.db.rollback()
 
     def get_job_by_idempotency_key(self, idempotency_key: str) -> AiGenerationJob | None:
         stmt = select(AiGenerationJob).where(AiGenerationJob.idempotency_key == idempotency_key)
@@ -571,13 +597,14 @@ class SQLAlchemyAiRepository:
         return items, total
 
     def list_due_jobs(
-        self, *, now: datetime | None = None, limit: int = 20
+        self, *, now: datetime | None = None, limit: int = 20, manual_only: bool = False
     ) -> list[AiGenerationJob]:
         current = (now or utc_now_naive()).replace(tzinfo=None)
         stmt = (
             select(AiGenerationJob)
             .where(
                 AiGenerationJob.status.in_(("queued", "deferred")),
+                AiGenerationJob.job_payload_json["automation_run_id"].as_integer().is_(None),
                 or_(
                     AiGenerationJob.next_retry_at.is_(None),
                     AiGenerationJob.next_retry_at <= current,
@@ -586,6 +613,8 @@ class SQLAlchemyAiRepository:
             .order_by(AiGenerationJob.id.asc())
             .limit(limit)
         )
+        if manual_only:
+            stmt = stmt.where(AiGenerationJob.trigger_type != "auto_scan")
         return list(self.db.execute(stmt).scalars().all())
 
     def claim_job(self, job_id: int, *, worker_id: str) -> AiGenerationJob | None:
@@ -666,11 +695,14 @@ class SQLAlchemyAiRepository:
     # --------------------------------------------------------------------------
     # Logs & Usage
     # --------------------------------------------------------------------------
-    def create_log(self, data: dict[str, Any]) -> AiGenerationLog:
+    def create_log(
+        self, data: dict[str, Any], *, commit: bool = True
+    ) -> AiGenerationLog:
         row = AiGenerationLog(**data, created_at=utc_now_naive())
         self.db.add(row)
-        self.db.commit()
-        self.db.refresh(row)
+        if commit:
+            self.db.commit()
+            self.db.refresh(row)
         return row
 
     def get_log_by_id(self, log_id: int) -> AiGenerationLog | None:

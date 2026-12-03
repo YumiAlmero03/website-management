@@ -98,6 +98,11 @@ class InMemorySocialProfileRepository:
     def get_by_id(self, profile_id: int) -> SocialProfile | None:
         return self._profiles.get(profile_id)
 
+    def medium_block_reason(
+        self, profile: SocialProfile, *, external: bool = False
+    ) -> str | None:
+        return None
+
     def create(self, data: dict[str, Any]) -> SocialProfile:
         self._seq += 1
         now = utc_now_naive()
@@ -502,13 +507,15 @@ class InMemoryAiRepository:
         return rows[start : start + page_size], total
 
     def list_due_jobs(
-        self, *, now: datetime | None = None, limit: int = 20
+        self, *, now: datetime | None = None, limit: int = 20, manual_only: bool = False
     ) -> list[AiGenerationJob]:
         current = (now or utc_now_naive()).replace(tzinfo=None)
         rows = [
             r
             for r in self._jobs.values()
             if r.status in {"queued", "deferred"}
+            and (r.job_payload_json or {}).get("automation_run_id") is None
+            and (not manual_only or r.trigger_type != "auto_scan")
             and (r.next_retry_at is None or r.next_retry_at <= current)
         ]
         rows.sort(key=lambda r: r.id)

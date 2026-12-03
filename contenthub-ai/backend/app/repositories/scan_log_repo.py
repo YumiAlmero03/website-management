@@ -6,6 +6,7 @@ from typing import Any, Protocol
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
+from app.core.exceptions import ConflictError, NotFoundError
 from app.models.base import utc_now_naive
 from app.models.website import Website
 from app.models.website_scan_item import WebsiteScanItem
@@ -54,6 +55,7 @@ class ScanLogRepositoryProtocol(Protocol):
         trigger_type: str,
         scan_mode: str = "full",
         status: str = "pending",
+        exclusive: bool = False,
     ) -> WebsiteScanLog: ...
 
     def claim_pending(self, scan_id: int) -> WebsiteScanLog | None: ...
@@ -208,7 +210,10 @@ class SQLAlchemyScanLogRepository:
         trigger_type: str,
         scan_mode: str = "full",
         status: str = "pending",
+        exclusive: bool = False,
     ) -> WebsiteScanLog:
+        if exclusive:
+            self._lock_website_for_enqueue(website_id)
         now = utc_now_naive()
         scan = WebsiteScanLog(
             website_id=website_id,
@@ -223,6 +228,36 @@ class SQLAlchemyScanLogRepository:
         self.db.commit()
         self.db.refresh(scan)
         return scan
+
+    def _lock_website_for_enqueue(self, website_id: int) -> None:
+        """Serialize all enqueue paths per website before inserting a pending scan."""
+        site = self.db.scalar(
+            select(Website)
+            .where(Website.id == website_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if site is None:
+            self.db.rollback()
+            raise NotFoundError(f"Website #{website_id} not found.")
+        if site.status == "archived":
+            self.db.rollback()
+            raise ConflictError("Archived websites cannot be scanned.")
+        # A normal consistent read can continue seeing the caller's earlier
+        # snapshot under MySQL's default REPEATABLE READ after waiting for the site.
+        active_id = self.db.scalar(
+            select(WebsiteScanLog.id)
+            .where(
+                WebsiteScanLog.website_id == website_id,
+                WebsiteScanLog.status.in_(ACTIVE_SCAN_STATUSES),
+            )
+            .limit(1)
+            .with_for_update()
+        )
+        if active_id is not None:
+            name = site.name
+            self.db.rollback()
+            raise ConflictError(f"A scan is already active for website '{name}'.")
 
     def claim_pending(self, scan_id: int) -> WebsiteScanLog | None:
         stmt = (

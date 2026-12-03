@@ -59,7 +59,10 @@ from app.schemas.publishing import (
 )
 from app.schemas.social_post import SocialPostResponse
 from app.services.ai.response_validator import measure_platform_character_count
+from app.services.content.media import MediaAssetProcessor, MediaValidationError
+from app.services.content.metadata import extract_html_metadata
 from app.services.monitoring.health_service import HealthService
+from app.services.publishers.backlinks import publication_permalink
 from app.services.publishers.base import PublishMediaInput, PublishRequest
 from app.services.publishers.exceptions import PublisherError, VerificationRequiredError
 from app.services.publishers.media import (
@@ -71,6 +74,7 @@ from app.services.publishers.validator import (
     assemble_publish_caption,
     validate_publish_preflight,
 )
+from app.services.scanner.exceptions import ScannerError
 from app.services.scanner.security import SafeHttpFetcher
 from app.services.settings_service import SettingsService
 from app.services.social_post_service import SocialPostService
@@ -312,6 +316,169 @@ class PublishingService:
         )
         return [self._build_media_attachment_response(r) for r in rows]
 
+    def _is_media_asset_reachable(self, asset: Any) -> bool:
+        if asset is None:
+            return False
+        if asset.file_path:
+            root = self.settings.resolved_storage_root.resolve()
+            candidate = (root / asset.file_path).resolve()
+            return str(candidate).startswith(str(root)) and candidate.is_file()
+        src = (asset.source_url or "").strip()
+        if not src.startswith(("http://", "https://")):
+            return False
+        try:
+            resp = self.fetcher.fetch(
+                src,
+                accept="image/jpeg,image/png,image/webp,image/gif,*/*;q=0.5",
+                max_bytes=self.settings.media_max_file_bytes,
+                timeout_seconds=min(self.settings.media_download_timeout_seconds, 10.0),
+            )
+            if not (200 <= resp.status_code < 400):
+                return False
+            ctype = (resp.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+            return not ctype or ctype.startswith("image/") or ctype == "application/octet-stream"
+        except Exception:
+            return False
+
+    def sync_post_featured_image(
+        self,
+        post_id: int,
+        *,
+        force_refresh: bool = False,
+        attach_to_post: bool = True,
+        user_id: int | None,
+        ip_address: str | None,
+    ) -> SocialPostResponse:
+        post = self.post_repo.get_by_id(post_id)
+        if post is None:
+            raise NotFoundError(f"Social draft #{post_id} not found.")
+        website = self.website_repo.get_by_id(post.website_id)
+        content = (
+            self.content_repo.get_by_id(post.website_content_id)
+            if post.website_content_id
+            else None
+        )
+        page_url = (
+            (content.canonical_url or content.url)
+            if content is not None and (content.canonical_url or content.url)
+            else post.source_url
+        )
+        old_content_asset = (
+            self.media_repo.get_by_id(content.featured_media_id)
+            if content is not None and content.featured_media_id
+            else None
+        )
+
+        target_asset = None
+        if not force_refresh and self._is_media_asset_reachable(old_content_asset):
+            target_asset = old_content_asset
+
+        if target_asset is None and page_url:
+            try:
+                page_resp = self.fetcher.fetch(
+                    page_url,
+                    accept="text/html,application/xhtml+xml,*/*;q=0.8",
+                    timeout_seconds=15.0,
+                )
+            except Exception as exc:
+                raise ValidationAppError(
+                    f"Could not fetch source page to refresh featured image: {exc}"
+                ) from exc
+            if page_resp.status_code >= 400:
+                raise ValidationAppError(
+                    f"Source page returned HTTP {page_resp.status_code}; "
+                    "cannot read featured image."
+                )
+            meta = extract_html_metadata(
+                page_resp.text,
+                page_url=page_resp.final_url or page_url,
+                domain=website.domain if website else None,
+            )
+            if meta.featured_image_url:
+                processor = MediaAssetProcessor(
+                    settings=self.settings,
+                    fetcher=self.fetcher,
+                    media_repo=self.media_repo,
+                )
+                try:
+                    target_asset = processor.process_featured_image(
+                        source_url=meta.featured_image_url,
+                        website_id=post.website_id,
+                        alt_text=meta.featured_image_alt
+                        or meta.title
+                        or (content.title if content else None),
+                    )
+                except (MediaValidationError, ScannerError) as exc:
+                    raise ValidationAppError(
+                        f"Source featured image failed validation: {exc}"
+                    ) from exc
+                if target_asset is not None and not self._is_media_asset_reachable(target_asset):
+                    raise ValidationAppError(
+                        "The source page's featured image URL is currently unreachable or broken."
+                    )
+                if (
+                    target_asset is not None
+                    and content is not None
+                    and content.featured_media_id != target_asset.id
+                ):
+                    self.content_repo.update(content.id, {"featured_media_id": target_asset.id})
+
+        if target_asset is None:
+            raise ValidationAppError(
+                "No valid featured image was found for the source post."
+            )
+
+        if attach_to_post:
+            stale_id = (
+                old_content_asset.id
+                if old_content_asset is not None and old_content_asset.id != target_asset.id
+                else None
+            )
+            existing_rows = self.pub_repo.list_post_media(post.id)
+            next_items: list[dict[str, Any]] = [
+                {
+                    "media_asset_id": target_asset.id,
+                    "sort_order": 0,
+                    "role": "primary",
+                    "alt_text": target_asset.alt_text,
+                    "is_prepared": False,
+                }
+            ]
+            seen_ids = {target_asset.id}
+            for row in existing_rows:
+                if row.media_asset_id in seen_ids or row.media_asset_id == stale_id:
+                    continue
+                seen_ids.add(row.media_asset_id)
+                next_items.append(
+                    {
+                        "media_asset_id": row.media_asset_id,
+                        "sort_order": len(next_items),
+                        "role": "gallery",
+                        "alt_text": row.alt_text,
+                        "is_prepared": False,
+                    }
+                )
+            self.pub_repo.replace_post_media(post.id, next_items)
+            if post.featured_media_id != target_asset.id:
+                self.post_repo.update_post(
+                    post.id,
+                    {"featured_media_id": target_asset.id},
+                    create_revision=False,
+                )
+
+        self.activity_repo.create(
+            user_id=user_id,
+            actor_type="admin",
+            category="social_posts",
+            action="social_post.featured_image_synced",
+            level="info",
+            message=f"Synced featured image #{target_asset.id} for social draft #{post.id}.",
+            metadata={"social_post_id": post.id, "media_asset_id": target_asset.id},
+            ip_address=ip_address,
+        )
+        refreshed = self.post_repo.get_by_id(post.id) or post
+        return self.post_service.to_response(refreshed)
+
     def _gather_preflight_context(self, post: SocialPost) -> dict[str, Any]:
         website = self.website_repo.get_by_id(post.website_id)
         profile = self.profile_repo.get_by_id(post.social_profile_id)
@@ -363,12 +530,15 @@ class PublishingService:
         if post is None:
             raise NotFoundError(f"Social draft #{post_id} not found.")
         ctx = self._gather_preflight_context(post)
+        profile: SocialProfile | None = ctx["profile"]
+        platform: Platform | None = ctx["platform"]
+        conn: SocialProfileConnection | None = ctx["connection"]
         res = validate_publish_preflight(
             website=ctx["website"],
             post=post,
-            profile=ctx["profile"],
-            platform=ctx["platform"],
-            connection=ctx["connection"],
+            profile=profile,
+            platform=platform,
+            connection=conn,
             content_approval=ctx["content_approval"],
             content_keyword=ctx["content_keyword"],
             media_rows=ctx["media_rows"],
@@ -376,11 +546,14 @@ class PublishingService:
             active_job=ctx["active_job"],
             daily_published_count=ctx["daily_count"],
             latest_profile_publication=ctx["latest_profile_pub"],
+            medium_block_reason=(
+                self.profile_repo.medium_block_reason(
+                    profile, external=profile.publishing_method == "api"
+                )
+                if profile else None
+            ),
             confirm_paid_api=confirm_paid_api,
         )
-        profile: SocialProfile | None = ctx["profile"]
-        platform: Platform | None = ctx["platform"]
-        conn: SocialProfileConnection | None = ctx["connection"]
         assembled = assemble_publish_caption(post)
         char_count = (
             measure_platform_character_count(assembled, platform)
@@ -482,6 +655,9 @@ class PublishingService:
             active_job=ctx["active_job"],
             daily_published_count=ctx["daily_count"],
             latest_profile_publication=ctx["latest_profile_pub"],
+            medium_block_reason=(
+                self.profile_repo.medium_block_reason(profile, external=True) if profile else None
+            ),
             target_method="api",
             confirm_paid_api=payload.confirm_paid_api,
         )
@@ -593,6 +769,12 @@ class PublishingService:
             media_rows=ctx["media_rows"],
             existing_published_record=ctx["existing_pub"],
             active_job=check_active_job,
+            medium_block_reason=(
+                self.profile_repo.medium_block_reason(
+                    profile, external=profile.publishing_method == "api"
+                )
+                if profile else None
+            ),
             target_method=profile.publishing_method if profile else "manual",
             confirm_paid_api=payload.confirm_paid_api,
         )
@@ -827,6 +1009,9 @@ class PublishingService:
             else None
         )
 
+        if not publication_permalink(raw_url, profile, platform.platform_key if platform else None):
+            raise ValidationAppError("Enter the individual published post URL.")
+
         # Cancel any pending schedule/job cleanly
         for sched in self.pub_repo.list_active_schedules_for_post(post.id):
             self.pub_repo.update_schedule(sched.id, {"status": "manually_published"})
@@ -850,6 +1035,8 @@ class PublishingService:
                 "published_url": raw_url[:1000],
                 "external_post_id": ext_id,
                 "last_publish_error": None,
+                "backlink_status": "not_checked",
+                "backlink_checked_at": None,
             },
             create_revision=False,
         )
@@ -1039,6 +1226,12 @@ class PublishingService:
             active_job=None,
             daily_published_count=ctx["daily_count"],
             latest_profile_publication=ctx["latest_profile_pub"],
+            medium_block_reason=(
+                self.profile_repo.medium_block_reason(
+                    profile, external=claimed.publishing_method == "api"
+                )
+                if profile else None
+            ),
             target_method=claimed.publishing_method,
             confirm_paid_api=confirm_paid,
         )
@@ -1061,6 +1254,18 @@ class PublishingService:
         if claimed.publishing_schedule_id:
             self.pub_repo.update_schedule(claimed.publishing_schedule_id, {"status": "publishing"})
 
+        if reason := self.profile_repo.medium_block_reason(
+            profile, external=claimed.publishing_method == "api"
+        ):
+            return self._mark_job_failed(
+                claimed=claimed,
+                post=post,
+                profile=profile,
+                platform=platform,
+                category="policy_restriction",
+                message=reason,
+                http_status=None,
+            )
         adapter = self.registry.get(
             platform.platform_key, publishing_method=claimed.publishing_method
         )
@@ -1178,6 +1383,7 @@ class PublishingService:
         summary: dict[str, Any],
     ) -> PublishingJobResponse:
         now = utc_now_naive()
+        pub_url = publication_permalink(pub_url, profile, platform.platform_key)
         site = self.website_repo.get_by_id(post.website_id)
         content = (
             self.content_repo.get_by_id(post.website_content_id)
@@ -1210,6 +1416,8 @@ class PublishingService:
                 "external_post_id": ext_id,
                 "published_url": pub_url,
                 "last_publish_error": None,
+                "backlink_status": "not_checked",
+                "backlink_checked_at": None,
             },
         )
         self.profile_repo.update(profile.id, {"last_published_at": now})
@@ -1432,6 +1640,10 @@ class PublishingService:
 
         resolution = payload.resolution.strip().lower()
         if resolution == "confirm_published":
+            if payload.published_url and not publication_permalink(
+                payload.published_url, profile, platform.platform_key,
+            ):
+                raise ValidationAppError("Enter the individual published post URL.")
             return self._record_publish_success(
                 claimed=job,
                 post=post,
@@ -1444,6 +1656,10 @@ class PublishingService:
                 summary={"reconciled_by": "admin", "notes": payload.notes},
             )
         if resolution == "confirm_missing":
+            if reason := self.profile_repo.medium_block_reason(
+                profile, external=job.publishing_method == "api"
+            ):
+                raise ConflictError(reason)
             reset = self.pub_repo.update_job(
                 job.id,
                 {
@@ -1474,6 +1690,8 @@ class PublishingService:
             assert reset is not None
             return self._to_job_response(reset)
 
+        if reason := self.profile_repo.medium_block_reason(profile, external=True):
+            raise ConflictError(reason)
         adapter = self.registry.get(platform.platform_key, publishing_method="api")
         rec = adapter.reconcile_publication(
             request=PublishRequest(
@@ -1572,6 +1790,12 @@ class PublishingService:
             raise ConflictError(f"Job #{job.id} is already {job.status}.")
         if self.pub_repo.get_latest_published_for_post(job.social_post_id) is not None:
             raise ConflictError("Post has already been published; duplicate retry blocked.")
+        post = self.post_repo.get_by_id(job.social_post_id)
+        profile = self.profile_repo.get_by_id(post.social_profile_id) if post else None
+        if profile and (reason := self.profile_repo.medium_block_reason(
+            profile, external=job.publishing_method == "api"
+        )):
+            raise ConflictError(reason)
 
         now = utc_now_naive()
         reset = self.pub_repo.update_job(
@@ -1791,6 +2015,12 @@ class PublishingService:
         events.sort(key=lambda e: e.start_utc)
         return CalendarResponse(timezone=default_tz, events=events)
 
+    def _record_permalink(self, row: PublicationRecord) -> str | None:
+        profile = (
+            self.profile_repo.get_by_id(row.social_profile_id) if row.social_profile_id else None
+        )
+        return publication_permalink(row.published_url, profile, row.platform_key)
+
     def _to_record_response(self, row: PublicationRecord) -> PublicationRecordResponse:
         now = utc_now()
         return PublicationRecordResponse(
@@ -1814,7 +2044,7 @@ class PublishingService:
             scheduled_at=ensure_utc(row.scheduled_at),
             published_at=ensure_utc(row.published_at),
             external_post_id=row.external_post_id,
-            published_url=row.published_url,
+            published_url=self._record_permalink(row),
             caption_snapshot=row.caption_snapshot,
             hashtags=list(row.hashtags_snapshot_json or []),
             source_url=row.source_url,
@@ -1915,7 +2145,7 @@ class PublishingService:
                     r.scheduled_at.isoformat() if r.scheduled_at else "",
                     r.published_at.isoformat() if r.published_at else "",
                     r.external_post_id or "",
-                    r.published_url or "",
+                    self._record_permalink(r) or "",
                     r.attempt_count,
                     r.last_http_status or "",
                     r.error_summary or "",

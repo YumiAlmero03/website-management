@@ -19,6 +19,7 @@ from app.repositories.activity_log_repo import SQLAlchemyActivityLogRepository
 from app.repositories.ai_repo import SQLAlchemyAiRepository
 from app.repositories.category_repo import SQLAlchemyWebsiteCategoryRepository
 from app.repositories.content_repo import SQLAlchemyContentRepository
+from app.repositories.editorial_repo import SQLAlchemyEditorialRepository
 from app.repositories.keyword_approval_repo import SQLAlchemyKeywordApprovalRepository
 from app.repositories.media_repo import SQLAlchemyMediaRepository
 from app.repositories.publishing_repo import SQLAlchemyPublishingRepository
@@ -34,7 +35,9 @@ from app.services.ai.gemini import GeminiSdkProvider
 from app.services.ai.generation_service import AiGenerationService
 from app.services.auth_service import AuthService
 from app.services.content_approval_service import ContentApprovalService
+from app.services.editorial.article_publishing_service import ArticlePublishingService
 from app.services.indexing_service import IndexingService
+from app.services.monitoring.cron import CronOutcome, track_run
 from app.services.monitoring.health_service import HealthService
 from app.services.publishers.registry import PublisherAdapterRegistry
 from app.services.publishing_service import PublishingService
@@ -64,6 +67,18 @@ def _build_ai_generation_service(db: Session, settings: Settings) -> AiGeneratio
         ),
         provider_client=GeminiSdkProvider(),
         keyword_approval_repo=SQLAlchemyKeywordApprovalRepository(db),
+        editorial_repo=SQLAlchemyEditorialRepository(db),
+    )
+
+
+def _build_article_publishing_service(db: Session, settings: Settings) -> ArticlePublishingService:
+    from app.services.mediums import MediumService
+
+    return ArticlePublishingService(
+        settings=settings,
+        website_repo=SQLAlchemyWebsiteRepository(db),
+        editorial_repo=SQLAlchemyEditorialRepository(db),
+        medium_service=MediumService(db),
     )
 
 
@@ -287,8 +302,13 @@ def run_single_scan(
         db.close()
 
 
-def run_due_scans(*, executor: ScanExecutorService | None = None) -> int:
+def run_due_scans(
+    *,
+    executor: ScanExecutorService | None = None,
+    outcome: CronOutcome | None = None,
+) -> int:
     """Cron entrypoint: acquires a MySQL advisory lock and runs due website scans sequentially."""
+    outcome = outcome or CronOutcome()
     if executor is not None:
         summary = executor.run_due_scheduled_scans()
         print(
@@ -305,13 +325,25 @@ def run_due_scans(*, executor: ScanExecutorService | None = None) -> int:
     lock_acquired = False
     try:
         got = db.execute(text("SELECT GET_LOCK(:name, 0)"), {"name": lock_name}).scalar()
+        if got is None:
+            outcome.set("failed", "MySQL could not acquire the scheduler lock. Check MySQL.")
+            return 1
         if got != 1:
+            outcome.set("skipped", "Another run already holds the scheduler lock.")
             print("Another scheduled scan process already holds the MySQL advisory lock; exiting.")
             return 0
         lock_acquired = True
 
         service = _build_scan_executor(db, settings)
         summary = service.run_due_scheduled_scans()
+        if summary.scans_failed:
+            outcome.set(
+                "failed", f"{summary.scans_failed} scan(s) failed. See website scan history."
+            )
+        elif summary.paused_by_resource_guardian:
+            outcome.set("deferred", "Resource Guardian paused scheduled scans.")
+        else:
+            outcome.set("succeeded", f"{summary.scans_executed} scan(s) executed.")
         print(
             f"Due scans summary: guardian={summary.guardian_status}, "
             f"paused={summary.paused_by_resource_guardian}, "
@@ -322,6 +354,7 @@ def run_due_scans(*, executor: ScanExecutorService | None = None) -> int:
         )
         return 0
     except SQLAlchemyError as exc:
+        outcome.set("failed", f"MySQL operation failed ({type(exc).__name__}). Check MySQL.")
         print(f"Scheduled scan DB error ({type(exc).__name__}): {exc}", file=sys.stderr)
         return 1
     finally:
@@ -361,7 +394,13 @@ def run_single_ai_job(
         db.close()
 
 
-def run_pending_ai_jobs(*, limit: int = 10, service: AiGenerationService | None = None) -> int:
+def run_pending_ai_jobs(
+    *,
+    limit: int = 10,
+    service: AiGenerationService | None = None,
+    outcome: CronOutcome | None = None,
+) -> int:
+    outcome = outcome or CronOutcome()
     if service is not None:
         results = service.run_pending_jobs(limit=limit)
         print(f"Processed {len(results)} pending/deferred AI generation job(s).")
@@ -373,15 +412,31 @@ def run_pending_ai_jobs(*, limit: int = 10, service: AiGenerationService | None 
     lock_acquired = False
     try:
         got = db.execute(text("SELECT GET_LOCK(:name, 0)"), {"name": lock_name}).scalar()
+        if got is None:
+            outcome.set("failed", "MySQL could not acquire the scheduler lock. Check MySQL.")
+            return 1
         if got != 1:
+            outcome.set("skipped", "Another run already holds the scheduler lock.")
             print("Another AI worker already holds the MySQL advisory lock; exiting.")
             return 0
         lock_acquired = True
         gen_service = _build_ai_generation_service(db, settings)
         results = gen_service.run_pending_jobs(limit=limit)
+        failed = sum(
+            job.status in {"failed", "partially_completed", "verification_required"}
+            for job in results
+        )
+        deferred = sum(job.status == "deferred" for job in results)
+        if failed:
+            outcome.set("failed", f"{failed} job(s) need attention. See AI Management.")
+        elif deferred:
+            outcome.set("deferred", f"{deferred} job(s) deferred. See AI Management.")
+        else:
+            outcome.set("succeeded", f"{len(results)} job(s) processed.")
         print(f"Processed {len(results)} pending/deferred AI generation job(s).")
         return 0
     except SQLAlchemyError as exc:
+        outcome.set("failed", f"MySQL operation failed ({type(exc).__name__}). Check MySQL.")
         print(f"AI job worker DB error ({type(exc).__name__}): {exc}", file=sys.stderr)
         return 1
     finally:
@@ -421,7 +476,13 @@ def run_single_publish_job(
         db.close()
 
 
-def run_due_publishes(*, limit: int = 10, service: PublishingService | None = None) -> int:
+def run_due_publishes(
+    *,
+    limit: int = 10,
+    service: PublishingService | None = None,
+    outcome: CronOutcome | None = None,
+) -> int:
+    outcome = outcome or CronOutcome()
     if service is not None:
         results = service.run_due_jobs(limit=limit)
         print(f"Processed {len(results)} due publishing job(s).")
@@ -433,21 +494,55 @@ def run_due_publishes(*, limit: int = 10, service: PublishingService | None = No
     lock_acquired = False
     try:
         got = db.execute(text("SELECT GET_LOCK(:name, 0)"), {"name": lock_name}).scalar()
+        if got is None:
+            outcome.set("failed", "MySQL could not acquire the scheduler lock. Check MySQL.")
+            return 1
         if got != 1:
+            outcome.set("skipped", "Another run already holds the scheduler lock.")
             print("Another publishing worker already holds the MySQL advisory lock; exiting.")
             return 0
         lock_acquired = True
         pub_service = _build_publishing_service(db, settings)
         results = pub_service.run_due_jobs(limit=limit)
+        failed = sum(
+            job.status in {"failed", "partially_completed", "verification_required"}
+            for job in results
+        )
+        deferred = sum(job.status == "deferred" for job in results)
+        if failed:
+            outcome.set("failed", f"{failed} job(s) need attention. See the publishing calendar.")
+        elif deferred:
+            outcome.set("deferred", f"{deferred} job(s) deferred. See the publishing calendar.")
+        else:
+            outcome.set("succeeded", f"{len(results)} job(s) processed.")
         print(f"Processed {len(results)} due publishing job(s).")
         return 0
     except SQLAlchemyError as exc:
+        outcome.set("failed", f"MySQL operation failed ({type(exc).__name__}). Check MySQL.")
         print(f"Publishing worker DB error ({type(exc).__name__}): {exc}", file=sys.stderr)
         return 1
     finally:
         if lock_acquired:
             with contextlib.suppress(SQLAlchemyError):
                 db.execute(text("SELECT RELEASE_LOCK(:name)"), {"name": lock_name})
+        db.close()
+
+
+def run_single_article_publication_job(*, job_id: int) -> int:
+    settings = get_settings()
+    db = get_session_factory()()
+    try:
+        service = _build_article_publishing_service(db, settings)
+        job = service.execute_job(job_id)
+        print(
+            f"Article publication job #{job.id}: status={job.status}, "
+            f"attempts={job.attempts}, error={job.error_message or 'none'}"
+        )
+        return 0 if job.status in {"completed", "verification_required"} else 1
+    except (AppError, SQLAlchemyError) as exc:
+        print(f"Article publication worker error: {exc}", file=sys.stderr)
+        return 1
+    finally:
         db.close()
 
 
@@ -475,7 +570,12 @@ def run_indexing_job(*, job_id: int) -> int:
         db.close()
 
 
-def run_daily_indexing(*, service: IndexingService | None = None) -> int:
+def run_daily_indexing(
+    *,
+    service: IndexingService | None = None,
+    outcome: CronOutcome | None = None,
+) -> int:
+    outcome = outcome or CronOutcome()
     if service is not None:
         summary = service.run_daily_indexing(execute_inline=True)
         print(
@@ -492,7 +592,11 @@ def run_daily_indexing(*, service: IndexingService | None = None) -> int:
     lock_acquired = False
     try:
         got = db.execute(text("SELECT GET_LOCK(:name, 0)"), {"name": lock_name}).scalar()
+        if got is None:
+            outcome.set("failed", "MySQL could not acquire the scheduler lock. Check MySQL.")
+            return 1
         if got != 1:
+            outcome.set("skipped", "Another run already holds the scheduler lock.")
             print("Another indexing worker already holds the MySQL advisory lock; exiting.")
             return 0
         lock_acquired = True
@@ -502,6 +606,14 @@ def run_daily_indexing(*, service: IndexingService | None = None) -> int:
             health_service=HealthService(settings=settings),
         )
         summary = idx_service.run_daily_indexing(execute_inline=True)
+        if summary["state"] == "failed" or summary["failed"]:
+            outcome.set(
+                "failed", f"Indexing reported {summary['failed']} failed URL(s). See SEO settings."
+            )
+        elif summary["state"] == "deferred":
+            outcome.set("deferred", "Indexing deferred. See SEO settings for job details.")
+        else:
+            outcome.set("succeeded", f"{summary['processed']} URL(s) processed.")
         print(
             f"Daily indexing summary: state={summary['state']}, "
             f"processed={summary['processed']}/{summary['total']}, "
@@ -510,9 +622,11 @@ def run_daily_indexing(*, service: IndexingService | None = None) -> int:
         )
         return 0
     except AppError as exc:
+        outcome.set("failed", "Indexing could not start. Check the indexing server log.")
         print(f"Daily indexing skipped: {exc.detail}")
         return 0
     except SQLAlchemyError as exc:
+        outcome.set("failed", f"MySQL operation failed ({type(exc).__name__}). Check MySQL.")
         print(f"Daily indexing DB error ({type(exc).__name__}): {exc}", file=sys.stderr)
         return 1
     finally:
@@ -574,6 +688,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run_pub_parser.add_argument("--job-id", type=int, required=True, help="PublishingJob ID.")
 
+    run_article_pub_parser = subparsers.add_parser(
+        "run-article-publication-job",
+        help="Claim and execute a single approved-article publication job by ID.",
+    )
+    run_article_pub_parser.add_argument(
+        "--job-id", type=int, required=True, help="ArticlePublicationJob ID."
+    )
+
     run_due_pub = subparsers.add_parser(
         "run-due-publishes",
         help="Process due scheduled/queued publishing jobs under a MySQL advisory lock.",
@@ -605,20 +727,52 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.command == "run-scan":
         return run_single_scan(scan_id=args.scan_id)
+    legacy_tasks = {
+        "run-due-scans": "scans",
+        "run-due-publishes": "publishing",
+        "run-daily-indexing": "indexing",
+    }
+    if args.command in legacy_tasks and get_settings().automation_managed_schedules:
+
+        def managed(outcome: CronOutcome) -> int:
+            outcome.set("skipped", "Scheduled work is controlled by the Automation Engine.")
+            print(outcome.detail)
+            return 0
+
+        return track_run(get_settings(), legacy_tasks[args.command], managed)
+
     if args.command == "run-due-scans":
-        return run_due_scans()
+        return track_run(
+            get_settings(),
+            "scans",
+            lambda outcome: run_due_scans(outcome=outcome),
+        )
     if args.command == "run-ai-job":
         return run_single_ai_job(job_id=args.job_id)
     if args.command == "run-pending-ai-jobs":
-        return run_pending_ai_jobs(limit=args.limit)
+        return track_run(
+            get_settings(),
+            "ai",
+            lambda outcome: run_pending_ai_jobs(limit=args.limit, outcome=outcome),
+        )
     if args.command == "run-publish-job":
         return run_single_publish_job(job_id=args.job_id)
+    if args.command == "run-article-publication-job":
+        return run_single_article_publication_job(job_id=args.job_id)
     if args.command == "run-due-publishes":
-        return run_due_publishes(limit=args.limit)
+        return track_run(
+            get_settings(),
+            "publishing",
+            lambda outcome: run_due_publishes(limit=args.limit, outcome=outcome),
+        )
     if args.command == "run-indexing-job":
         return run_indexing_job(job_id=args.job_id)
     if args.command == "run-daily-indexing":
-        return run_daily_indexing()
+        return track_run(
+            get_settings(),
+            "indexing",
+            lambda outcome: run_daily_indexing(outcome=outcome),
+        )
 
     parser.print_help()
     return 1

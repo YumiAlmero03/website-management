@@ -179,7 +179,7 @@ function openCreateModal() {
     daily_publishing_limit_text: '10',
     min_interval_minutes_text: '30',
     require_approval_before_publish: true,
-    default_media_required: firstPlat === 'instagram' || firstPlat === 'pinterest',
+    default_media_required: false,
     custom_language: '',
     writing_tone: props.defaultTone || '',
     platform_ai_instructions: '',
@@ -440,6 +440,8 @@ onMounted(() => void loadData())
       </div>
     </div>
 
+    <WebsiteMediumAssignments :website-id="websiteId" :profiles="profiles" @changed="loadData()" />
+
     <AppErrorState
       v-if="errorMessage && !loading"
       title="Social profiles unavailable"
@@ -668,7 +670,7 @@ onMounted(() => void loadData())
               </label>
               <label class="flex cursor-pointer items-center gap-2">
                 <USwitch v-model="form.default_media_required" size="xs" />
-                <span>Require Image</span>
+                <span>Require Image (Optional)</span>
               </label>
             </div>
           </div>

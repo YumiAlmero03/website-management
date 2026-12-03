@@ -24,6 +24,14 @@ class SocialPostRevisionResponse(BaseModel):
     created_at: datetime
 
 
+class SocialPostMediaPreviewItem(BaseModel):
+    media_asset_id: int
+    preview_url: str | None = None
+    file_name: str | None = None
+    alt_text: str | None = None
+    role: str = "primary"
+
+
 class SocialPostResponse(BaseModel):
     id: int
     website_id: int
@@ -31,6 +39,8 @@ class SocialPostResponse(BaseModel):
     website_content_id: int | None = None
     source_title: str | None = None
     source_content_type: str | None = None
+    source_featured_media_id: int | None = None
+    source_featured_image_url: str | None = None
     focus_keyphrase: str | None = None
     social_profile_id: int
     social_profile_name: str | None = None
@@ -41,6 +51,7 @@ class SocialPostResponse(BaseModel):
     featured_media_id: int | None = None
     featured_image_url: str | None = None
     media_count: int = 0
+    media_attachments: list[SocialPostMediaPreviewItem] = Field(default_factory=list)
     ai_generation_job_id: int | None = None
     ai_provider_id: int | None = None
     generation_model: str | None = None
@@ -66,6 +77,10 @@ class SocialPostResponse(BaseModel):
     published_at: datetime | None = None
     external_post_id: str | None = None
     published_url: str | None = None
+    backlink_target_url: str | None = None
+    backlink_status: str = "not_checked"
+    backlink_checked_at: datetime | None = None
+    google_index_status: str | None = None
     verification_status: str = "unverified"
     last_publish_error: str | None = None
     last_publish_attempt_at: datetime | None = None

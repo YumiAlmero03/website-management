@@ -1,9 +1,9 @@
 # ContentHub AI — Development Progress Tracker
 
 ## Current Phase
-- **Active Phase:** Phase 4 — Social Media Publishing, Account Connections & Calendar
-- **Status:** Complete — Ready for Review (stopped before Phase 5 per administrator instruction)
-- **Last Updated:** 2026-11-28
+- **Active Phase:** Phase 6 — Automation Engine
+- **Status:** Phase 6 engine implemented and locally verified. Phase 5 administrator QA remains deferred.
+- **Last Updated:** 2026-12-02
 - **Phase 3 Formal QA Audit:** **PASS** — see [docs/PHASE_3_VERIFICATION.md](./PHASE_3_VERIFICATION.md) (verified live Gemini `gemini-3.5-flash-lite`, live LocalAI `:8081` reasoning-model keyword refinement fix + offline fallback, isolated MySQL `8.0.45` E2E cache/draft/Resource Guardian flow, `86` backend tests + `22` Vitest tests + authenticated headless Chrome walkthrough).
 
 ## Completed Tasks
@@ -25,10 +25,20 @@
 - **Automatic Destination Draft Generation & Background Queue:** Content Library **Generate Content** modal with automatic website destination lookup (zero platform checkboxes, friendly empty-profile guard), batched generation, transactional `FOR UPDATE` MySQL job claiming, retry/backoff/stale recovery, Resource Guardian deferral, `run-ai-job` / `run-pending-ai-jobs` CLI commands, and auto-generation strictly gated on approved post-baseline `blog_post` items.
 - **Draft Review Queue & AI Console (`/social-media`, `/ai-management`, 7-Tab `/websites/[id]`):** Complete draft editing, approve/reject/archive/regenerate workflows, version history comparison modal, copy content & download media, plus 6-tab AI Management dashboard and CSV audit exports.
 
-## Pending Tasks
-- Owner approval to run `alembic upgrade head` (`20261127_0004` + `20261127_0005`) on dev DB `contenthub_ai` (migrations `0001 -> 0005` + downgrade/re-upgrade verified cleanly on isolated `contenthub_ai_test`).
-- Configure a valid billing/free-tier Google Gemini API key in `.env` or **AI Management → Gemini Configuration** for live LLM draft generation.
-- Engineering Lead review & sign-off before proceeding to **Phase 4 — Social Media Publishing**.
+## Phase 5 — Editorial Planner & SEO Content Engine
+- Added migration `20261128_0012` and SQLAlchemy models/repositories for editorial settings, Search Console metrics/cache, keyword opportunities, plans/topics, articles/revisions/sources/internal links, and publication records.
+- Added protected Search Console analytics, deterministic keyword research, cannibalization and content-gap analysis, Google Trends RSS, editorial settings, plans/topics/articles, validation, sources, links, revisions, and publication APIs.
+- Reused the verified per-website Search Console account and read-only OAuth flow; requests are bounded to 5,000 rows, cached, and throttled per website. Opportunity scores are application-generated, not Google metrics.
+- Added website-scoped editorial controls, weekly/monthly plans, Tiptap editing, SEO checks, revision history, source/link workflows, and Markdown/HTML/JSON exports.
+- Added queued Gemini article generation using the existing AI jobs, quota/cache/logging/Resource Guardian, retries, cancellation, and edit-snapshot protection. Generated articles remain drafts.
+- Added encrypted WordPress/Blogger profiles, connection tests, approval-gated publishing jobs, duplicate prevention, retry handling, and actual permalink capture. CMS tests use mocks only; Hashnode remains disabled pending official API verification.
+- Preserved Phase 4.1 and existing website/content/social/indexing records. Development MySQL was already at `20261128_0012`; no migration was applied by this work.
+
+### Remaining Phase 5 Work
+- Complete richer semantic keyword grouping/classification and remaining planner/calendar workflows against the approved Phase 5 criteria.
+- Complete authenticated browser verification when an administrator can provide an authorized session; the local browser currently reaches the login page and no administrator credentials were supplied.
+- Credentialed live Search Console, Gemini, WordPress, or Blogger checks remain administrator-dependent. No live publication was made; CMS adapter behavior is tested with mocks.
+- Complete administrator manual QA and review Hashnode support after the deferred backlog is reopened.
 
 ## Known Bugs / Limitations
 - **Phase 7 migration follow-up:** Historical offline Alembic SQL generation for migration `20261127_0003` can fail in an offline/no-MySQL environment; live upgrade/downgrade/re-upgrade verification remains the authoritative check and this limitation is tracked for Phase 7 hardening. Migration `20261128_0008` is included in the current live Alembic head chain.
@@ -47,6 +57,12 @@
 - **Frontend Unit Tests (`cd frontend && npx vitest run`):** Passed (**6 test files, 15 tests** — `approval-ui`, `phase3`, `navigation`, `format`, `ui-store`, `auth-store`).
 - **Frontend Production Build (`cd frontend && npm run build`):** Passed (`✨ Build complete!` in 8.6s).
 - **Isolated Runtime SSR & Nitro Proxy Check (`:8108` FastAPI + `:3108` Built Nuxt -> `contenthub_ai_test`):** Verified login + CSRF, SSR `GET /content-approval` (`200`), `PATCH /api/v1/content-approvals/{id}/keywords` + `POST .../approve` for `game_page`, `GET /api/v1/contents/stats` (`game_page_count`), and `GET /api/v1/contents?tab=game_pages`.
+
+### Phase 5 Validation Evidence (2026-12-01)
+- See [PHASE_5_VERIFICATION.md](./PHASE_5_VERIFICATION.md). Phase 5 was explicitly partial at that checkpoint. Phase 6 is now separately authorized.
+- Backend Ruff and full pytest passed (**127 passed**, 3 dependency/deprecation warnings); frontend typecheck passed, Vitest passed (**8 files, 25 tests**), and the Nuxt production build succeeded.
+- The database was already at `20261128_0012`; no migration was applied. Earlier read-only counts: 1 website, 1,037 contents, 1,036 keyword mappings, 1,036 approvals, 2 social profiles, 3 social posts, and no Phase 5 plans/topics/articles.
+- The `0012` downgrade fix passed isolated MySQL tests. Browser navigation redirected to `/login`; no administrator credentials were supplied, so authenticated feature tests remain blocked. No live API checks or real publishing were performed.
 
 ### Phase 4 — Social Media Publishing, OAuth Connections & Calendar Scheduling
 - **Migration & MySQL Schema (`20261128_0008` — Live MySQL 8.0.45 Verified):** Added `social_profile_connections`, `oauth_state_sessions`, `social_post_media`, `publishing_schedules`, `publishing_jobs`, `publishing_logs`, and `publication_records` (`InnoDB`, `utf8mb4`), plus publishing preference, eligibility, timezone, UTM, alternative caption, and status columns on `social_profiles` and `social_posts`.
@@ -68,3 +84,86 @@
 - **Website Index Checker Settings:** Website Settings → “Google Index Checker — Articles & Posts” accepts the Search Console property and a `.json` service-account key. The key is validated and Fernet-encrypted at rest, can be removed or replaced, and is never returned by the API. A CSRF-protected Test Account action uses read-only `webmasters.readonly` OAuth and Search Console `sites.list`, verifies exact property access, and records the verification time. Changing the property or key clears that verification.
 - **Indexing Account Test Safety:** The test only lists Search Console properties; it does not inspect URLs, submit indexing requests, or start a job. Tests mock OAuth and Google responses. No live Google API call was made by this verification.
 - **Isolated Runtime Smoke Test:** Booted FastAPI (`127.0.0.1:18100`) and built Nitro SSR server (`127.0.0.1:13100`); confirmed `/api/v1/health` HTTP `200`, protected `/api/v1/platforms` HTTP `401`, `/login` SSR HTTP `200`, and auth-redirect HTTP `302` on `/`, `/connected-accounts`, `/publishing-calendar`, and `/social-media`.
+
+### 2026-12-02 · Cron and scheduler monitoring
+
+- Added the admin-only Cron & Scheduler page, the FastAPI indexing scheduler
+  heartbeat, and persistent run history for scan, AI, publishing, and daily
+  indexing commands. Run details contain status summaries without raw logs.
+- Verified the local macOS cron daemon is running and the workspace's daily
+  indexing cron entry is scheduled at 11:00 AM. Its December 2 log shows 10 URLs
+  processed with zero failures. Production aaPanel cron remains unverified.
+- Ruff, 12 targeted backend tests, Nuxt type checking, 25 frontend tests, and the
+  production build passed. Local smoke checks returned HTTP 200 for API liveness,
+  HTTP 401 for anonymous cron API access, and a login redirect for the Cron page.
+- The full backend suite reported 123 passed and six failures across live MySQL,
+  indexing, and activity-log tests. Offline Alembic generation stopped at the
+  existing Phase 2.1 migration's data query. Cron monitoring adds no migration.
+
+### 2026-12-02 · Daily URL inspection backlog
+
+- The daily inspection worker shares a 200-URL budget across active websites.
+  It prioritizes previously uninspected URLs, counts existing inspection history
+  toward the app-local daily budget, and resumes deferred jobs at their saved
+  checkpoint.
+- Found 996 non-excluded uninspected URLs on Google-verified active sites in the
+  local database and started the first catch-up batch. An excluded URL was
+  outside the run. This uses Search Console URL Inspection.
+- Ruff and 23 targeted backend tests passed, including shared daily budget and
+  deferral checks.
+
+### 2026-12-02 · Indexed filter URL attribution
+
+- The Content Library links to the row URL and Search Console inspects that same
+  URL. Distinct pages sharing a declared canonical each receive their own check.
+- The local database had four blog posts with the homepage's Indexed result.
+  Reset stale statuses backed by a different inspected URL and preserved the
+  history. The valid homepage result remained Indexed. The daily worker also
+  performs this repair so stale results from older workers are picked up.
+
+### 2026-12-02 · Website indexing visibility
+
+- Added the Website Overview count of all non-excluded Google-indexed URLs and
+  linked it to the site's Indexed filter in the Content Library. Website Content
+  now displays the actual inspected URL and Google's saved status on each row.
+- Verified the local Overview and Content Library agree on 49 indexed URLs.
+  The Blog Indexes tab returns one URL with Google's “Submitted and indexed”
+  result. Ruff, 32 targeted backend tests, 25 frontend tests, Nuxt type checking,
+  and the production build passed.
+
+### 2026-12-02 · Phase 5 manual QA remediation
+
+- Fixed article selection and rich-text persistence, revision-safe autosave,
+  background Gemini job tracking, manual topic creation and approval, brief
+  generation, editorial preferences, independent SEO research, editorial plans,
+  and social permalink and backlink visibility.
+- Authenticated Chrome exercised the workflow on two isolated MySQL websites.
+  A fresh Gemini draft completed using `gemini-3.5-flash-lite` and recorded
+  measured usage. Article edits and SEO metadata survived refresh, and HTML and
+  Markdown exports contained the saved content.
+- Verified live Search Console with the existing authorized connection in
+  read-only mode. WordPress, Blogger, Facebook, and backlink integration checks
+  used mocked responses. Hashnode's API mutations require a Pro publication and
+  remain outside the free-only stack.
+- Ruff, 152 non-MySQL backend tests, four isolated MySQL tests, 28 Vitest tests,
+  typecheck, and the production build passed. The isolated schema was upgraded
+  online to `20261128_0012`. See the ten-item evidence matrix in
+  [PHASE_5_VERIFICATION.md](./PHASE_5_VERIFICATION.md) and retest steps in
+  [PHASE_5_MANUAL_QA.md](./PHASE_5_MANUAL_QA.md). Administrator acceptance remains open.
+
+### 2026-12-02 · Phase 6 Automation Engine
+
+- Added per-website rules, the MySQL job queue, aaPanel dispatcher, private
+  Supervisor worker, Resource Guardian deferrals, worker recovery, dry runs,
+  emergency pause, and searchable execution history. New rules are disabled.
+- Integrated the existing scanner, keyword and approval services, social draft
+  generation, recorded URL rechecks, and database-backed daily activity. The
+  earlier backlink, Search Console analytics, editorial, and scheduled
+  publishing dependencies remain blocked pending administrator verification.
+- Applied the additive `20261202_0013` migration on the isolated MySQL test
+  schema and checked earlier record counts. Ruff, 169 non-MySQL backend tests,
+  two isolated MySQL tests, 35 frontend tests, Nuxt type checking, the
+  production build, and authenticated Chrome passed. See the [verification
+  results](PHASE_6_VERIFICATION.md), [deferred issues](DEFERRED_ISSUES.md), and
+  [aaPanel setup](AAPANEL_SCHEDULER_SETUP.md).
+  Production deployment and administrator acceptance remain pending.

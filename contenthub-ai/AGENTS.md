@@ -80,8 +80,14 @@ Never introduce any of the following unless explicitly requested in writing:
    - Never use the MySQL `root` user at runtime.
    - Verify the installed MySQL version before using version-specific SQL syntax.
    - Store all timestamps in UTC in the database; format in `APP_TIMEZONE` (`Asia/Manila` by default) for display.
-4. **No Expensive Work in Web Requests:** Long-running scans, AI calls, and scheduled publishes belong in the background worker / job queue.
-5. **Production Server Protection:** Never modify unrelated aaPanel websites, production databases, or global server configurations. Production storage must live outside the replaceable application directory (e.g., `/www/contenthub-storage/`).
+4. **Phase 6 Automation:** Use the centralized MySQL queue to coordinate scheduled
+   work. Existing domain jobs continue to own approvals, quotas, retries, and
+   publication reconciliation. New website rules default to disabled, and
+   unmanaged cron entry points must not bypass managed rules or emergency pause.
+   Keep deferred and unverified integrations dependency-blocked until the administrator
+   approves each one. A dry run must use read-only local evidence.
+5. **No Expensive Work in Web Requests:** Long-running scans, AI calls, and scheduled publishes belong in the background worker / job queue.
+6. **Production Server Protection:** Never modify unrelated aaPanel websites, production databases, or global server configurations. Production storage must live outside the replaceable application directory (e.g., `/www/contenthub-storage/`).
 
 ---
 
@@ -104,7 +110,7 @@ Never introduce any of the following unless explicitly requested in writing:
 - **Type Safety:** TypeScript everywhere in `frontend/`; Python type hints everywhere in `backend/`.
 - **Honesty Over Mocks:** Never fabricate live statistics, never leave fake endpoints returning `200 OK` for unimplemented integrations. Unimplemented Phase 5–6 modules must explicitly display "Not Yet Implemented" status or return honest `501 Not Implemented` / explicit status markers.
 - **No Silent Failures:** Handle errors explicitly, log structured context (redacted), and surface actionable errors to the administrator.
-- **Phase Discipline:** Implement only the active roadmap phase. Stop at phase boundaries for review.
+- **Phase Discipline:** Implement the active roadmap phase. Phase 6 is authorized while Phase 5 remains deferred. Stop for review before Phase 7.
 - **Progress Tracking:** Update `docs/PROGRESS.md` after every milestone with actual test results, blockers, and architectural decisions.
 
 ---

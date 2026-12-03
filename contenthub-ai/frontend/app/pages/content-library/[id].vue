@@ -40,6 +40,35 @@ const generateModalOpen = ref(false)
 const selectedType = ref('page')
 const activeTab = ref<'markdown' | 'extracted' | 'optimized' | 'structured' | 'html' | 'revisions'>('markdown')
 const savingKeywords = ref(false)
+const recordIndexRequestOpen = ref(false)
+const recordingIndexRequest = ref(false)
+const indexRequestDate = ref('')
+const indexRequestError = ref('')
+
+async function recordIndexRequest() {
+  const item = detail.value
+  if (!item || recordingIndexRequest.value) return
+  recordingIndexRequest.value = true
+  indexRequestError.value = ''
+  try {
+    await request(`/api/v1/indexing/websites/${item.website_id}/requests`, {
+      method: 'POST',
+      body: {
+        content_id: item.id,
+        requested_at: indexRequestDate.value ? new Date(indexRequestDate.value).toISOString() : null,
+      },
+    })
+    recordIndexRequestOpen.value = false
+    indexRequestDate.value = ''
+    toast.add({ title: 'Indexing request recorded', color: 'success' })
+  }
+  catch (err) {
+    indexRequestError.value = extractErrorMessage(err, 'Could not record the indexing request.')
+  }
+  finally {
+    recordingIndexRequest.value = false
+  }
+}
 const kwForm = ref({
   focus_keyphrase: '',
   secondary_keywords: [] as string[],
@@ -273,6 +302,15 @@ onMounted(async () => {
         v-if="detail"
         class="flex flex-wrap items-center gap-2"
       >
+        <UButton
+          v-if="!detail.is_excluded && detail.google_index_status !== 'indexed'"
+          size="xs"
+          color="neutral"
+          variant="outline"
+          @click="indexRequestError = ''; recordIndexRequestOpen = true"
+        >
+          Record indexing request
+        </UButton>
         <div class="flex items-center gap-1.5">
           <select
             v-model="selectedType"
@@ -665,6 +703,21 @@ onMounted(async () => {
         </div>
       </section>
     </template>
+
+    <UModal v-model:open="recordIndexRequestOpen" title="Record indexing request">
+      <template #body>
+        <form class="space-y-4 text-sm" @submit.prevent="recordIndexRequest">
+          <p>Use this after requesting indexing for this exact URL in Google Search Console.</p>
+          <p class="break-all font-mono text-xs text-muted">{{ detail?.url }}</p>
+          <UFormField label="Request date and time (optional)">
+            <UInput v-model="indexRequestDate" type="datetime-local" />
+          </UFormField>
+          <p class="text-xs text-muted">A blank date records the current time.</p>
+          <UAlert v-if="indexRequestError" color="error" :description="indexRequestError" />
+          <UButton type="submit" :loading="recordingIndexRequest">Record prior request</UButton>
+        </form>
+      </template>
+    </UModal>
 
     <GenerateSocialModal
       :open="generateModalOpen"

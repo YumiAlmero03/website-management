@@ -183,11 +183,44 @@ All Phase 3 endpoints require an authenticated administrator session (`401` othe
 | `GET` | `/api/v1/content-approvals/keyword-map` | Admin | No | Website/type/search filterable Keyword Map overview with cannibalization conflict counts. |
 | `GET` | `/api/v1/content-approvals/websites/{website_id}/approved-keywords` | Admin | No | Reusable `KeywordReuseService` endpoint returning approved `{website_id, content_id, canonical_url, title, content_type, focus_keyphrase, secondary_keywords, anchor_text_variations, approval_status}`. |
 
-## 5. Planned Future API Namespaces (Phases 4–6)
+## 5. Phase 5 Editorial APIs
 
-- Phase 4: External publishing adapters, OAuth callbacks, `/api/v1/calendar`
-- Phase 5: `/api/v1/editorial/keywords`, `/api/v1/editorial/topics`, `/api/v1/editorial/plans`, `/api/v1/editorial/articles`
-- Phase 6: `/api/v1/automation/jobs`, `/api/v1/automation/rules`, `/api/v1/analytics`, `/api/v1/backups`
+All routes below require an administrator session. Mutating requests require `X-CSRF-Token`.
+
+| Method | Path | Description |
+|---|---|---|
+| `GET`, `PUT` | `/api/v1/editorial/websites/{website_id}/settings` | Read/update website-specific editorial preferences and inherited profile values. |
+| `GET`, `POST` | `/api/v1/editorial/websites/{website_id}/plans` | List plans or create a plan from saved Search Console opportunities. |
+| `GET`, `POST` | `/api/v1/editorial/websites/{website_id}/topics` | List/create website-scoped editorial topics. |
+| `PATCH` | `/api/v1/editorial/websites/{website_id}/topics/{topic_id}` | Update topic fields/status using guarded transitions. |
+| `GET` | `/api/v1/editorial/websites/{website_id}/articles` | Paginate article workspaces. |
+| `POST` | `/api/v1/editorial/websites/{website_id}/topics/{topic_id}/article` | Create or reuse an article workspace only after the topic is approved. |
+| `GET`, `PUT` | `/api/v1/editorial/websites/{website_id}/articles/{article_id}` | Read/save sanitized article content with revision tracking. |
+| `POST` | `/api/v1/editorial/websites/{website_id}/articles/{article_id}/approve` | Explicitly approve a non-empty article draft. |
+| `GET` | `/api/v1/editorial/websites/{website_id}/articles/{article_id}/validation` | Return deterministic SEO checklist warnings; score is not a Google ranking metric. |
+| `GET`, `POST` | `/api/v1/editorial/websites/{website_id}/articles/{article_id}/sources` | List/add safely fetched research references or notes. |
+| `GET`, `POST` | `/api/v1/editorial/websites/{website_id}/articles/{article_id}/links` | List/recommend internal links based on approved keyword mappings. |
+| `GET` | `/api/v1/editorial/websites/{website_id}/articles/{article_id}/revisions` | List immutable article revisions. |
+| `GET` | `/api/v1/editorial/websites/{website_id}/articles/{article_id}/publications` | List publication records. Manual records are not API-verified. |
+| `POST` | `/api/v1/editorial/websites/{website_id}/articles/{article_id}/manual-publication` | Record an administrator-reported published URL. |
+| `GET`, `POST` | `/api/v1/editorial/websites/{website_id}/publishing-profiles` | List or create encrypted WordPress/Blogger profiles. |
+| `PATCH` | `/api/v1/editorial/websites/{website_id}/publishing-profiles/{profile_id}` | Update an article publishing profile. |
+| `POST` | `/api/v1/editorial/websites/{website_id}/publishing-profiles/{profile_id}/test` | Test the configured CMS credentials without publishing an article. |
+| `POST` | `/api/v1/editorial/websites/{website_id}/articles/{article_id}/generate` | Queue Gemini article generation through the existing AI generation jobs and quota protections; the linked topic must be approved. |
+| `POST` | `/api/v1/editorial/websites/{website_id}/articles/{article_id}/publish/{profile_id}` | Queue an approval-gated WordPress/Blogger publication job. |
+| `GET` | `/api/v1/editorial/publication-jobs/{job_id}` | Read article publication job status. |
+| `POST` | `/api/v1/editorial/publication-jobs/{job_id}/retry` | Retry an eligible failed publication job. |
+| `GET` | `/api/v1/seo/websites/{website_id}/search-console` | Read cached Search Analytics. |
+| `POST` | `/api/v1/seo/websites/{website_id}/search-console/refresh` | Explicitly refresh analytics subject to the per-website quota cooldown. |
+| `GET` | `/api/v1/seo/websites/{website_id}/opportunities` | List application-scored opportunities. |
+| `POST` | `/api/v1/seo/websites/{website_id}/opportunities/recompute` | Recompute opportunities from stored Search Console metrics. |
+| `PATCH` | `/api/v1/seo/websites/{website_id}/opportunities/{opportunity_id}` | Save/accept/dismiss an opportunity. |
+| `POST` | `/api/v1/seo/websites/{website_id}/keyword-research` | Normalize/classify entered and already approved website keywords without inventing volume. |
+| `GET` | `/api/v1/seo/websites/{website_id}/trends?geo=US` | Read regional Google Trends RSS query titles; these are not search-volume metrics. |
+| `GET` | `/api/v1/seo/websites/{website_id}/cannibalization` | Return possible keyword/topic conflicts with evidence. |
+| `GET` | `/api/v1/seo/websites/{website_id}/content-gaps` | Return observed Search Console query/content gaps. |
+
+WordPress and Blogger use queued background jobs and mocked integration tests; this is not a claim of live credential verification. Hashnode automation remains disabled pending verification of its official API contract.
 
 
 ---
@@ -227,3 +260,23 @@ All mutating endpoints require an authenticated session cookie plus `X-CSRF-Toke
 - `GET /api/v1/publishing/history` & `GET /api/v1/publishing/history/export` — Query permanent `publication_records` snapshots or export UTF-8 CSV.
 - `GET /api/v1/publishing/statistics` — Phase 4 queue, success, attention, and expiration metrics (`phase4_metrics` also surfaced in `GET /api/v1/dashboard/summary`).
 - `GET /api/v1/public-media/{token}` — Serve token-scoped prepared image files (`STORAGE_ROOT/prepared_media/`) before expiration.
+
+## Phase 6 automation endpoints
+
+All routes require an administrator session. Mutations also require
+`X-CSRF-Token`.
+
+| Method | Route | Operation |
+|---|---|---|
+| GET | `/api/v1/automation/settings` | Managed mode, pause state, and worker and dispatcher health |
+| PUT | `/api/v1/automation/settings` | Set the `paused` flag |
+| GET | `/api/v1/automation/websites/{id}/rules` | Available site rules, status, and readiness |
+| PUT | `/api/v1/automation/websites/{id}/rules/{kind}` | Update schedule and enabled state |
+| POST | `/api/v1/automation/websites/{id}/rules/{kind}/run` | Queue a live action or preview with `{"dry_run":true}` |
+| GET | `/api/v1/automation/jobs` | Filtered paginated history |
+| GET | `/api/v1/automation/jobs/{id}` | Job detail, progress, result, and error |
+| POST | `/api/v1/automation/jobs/{id}/actions/{action}` | Pause, resume, cancel, or retry |
+| GET | `/api/v1/dashboard/daily-activity` | App-local daily counts, optionally scoped by `website_id` or `category_id` |
+| POST | `/api/v1/indexing/websites/{id}/requests` | Record a pre-existing request using `content_id` and optional `requested_at` |
+
+See [Automation Engine](AUTOMATION_ENGINE.md) for eligibility and recovery.

@@ -29,6 +29,9 @@ class SocialProfile(TimestampMixin, Base):
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    medium_id: Mapped[int | None] = mapped_column(
+        ForeignKey("mediums.id", name="fk_social_profile_medium", ondelete="RESTRICT"), index=True
+    )
     website_id: Mapped[int] = mapped_column(
         BigInteger,
         ForeignKey("websites.id", name="fk_social_profiles_website_id", ondelete="RESTRICT"),

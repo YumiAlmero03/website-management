@@ -25,4 +25,12 @@ describe('format utilities', () => {
     expect(extractErrorMessage(new Error('Network error'))).toBe('Network error')
     expect(extractErrorMessage(null, 'Fallback message')).toBe('Fallback message')
   })
+
+  it('reports the field and message for FastAPI validation errors', () => {
+    expect(extractErrorMessage({
+      data: {
+        detail: [{ loc: ['body', 'publication_times', 0], msg: 'Enter a time in HH:MM format.' }],
+      },
+    })).toBe('publication times — Enter a time in HH:MM format.')
+  })
 })

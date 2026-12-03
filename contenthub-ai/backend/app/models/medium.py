@@ -1,0 +1,133 @@
+from __future__ import annotations
+
+from datetime import datetime
+
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.models.base import MYSQL_TABLE_ARGS, Base, TimestampMixin, utc_now_naive
+
+
+class MediumPlatform(TimestampMixin, Base):
+    __tablename__ = "medium_platforms"
+    __table_args__ = (
+        UniqueConstraint("category", "key", name="uq_medium_platform_category_key"),
+        MYSQL_TABLE_ARGS,
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    category: Mapped[str] = mapped_column(String(24), nullable=False)
+    key: Mapped[str] = mapped_column(String(64), nullable=False)
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+
+
+class Medium(TimestampMixin, Base):
+    __tablename__ = "mediums"
+    __table_args__ = (
+        Index("ix_mediums_platform_status", "platform_id", "is_archived", "is_active"),
+        MYSQL_TABLE_ARGS,
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    platform_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("medium_platforms.id", name="fk_medium_platform", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    account_name: Mapped[str] = mapped_column(String(150), nullable=False)
+    profile_url: Mapped[str | None] = mapped_column(String(2048))
+    notes: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    is_archived: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    backlink_posts_per_day: Mapped[int | None] = mapped_column(Integer)
+    backlink_posts_per_month: Mapped[int | None] = mapped_column(Integer)
+    random_posts_per_day: Mapped[int | None] = mapped_column(Integer)
+    random_posts_per_month: Mapped[int | None] = mapped_column(Integer)
+
+
+class WebsiteMediumAssignment(Base):
+    __tablename__ = "website_medium_assignments"
+    __table_args__ = (
+        Index("ix_website_medium_assignments_website", "website_id", "medium_id"),
+        MYSQL_TABLE_ARGS,
+    )
+
+    medium_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("mediums.id", name="fk_medium_assignment_medium", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    website_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("websites.id", name="fk_medium_assignment_website", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    backlink_posts_per_day: Mapped[int | None] = mapped_column(Integer)
+    backlink_posts_per_month: Mapped[int | None] = mapped_column(Integer)
+    random_posts_per_day: Mapped[int | None] = mapped_column(Integer)
+    random_posts_per_month: Mapped[int | None] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utc_now_naive)
+
+
+class MediumReservation(TimestampMixin, Base):
+    __tablename__ = "medium_publication_reservations"
+    __table_args__ = (
+        UniqueConstraint("medium_id", "idempotency_key", name="uq_medium_reservation_key"),
+        Index("ix_medium_reservations_slots", "medium_id", "post_type", "scheduled_at"),
+        Index("ix_medium_reservations_website", "website_id", "scheduled_at"),
+        MYSQL_TABLE_ARGS,
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    medium_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("mediums.id", name="fk_medium_reservation_medium", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    website_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("websites.id", name="fk_medium_reservation_website", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    post_type: Mapped[str] = mapped_column(String(24), nullable=False)
+    scheduled_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime)
+    published_url: Mapped[str | None] = mapped_column(String(2048))
+
+
+class MediumManualTask(TimestampMixin, Base):
+    __tablename__ = "medium_manual_tasks"
+    __table_args__ = (
+        UniqueConstraint("reservation_id", name="uq_medium_manual_task_reservation"),
+        MYSQL_TABLE_ARGS,
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    reservation_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey(
+            "medium_publication_reservations.id",
+            name="fk_medium_task_reservation",
+            ondelete="RESTRICT",
+        ),
+        nullable=False,
+    )
+    caption: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    target_url: Mapped[str | None] = mapped_column(String(2048))
+    media_urls: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    instructions: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime)

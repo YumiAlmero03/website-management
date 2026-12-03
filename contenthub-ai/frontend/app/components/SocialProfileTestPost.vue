@@ -69,7 +69,7 @@ async function createDraft() {
           <UTextarea v-model="caption" class="w-full" :rows="3" :maxlength="16000" :disabled="saving" required />
         </UFormField>
         <p v-if="needsImage" class="text-xs text-slate-500 dark:text-slate-400">
-          Attach an image in the draft editor before publishing to this profile.
+          Media attachments are optional. The source post's featured image will be attached automatically when available, or you can edit media in Social Media.
         </p>
         <UAlert v-if="error" color="error" :title="error" />
         <div class="flex justify-end gap-2">

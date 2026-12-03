@@ -24,7 +24,7 @@ main() {
   if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then usage; return; fi
   (( $# == 0 )) || { usage; return 2; }
   [[ "$(uname -s)" == Linux && "$(id -u)" == 0 ]] || die 'Run as root inside Linux aaPanel.'
-  local script_dir repo app runtime branch old target applied api_pid changed
+  local script_dir repo app runtime branch old target applied api_pid worker_pid changed
   local python_bin pm2_bin supervisorctl_bin
   script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
   repo="$(cd -- "$script_dir/.." && pwd -P)"
@@ -103,6 +103,10 @@ PY
     api_pid="$(as_app "$supervisorctl_bin" -c "$runtime/supervisord.conf" pid contenthub-api)"
     if [[ "$api_pid" =~ ^[1-9][0-9]*$ ]]; then
       as_app "$supervisorctl_bin" -c "$runtime/supervisord.conf" stop contenthub-api
+    fi
+    worker_pid="$(as_app "$supervisorctl_bin" -c "$runtime/supervisord.conf" pid contenthub-automation 2>/dev/null || true)"
+    if [[ "$worker_pid" =~ ^[1-9][0-9]*$ ]]; then
+      as_app "$supervisorctl_bin" -c "$runtime/supervisord.conf" stop contenthub-automation
     fi
   fi
   if as_app "$pm2_bin" describe contenthub-web >/dev/null 2>&1; then

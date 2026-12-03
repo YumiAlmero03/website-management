@@ -38,6 +38,7 @@ const items = ref<ContentListItem[]>([])
 const stats = ref<ContentStats>({
   total_discovered: 0,
   total_extracted: 0,
+  indexed_count: 0,
   homepage_count: 0,
   page_count: 0,
   game_page_count: 0,
@@ -54,7 +55,9 @@ const totalItems = ref(0)
 const loading = ref(true)
 const errorMessage = ref<string | null>(null)
 const busyItemId = ref<number | null>(null)
-const googleIndexFilter = ref('all')
+const googleIndexFilter = ref(
+  route.query.google_index_status === 'indexed' ? 'indexed' : 'all',
+)
 const indexingStatus = ref<IndexingStatus>({
   state: 'idle',
   progress: 0,
@@ -240,18 +243,21 @@ async function refreshIndexingStatus() {
   }
 }
 
-watch(() => indexingStatus.value.state, (state) => {
+watch(() => indexingStatus.value.state, (state, prevState) => {
+  const wasActive = prevState === 'queued' || prevState === 'processing'
   if (state === 'completed') {
     if (indexingPoll) {
       clearInterval(indexingPoll)
       indexingPoll = null
     }
-    toast.add({
-      title: 'Indexing completed',
-      description: `${indexingStatus.value.processed} processed · ${indexingStatus.value.indexed} indexed · ${indexingStatus.value.skipped} skipped · ${indexingStatus.value.ready} ready to request · ${indexingStatus.value.failed} failed`,
-      color: 'success',
-    })
-    void loadContents()
+    if (wasActive) {
+      toast.add({
+        title: 'Indexing completed',
+        description: `${indexingStatus.value.processed} processed · ${indexingStatus.value.indexed} indexed · ${indexingStatus.value.skipped} skipped · ${indexingStatus.value.ready} ready to request · ${indexingStatus.value.failed} failed`,
+        color: 'success',
+      })
+      void loadContents()
+    }
   }
   if (state === 'deferred') {
     if (indexingPoll) {
@@ -420,7 +426,7 @@ onUnmounted(() => {
       >
         <option value="all">Google Index: All</option>
         <option value="not_indexed">Not Indexed</option>
-        <option value="indexed">Indexed</option>
+        <option value="indexed">Indexed ({{ stats.indexed_count }})</option>
         <option value="ready_to_request">Ready to Request</option>
         <option value="uninspected">Uninspected</option>
         <option value="failed">Failed</option>
@@ -501,12 +507,12 @@ onUnmounted(() => {
                 {{ item.title }}
               </NuxtLink>
               <a
-                :href="item.canonical_url"
+                :href="item.url"
                 target="_blank"
                 rel="noopener noreferrer"
                 class="mt-0.5 inline-flex max-w-xs items-center gap-1 truncate font-mono text-[11px] text-slate-500 hover:text-teal-600 dark:text-slate-400"
               >
-                <span class="truncate">{{ item.canonical_url }}</span>
+                <span class="truncate">{{ item.url }}</span>
                 <ExternalLink class="h-3 w-3 shrink-0" />
               </a>
               <p

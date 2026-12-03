@@ -1,0 +1,87 @@
+# Automation Engine
+
+**Automation** shows website rules, their next and last executions, dependency
+readiness, searchable jobs, and the dispatcher and worker heartbeats. Rules
+default to disabled. A manual **Run Now** starts an eligible action for the
+selected website. **Dry Run** previews the intent and dependency state using
+local data and records the preview in automation history.
+
+| Handler | Readiness |
+|---|---|
+| Website scanning | Uses the existing incremental and resumable scanner for active sites |
+| Keyword extraction | Uses deterministic Python with optional LocalAI refinement |
+| Approval preparation | Prepares existing extracted content for human review |
+| Social draft generation | Requires a verified Gemini configuration, a completed initial scan, enabled profiles, a fresh approval and keyword mapping, and an eligible non-baseline blog post |
+| Google index rechecks | Requires verified Search Console access and explicit request evidence for each exact URL |
+| Daily activity report | Reads recorded counts and stores them on the job |
+| Backlink verification, Search Console refresh, editorial plans, content gaps, keyword opportunities, article generation, article SEO, and article publishing | Dependency-blocked pending administrator verification |
+| Scheduled social publishing | Dependency-blocked pending per-run exact revision and connection verification |
+
+The manual Content Library check retains its 10-URL cap. On a Content Library
+detail page, **Record indexing request** records a previously made request. The
+same operation is available through the API. The worker calls the Google URL
+Inspection API only for eligible monitored URLs. It stops on a confirmed
+indexed result or when the monitoring window closes. The scheduled recheck
+budget applies to each authorized property over a rolling 24-hour period.
+Each attempt revalidates the exact URL and its request evidence.
+
+## Scheduling and execution
+
+Hourly, daily, weekly, monthly, interval, and specific weekday rules store
+their execution timestamps in UTC. Calendar rules use their configured time
+zone (default Asia/Manila). Weekly rules take one weekday. Specific-days rules
+take one or more weekdays. Monthly rules allow day 1 through 28 to give every
+month a valid occurrence. Intervals run from the last dispatcher evaluation.
+
+Each restart coalesces missed slots into at most one job per due rule and
+advances the rule to its next future occurrence. Rules for the same website
+retain independent due jobs. They share resource execution locks where their
+work could overlap.
+
+A worker claims a job transactionally, records its attempt and worker identity,
+and refreshes its lease while the handler is active. A recovered, replay-safe
+job uses the domain job and idempotency key already associated with that
+attempt. An interrupted job whose side effects cannot be safely replayed moves
+to **Needs Verification**. The engine does not automatically retry publication
+with an unknown external outcome.
+
+Temporary failures defer with bounded exponential backoff and any supported
+provider retry time. Permanent validation or permission failures have a clear
+error and no automatic retry. Resource pressure creates a deferred event with
+the recheck reason. The app enforces one AI job and one Playwright browser slot
+by default using process-shared locks under persistent storage.
+
+The emergency pause stops new live work from starting. Work already executing
+can finish its current operation, and dry-run previews and separate manual
+domain features remain available. An administrator can pause queued work,
+resume a paused job, cancel work before execution, and retry eligible failures.
+
+```mermaid
+flowchart LR
+  Rules[Website rules] --> Cron[aaPanel Cron dispatcher]
+  Cron --> Queue[(MySQL jobs)]
+  Admin[Automation page] --> Queue
+  Queue --> Claim[Supervisor worker claims and renews lease]
+  Claim --> Gate{Pause, dependencies, resources}
+  Gate -->|Ready| Service[Existing domain service]
+  Gate -->|Unavailable| Events[(Execution events)]
+  Service --> Events
+  Service --> Domain[(Existing scanner, content, AI and indexing records)]
+  Events --> Dashboard[Dashboard daily activity]
+  Domain --> Dashboard
+```
+
+## Daily activity
+
+The dashboard counts records in the application-local day. Content and
+publication counts come from discovery, revisions, approvals, generation, and
+publication records. Distinct exact URLs with a saved Google result count as
+inspected. The first confirmed indexing result counts as newly indexed.
+Recorded indexing requests and provider errors are excluded. Gemini request
+counts use non-cache Gemini log entries, and token totals use measured fields.
+Failure, deferral, blocked dependency, and Guardian totals come from durable
+engine events. Pending approvals are current inventory. The report can be
+filtered by website or website category.
+
+Automation history retention applies to resolved engine history only. Keep
+unresolved jobs and domain records through backups and recovery.

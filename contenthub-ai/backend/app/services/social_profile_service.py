@@ -174,6 +174,7 @@ class SocialProfileService:
 
         return SocialProfileResponse(
             id=profile.id,
+            medium_id=profile.medium_id,
             website_id=profile.website_id,
             website_name=site.name if site else None,
             platform_id=profile.platform_id,
@@ -456,6 +457,8 @@ class SocialProfileService:
             pm = payload.publishing_method.strip().lower()
             if pm not in ALLOWED_PUBLISHING_METHODS:
                 raise ValidationAppError("Publishing method must be 'manual' or 'api'.")
+            if pm == "api" and (reason := self.repo.medium_block_reason(existing, external=True)):
+                raise ValidationAppError(reason)
             updates["publishing_method"] = pm
         if payload.generation_enabled is not None:
             updates["generation_enabled"] = payload.generation_enabled

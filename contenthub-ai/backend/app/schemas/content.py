@@ -28,6 +28,7 @@ class ContentRevisionResponse(BaseModel):
 class ContentStatsResponse(BaseModel):
     total_discovered: int = 0
     total_extracted: int = 0
+    indexed_count: int = 0
     homepage_count: int = 0
     page_count: int = 0
     game_page_count: int = 0

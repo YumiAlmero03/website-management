@@ -274,3 +274,12 @@ stateDiagram-v2
     verification_required --> published: "Reconcile confirms post exists or Admin confirms URL"
     verification_required --> queued: "Reconcile confirms missing (safe re-queue)"
 ```
+
+## Phase 6 automation coordination
+
+The MySQL queue coordinates scheduled work and the existing domain jobs retain
+their scanner, approval, indexing, AI, and publishing behavior. aaPanel Cron
+dispatches due rules and a private Supervisor worker claims them. Readiness
+and resource checks run before execution. The dashboard aggregates those
+events and existing domain records. See [Automation Engine](AUTOMATION_ENGINE.md)
+for the workflow diagram and [Database](DATABASE.md) for relationships.

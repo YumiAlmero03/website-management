@@ -98,7 +98,7 @@ python -m app.cli check-db
 Configure an aaPanel Shell Script cron job every 1 minute to process due scheduled posts and deferred retry jobs safely under a non-blocking MySQL advisory lock (`contenthub_publishing_jobs_lock`):
 
 ```bash
-cd /www/wwwroot/contenthub-ai/backend && .venv/bin/python -m app.cli run-due-publishes --limit 10 >> /www/wwwlogs/contenthub-publishing-cron.log 2>&1
+cd /www/wwwroot/contenthub-ai/backend && runuser -u www -- "$PWD/.venv/bin/python" -m app.cli run-due-publishes --limit 10 >> /www/wwwlogs/contenthub-publishing-cron.log 2>&1
 ```
 
 Manual single-job execution (used internally by detached Publish Now dispatchers or operator diagnostics):
@@ -109,8 +109,34 @@ cd /www/wwwroot/contenthub-ai/backend && .venv/bin/python -m app.cli run-publish
 
 ### 4. Daily Google Indexing at 11:00 AM (`Asia/Manila`)
 
+The scheduled job checks up to 200 URLs per app-local day across verified sites,
+prioritizing uninspected URLs within each site. Any backlog carries forward to
+subsequent daily runs. This uses Google's URL Inspection API to check index
+status. For bulk discovery of regular pages, submit the site's sitemap in
+Search Console.
+
 In addition to the built-in FastAPI daily 11:00 AM scheduler (`INDEXING_DAILY_SCHEDULE_ENABLED=true`, `INDEXING_DAILY_RUN_HOUR=11`, `INDEXING_DAILY_RUN_MINUTE=0`), configure a daily 11:00 AM (`0 11 * * *`) cron job so scheduled indexing runs even if the web process is restarted:
 
 ```bash
-0 11 * * * cd /www/wwwroot/contenthub-ai/backend && .venv/bin/python -m app.cli run-daily-indexing >> /www/wwwlogs/contenthub-indexing-cron.log 2>&1
+0 11 * * * cd /www/wwwroot/contenthub-ai/backend && runuser -u www -- "$PWD/.venv/bin/python" -m app.cli run-daily-indexing >> /www/wwwlogs/contenthub-indexing-cron.log 2>&1
 ```
+
+### 5. Monitor scheduled tasks
+
+Open **System → Cron & Scheduler** in ContentHub. The built-in indexing scheduler
+reports its latest check. Each scheduled CLI command records its start, outcome,
+and a short diagnostic in the shared persistent storage under
+`logs/cron-runs`. The page updates every 30 seconds. History starts with the first
+run after deployment. “No runs recorded” can also mean the task has no schedule.
+
+Use the same application account and `STORAGE_ROOT` for FastAPI and the aaPanel
+jobs. Adjust `www` in the commands above if your application runs as another user.
+Overdue checks use the documented schedule intervals. For a command that never
+starts, check aaPanel's task log for shell, path, or permission errors.
+
+## Phase 6 managed scheduler
+
+Use [aaPanel Scheduler Setup](AAPANEL_SCHEDULER_SETUP.md) for the Phase 6
+migration, private Supervisor worker, and cron dispatcher. The earlier
+scan, publishing, and daily indexing schedule examples are skipped in managed
+mode. Keep the pending AI recovery task for manually requested work.

@@ -497,3 +497,67 @@ def test_contents_media_and_scan_api_endpoints(
     )
     assert media_file.status_code == 307
     assert media_file.headers["location"] == media.source_url
+
+
+def test_website_indexed_count_includes_every_content_type(
+    auth_client: tuple[Any, str], memory_repos: dict[str, Any]
+) -> None:
+    client, _ = auth_client
+    site = memory_repos["websites"].create(
+        {
+            "name": "Indexed Site",
+            "brand_name": "Indexed Site",
+            "domain": "example.com",
+            "website_type": "wordpress",
+            "discovery_method": "auto",
+            "scan_interval_minutes": 360,
+            "auto_generate_require_published_at": True,
+            "auto_generate_context_mode": "optimized",
+        }
+    )
+    for index, (kind, path, status, excluded) in enumerate(
+        [
+            ("homepage", "/", "indexed", False),
+            ("page", "/about", "indexed", False),
+            ("blog_index", "/blog/", "indexed", False),
+            ("blog_post", "/blog/new", "not_indexed", False),
+            ("game_page", "/game/private", "indexed", True),
+        ],
+        start=1,
+    ):
+        url = f"https://example.com{path}"
+        memory_repos["contents"].create(
+            {
+                "website_id": site.id,
+                "content_type": kind,
+                "title": kind,
+                "url": url,
+                "canonical_url": url,
+                "url_hash": f"{index:064x}",
+                "is_excluded": excluded,
+                "google_index_status": status,
+            }
+        )
+
+    overview = client.get(f"/api/v1/websites/{site.id}")
+    assert overview.status_code == 200
+    assert overview.json()["content_counts"]["indexed"] == 3
+
+    blog_indexes = client.get(
+        "/api/v1/contents", params={"website_id": site.id, "tab": "blog_indexes"}
+    )
+    assert blog_indexes.status_code == 200
+    assert blog_indexes.json()["stats"]["indexed_count"] == 3
+    assert [
+        (row["url"], row["google_index_status"]) for row in blog_indexes.json()["items"]
+    ] == [("https://example.com/blog/", "indexed")]
+
+    indexed = client.get(
+        "/api/v1/contents",
+        params={"website_id": site.id, "google_index_status": "indexed"},
+    )
+    assert indexed.status_code == 200
+    assert indexed.json()["meta"]["total_items"] == 3
+    assert {row["content_type"] for row in indexed.json()["items"]} == {
+        "homepage", "page", "blog_index",
+    }

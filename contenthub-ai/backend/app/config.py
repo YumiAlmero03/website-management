@@ -133,6 +133,17 @@ class Settings(BaseSettings):
     indexing_daily_run_hour: int = Field(default=11, ge=0, le=23)
     indexing_daily_run_minute: int = Field(default=0, ge=0, le=59)
 
+    # Phase 6 — managed automation
+    automation_managed_schedules: bool = True
+    automation_dispatch_interval_minutes: int = Field(default=1, ge=1, le=60)
+    automation_worker_poll_seconds: int = Field(default=5, ge=1, le=60)
+    automation_lease_seconds: int = Field(default=90, ge=30, le=900)
+    automation_history_retention_days: int = Field(default=90, ge=7, le=3650)
+    automation_max_ai_jobs: int = Field(default=1, ge=1, le=4)
+    automation_max_playwright_jobs: int = Field(default=1, ge=1, le=4)
+    automation_index_monitoring_days: int = Field(default=30, ge=1, le=365)
+    automation_index_daily_limit: int = Field(default=200, ge=1, le=2000)
+
     @field_validator("app_timezone")
     @classmethod
     def validate_timezone(cls, value: str) -> str:

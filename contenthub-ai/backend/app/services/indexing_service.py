@@ -6,14 +6,18 @@ import subprocess
 import sys
 import time
 import uuid
+from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
+from math import ceil
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
+from zoneinfo import ZoneInfo
 
 import httpx
 from bs4 import BeautifulSoup
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding
-from sqlalchemy import select
+from sqlalchemy import LargeBinary, cast, func, literal, or_, select
 from sqlalchemy.orm import Session
 
 from app.config import BACKEND_ROOT, Settings
@@ -21,14 +25,36 @@ from app.core.exceptions import ConflictError, NotFoundError, ValidationAppError
 from app.core.security import decrypt_secret
 from app.models.base import utc_now_naive
 from app.models.indexing import IndexingHistory, IndexingJob
+from app.models.platform import Platform
 from app.models.social_post import SocialPost
+from app.models.social_profile import SocialProfile
 from app.models.website import Website
 from app.models.website_content import WebsiteContent
+from app.repositories.indexing_repo import (
+    MANAGED_RECHECK_PREFIX,
+    abandon_orphaned_recheck,
+    reset_mismatched_inspections,
+)
 from app.services.monitoring.health_service import HealthService
+from app.services.publishers.backlinks import (
+    backlink_exists,
+    property_authorizes_url,
+    publication_permalink,
+)
+from app.services.scanner.exceptions import ScannerError, SSRFBlockedError
+from app.services.scanner.security import SafeHttpFetcher
+
+
+class IndexingQuotaExceeded(RuntimeError):
+    def __init__(self, retry_after_seconds: int) -> None:
+        super().__init__("Google Search Console URL Inspection quota is temporarily exhausted.")
+        self.retry_after_seconds = retry_after_seconds
 
 
 class IndexingService:
     MAX_URLS = 10
+    DAILY_INSPECTION_LIMIT = 200
+    STALE_TIMEOUT_MINUTES = 30
     SEARCH_CONSOLE_SITES_URL = "https://www.googleapis.com/webmasters/v3/sites"
 
     def __init__(
@@ -38,11 +64,13 @@ class IndexingService:
         settings: Settings,
         health_service: HealthService,
         dispatcher: Any = None,
+        fetcher: SafeHttpFetcher | None = None,
     ) -> None:
         self.db = db
         self.settings = settings
         self.health_service = health_service
         self.dispatcher = dispatcher
+        self.fetcher = fetcher or SafeHttpFetcher(settings=settings)
 
     def get_status(self, website_id: int) -> dict[str, Any]:
         job = self.db.execute(
@@ -181,8 +209,10 @@ class IndexingService:
             "verified_at": verified_at,
         }
 
-    def start(self, website_id: int) -> dict[str, Any]:
-        website = self.db.get(Website, website_id)
+    def start(
+        self, website_id: int, *, limit: int = MAX_URLS, attempted_since: datetime | None = None
+    ) -> dict[str, Any]:
+        website = self.db.get(Website, website_id, with_for_update=True)
         if website is None:
             raise NotFoundError(f"Website #{website_id} not found.")
         if not (website.gsc_property_url or "").strip():
@@ -201,14 +231,15 @@ class IndexingService:
                 "Test the Google service account against this Search Console property "
                 "before indexing."
             )
-        active = self.db.execute(
-            select(IndexingJob)
-            .where(IndexingJob.website_id == website_id)
-            .where(IndexingJob.status.in_(("queued", "processing", "deferred")))
-            .limit(1)
-        ).scalar_one_or_none()
+        if self.recover_stale_jobs(website_id=website_id):
+            self.db.get(Website, website_id, with_for_update=True, populate_existing=True)
+        active = self._active_indexing_job(website_id, manual=True)
         if active is not None:
+            if getattr(active, "job_uuid", "").startswith(MANAGED_RECHECK_PREFIX):
+                raise ConflictError("An active Automation run owns this indexing job.")
             if active.status == "deferred":
+                if active.available_at > utc_now_naive():
+                    return self.get_status(website_id)
                 active.status = "queued"
                 active.deferred_reason = None
                 self.db.commit()
@@ -216,44 +247,105 @@ class IndexingService:
                 return self.get_status(website_id)
             raise ConflictError("An indexing job is already active for this website.")
 
-        rows = list(
-            self.db.execute(
-                select(WebsiteContent)
-                .where(WebsiteContent.website_id == website_id)
-                .where(WebsiteContent.is_excluded.is_(False))
-                .where(WebsiteContent.extraction_status != "failed")
-                .where(WebsiteContent.google_index_status != "indexed")
-                .where(WebsiteContent.google_index_status.not_in(("queued", "pending")))
-                .order_by(
-                    WebsiteContent.published_at.desc(),
-                    WebsiteContent.google_index_last_attempt_at.asc(),
-                    WebsiteContent.first_discovered_at.desc(),
-                    WebsiteContent.id.desc(),
-                )
-            ).scalars()
+        candidates = (
+            select(WebsiteContent)
+            .where(WebsiteContent.website_id == website_id)
+            .where(WebsiteContent.is_excluded.is_(False))
+            .where(WebsiteContent.extraction_status != "failed")
+            .where(WebsiteContent.google_index_status != "indexed")
+            .where(WebsiteContent.google_index_status.not_in(("queued", "pending")))
+            .order_by(
+                (WebsiteContent.google_index_status == "uninspected").desc(),
+                WebsiteContent.google_index_last_attempt_at.asc(),
+                WebsiteContent.first_discovered_at.asc(),
+                WebsiteContent.id.asc(),
+            )
         )
+        if attempted_since is not None:
+            candidates = candidates.where(
+                or_(
+                    WebsiteContent.google_index_last_attempt_at.is_(None),
+                    WebsiteContent.google_index_last_attempt_at < attempted_since,
+                )
+            )
+        rows = self.db.execute(candidates).scalars()
 
         selected: list[WebsiteContent] = []
         seen: set[str] = set()
         for row in rows:
-            url = (row.canonical_url or row.url or "").strip()
+            url = row.url.strip()
             parsed = urlparse(url)
             if parsed.scheme not in {"http", "https"} or not parsed.netloc:
                 continue
-            if url in seen:
+            normalized_url = urlunparse(
+                (
+                    parsed.scheme.lower(),
+                    parsed.netloc.lower(),
+                    parsed.path or "/",
+                    parsed.params,
+                    parsed.query,
+                    "",
+                )
+            )
+            if normalized_url in seen:
                 continue
-            seen.add(url)
+            seen.add(normalized_url)
             selected.append(row)
-            if len(selected) == self.MAX_URLS:
+            if len(selected) == limit:
                 break
 
         if not selected:
             raise ValidationAppError("No eligible URLs are available for indexing.")
 
-        now = utc_now_naive()
         prior_statuses = {row.id: row.google_index_status for row in selected}
+        job = self._create_indexing_job(website_id, selected, job_uuid=str(uuid.uuid4()))
+        try:
+            self._dispatch_job(job.id)
+        except OSError as exc:
+            job.status = "failed"
+            job.error_message = f"Worker launch failed: {exc}"[:500]
+            for row in selected:
+                row.google_index_status = prior_statuses[row.id]
+            self.db.commit()
+            raise ValidationAppError(
+                "The indexing worker could not be launched; the queued URLs were restored."
+            ) from exc
+        return self.get_status(website_id)
+
+    def _active_indexing_job(
+        self, website_id: int, *, manual: bool = False,
+    ) -> IndexingJob | None:
+        stmt = (
+            select(IndexingJob)
+            .where(
+                IndexingJob.website_id == website_id,
+                IndexingJob.status.in_(("queued", "processing", "deferred")),
+            )
+            .limit(1)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        active = self.db.execute(stmt).scalar_one_or_none()
+        if (
+            active is not None
+            and getattr(active, "job_uuid", "").startswith(MANAGED_RECHECK_PREFIX)
+            and abandon_orphaned_recheck(
+                self.db, active, now=utc_now_naive(), allow_paused_release=manual,
+                managed_schedules=self.settings.automation_managed_schedules,
+            )
+        ):
+            self.db.commit()
+            self.db.get(Website, website_id, with_for_update=True, populate_existing=True)
+            return self.db.execute(stmt).scalar_one_or_none()
+        return active
+
+    def _create_indexing_job(
+        self, website_id: int, selected: list[WebsiteContent], *, job_uuid: str,
+        mark_queued: bool = True,
+    ) -> IndexingJob:
+        now = utc_now_naive()
         job = IndexingJob(
-            job_uuid=str(uuid.uuid4()),
+            job_uuid=job_uuid,
             website_id=website_id,
             status="queued",
             requested_count=len(selected),
@@ -268,24 +360,185 @@ class IndexingService:
         )
         self.db.add(job)
         self.db.flush()
-        for row in selected:
-            row.google_index_status = "queued"
+        if mark_queued:
+            for row in selected:
+                row.google_index_status = "queued"
         self.db.commit()
         self.db.refresh(job)
-        try:
-            self._dispatch_job(job.id)
-        except OSError as exc:
-            job.status = "failed"
-            job.error_message = f"Worker launch failed: {exc}"[:500]
-            for row in selected:
-                row.google_index_status = prior_statuses[row.id]
-            self.db.commit()
+        return job
+
+    def record_indexing_request(
+        self, website_id: int, content_id: int, *, requested_at: datetime | None,
+    ) -> dict[str, Any]:
+        """Record the administrator's prior Search Console request for later observation."""
+        now = utc_now_naive()
+        when = (requested_at or now)
+        if when.tzinfo is not None:
+            when = when.astimezone(UTC).replace(tzinfo=None)
+        if when > now:
+            raise ValidationAppError("The indexing request date must be in the past.")
+        website = self.db.get(Website, website_id, with_for_update=True)
+        content = self.db.get(WebsiteContent, content_id, with_for_update=True)
+        if website is None or content is None or content.website_id != website_id:
+            raise NotFoundError("The content URL does not belong to this website.")
+        url = content.url.strip()
+        if content.is_excluded or not (
+            website.gsc_property_verified_at and self._property_authorizes(website, url)
+        ):
             raise ValidationAppError(
-                "The indexing worker could not be launched; the queued URLs were restored."
-            ) from exc
-        return self.get_status(website_id)
+                "Record requests only for eligible URLs on a verified property."
+            )
+        existing = self.db.scalar(
+            select(IndexingHistory).where(
+                IndexingHistory.website_content_id == content_id,
+                cast(IndexingHistory.url, LargeBinary) == cast(literal(url), LargeBinary),
+                IndexingHistory.outcome == "request_recorded",
+                IndexingHistory.created_at >= now - timedelta(minutes=5),
+            ).order_by(IndexingHistory.id.desc()).limit(1)
+        )
+        if existing is not None:
+            return {
+                "content_id": content_id, "url": url,
+                "requested_at": existing.details_json["requested_at"],
+            }
+        requested_iso = when.replace(tzinfo=UTC).isoformat(timespec="seconds")
+        self.db.add(IndexingHistory(
+            website_id=website_id,
+            website_content_id=content_id,
+            url=url,
+            outcome="request_recorded",
+            details_json={
+                "request_confirmed": True,
+                "source": "administrator_reported",
+                "requested_at": requested_iso,
+            },
+        ))
+        self.db.commit()
+        return {"content_id": content_id, "url": url, "requested_at": requested_iso}
+
+    def run_confirmed_rechecks(self, website_id: int, *, automation_run_id: int) -> dict[str, Any]:
+        """Process only explicitly recorded requests. Never dispatch an ordinary indexing batch."""
+        self.recover_stale_jobs(website_id=website_id)
+        site = self.db.get(Website, website_id, with_for_update=True)
+        if site is None or not site.gsc_property_verified_at:
+            raise ValidationAppError("A verified Search Console property is required.")
+        property_url = (site.gsc_property_url or "").strip()
+        now = utc_now_naive()
+        child_key = f"{MANAGED_RECHECK_PREFIX}{automation_run_id}"
+        child = self.db.scalar(
+            select(IndexingJob).where(
+                IndexingJob.website_id == website_id, IndexingJob.job_uuid == child_key,
+            )
+        )
+        if child is None or child.status == "cancelled":
+            active = self._active_indexing_job(website_id)
+            if active is not None:
+                raise ConflictError("Another indexing job already owns this website.")
+        if child is None:
+            evidence = self._recorded_request_query(
+                website_id, WebsiteContent.id, func.trim(WebsiteContent.url), now,
+            ).exists()
+            candidates = list(self.db.scalars(
+                select(WebsiteContent)
+                .where(
+                    WebsiteContent.website_id == website_id,
+                    WebsiteContent.is_excluded.is_(False),
+                    WebsiteContent.google_index_status.not_in(("indexed", "queued", "pending")),
+                    or_(
+                        WebsiteContent.google_index_last_attempt_at.is_(None),
+                        WebsiteContent.google_index_last_attempt_at <= now - timedelta(days=1),
+                    ),
+                    evidence,
+                )
+                .order_by(
+                    WebsiteContent.google_index_last_attempt_at.asc(), WebsiteContent.id.asc(),
+                )
+                .limit(self.MAX_URLS * 4)
+            ))
+            candidates = [item for item in candidates if self._property_authorizes(site, item.url)]
+            if not candidates:
+                return self._recheck_summary("No recorded indexing requests are due for a recheck.")
+            available = self._inspection_budget(property_url, now)
+            if available <= 0:
+                return {
+                    **self._recheck_summary("The Search Console inspection budget is used."),
+                    "worker_status": "deferred",
+                    "retry_after_seconds": 3600,
+                }
+            child = self._create_indexing_job(
+                website_id, candidates[: self.MAX_URLS], job_uuid=child_key, mark_queued=False,
+            )
+        elif child.status == "cancelled":
+            # Automation can retry a failed owner after orphan cleanup released its capacity.
+            child.status = "deferred" if child.available_at > now else "queued"
+            child.completed_at = None
+            self.db.commit()
+        if child.status in {"queued", "deferred"}:
+            child = self.execute_job(
+                child.id, verify_backlinks=False, automation_run_id=automation_run_id,
+            )
+        retry = (
+            ceil((child.available_at - utc_now_naive()).total_seconds())
+            if child.available_at else 0
+        )
+        if child.status == "cancelled":
+            # A paused owner's idle child can be released while a worker is preparing to resume it.
+            return {
+                **self._recheck_summary("Idle indexing capacity was released for manual work."),
+                "worker_status": "deferred",
+                "retry_after_seconds": 60,
+            }
+        return {
+            **self._recheck_summary(f"URL inspection job #{child.id} is {child.status}."),
+            "processed": child.processed_count,
+            "succeeded": child.indexed_count + child.ready_count,
+            "skipped": child.skipped_count,
+            "failed": child.failed_count,
+            "newly_indexed": child.indexed_count,
+            "api_calls": None,
+            "child_ids": [child.id],
+            "worker_status": child.status,
+            "retry_after_seconds": max(60, retry),
+        }
+
+    def _recorded_request_query(
+        self, website_id: int, content_id: Any, url: Any, now: datetime,
+    ) -> Any:
+        exact_url = literal(url) if isinstance(url, str) else url
+        cutoff = (now - timedelta(days=self.settings.automation_index_monitoring_days)).replace(
+            tzinfo=UTC,
+        ).isoformat(timespec="seconds")
+        return select(IndexingHistory.id).where(
+            IndexingHistory.website_id == website_id,
+            IndexingHistory.website_content_id == content_id,
+            cast(IndexingHistory.url, LargeBinary) == cast(exact_url, LargeBinary),
+            IndexingHistory.details_json["request_confirmed"].as_boolean().is_(True),
+            IndexingHistory.details_json["requested_at"].as_string() >= cutoff,
+        )
+
+    def _inspection_budget(self, property_url: str, now: datetime) -> int:
+        used = self.db.scalar(
+            select(func.count()).select_from(IndexingHistory)
+            .join(Website, Website.id == IndexingHistory.website_id)
+            .where(
+                Website.gsc_property_url == property_url,
+                IndexingHistory.created_at >= now - timedelta(days=1),
+                IndexingHistory.outcome != "request_recorded",
+                IndexingHistory.inspection_status != "unsupported_property",
+            )
+        )
+        return max(0, self.settings.automation_index_daily_limit - int(used or 0))
+
+    @staticmethod
+    def _recheck_summary(message: str) -> dict[str, Any]:
+        return {
+            "summary": message, "processed": 0, "succeeded": 0,
+            "skipped": 0, "failed": 0, "api_calls": 0,
+        }
 
     def run_daily_indexing(self, *, execute_inline: bool = False) -> dict[str, Any]:
+        if execute_inline:
+            reset_mismatched_inspections(self.db)
         websites = list(
             self.db.execute(
                 select(Website).where(Website.status == "active").order_by(Website.id.asc())
@@ -307,17 +560,38 @@ class IndexingService:
         started_any = False
         last_error: ValidationAppError | ConflictError | None = None
 
-        for site in websites:
+        remaining = self.DAILY_INSPECTION_LIMIT
+        day_start = None
+        if execute_inline:
+            day_start = datetime.now(ZoneInfo(self.settings.app_timezone)).replace(
+                hour=0, minute=0, second=0, microsecond=0
+            ).astimezone(UTC).replace(tzinfo=None)
+            attempted = self.db.scalar(
+                select(func.count()).select_from(IndexingHistory)
+                .where(IndexingHistory.created_at >= day_start)
+                .where(IndexingHistory.inspection_status != "unsupported_property")
+            ) or 0
+            remaining = max(0, remaining - attempted)
+
+        for index, site in enumerate(websites):
             if execute_inline:
+                if remaining <= 0:
+                    break
+                limit = max(1, remaining // (len(websites) - index))
                 pending_job = self.db.execute(
                     select(IndexingJob)
                     .where(IndexingJob.website_id == site.id)
                     .where(IndexingJob.status.in_(("queued", "deferred")))
+                    .where(IndexingJob.job_uuid.not_like(f"{MANAGED_RECHECK_PREFIX}%"))
                     .order_by(IndexingJob.id.desc())
                     .limit(1)
                 ).scalar_one_or_none()
                 if pending_job is not None:
-                    done = self.execute_job(pending_job.id)
+                    before = pending_job.progress_count
+                    done = self.execute_job(pending_job.id, limit=limit)
+                    remaining -= done.progress_count - before + int(
+                        done.status == "deferred" and done.progress_count - before < limit
+                    )
                     st = self.get_status(site.id)
                     started_any = True
                     summary["state"] = done.status
@@ -326,14 +600,17 @@ class IndexingService:
                     dispatched_ids: list[int] = []
                     self.dispatcher = lambda jid, _ids=dispatched_ids: _ids.append(jid)
                     try:
-                        self.start(site.id)
+                        self.start(site.id, limit=limit, attempted_since=day_start)
                     except (ValidationAppError, ConflictError) as exc:
                         last_error = exc
                         continue
                     finally:
                         self.dispatcher = orig_dispatcher
                     for jid in dispatched_ids:
-                        self.execute_job(jid)
+                        done = self.execute_job(jid)
+                        remaining -= done.progress_count + int(
+                            done.status == "deferred" and done.progress_count < limit
+                        )
                     st = self.get_status(site.id)
                     started_any = True
             else:
@@ -351,20 +628,15 @@ class IndexingService:
             for key in ("progress", "total", "processed", "indexed", "skipped", "ready", "failed"):
                 summary[key] += int(st.get(key, 0))
 
+        if execute_inline and not self.settings.automation_managed_schedules:
+            for site in websites:
+                self._verify_published_backlinks(site.id)
         if not started_any and last_error is not None and not execute_inline:
             raise last_error
         return summary
 
     def _property_authorizes(self, website: Website, url: str) -> bool:
-        property_url = (website.gsc_property_url or "").strip()
-        if not property_url:
-            return False
-        if property_url.startswith("sc-domain:"):
-            domain = property_url.removeprefix("sc-domain:")
-            host = urlparse(url).hostname or ""
-            return host == domain or host.endswith("." + domain)
-        base = property_url.rstrip("/") + "/"
-        return url.startswith(base)
+        return property_authorizes_url((website.gsc_property_url or "").strip(), url)
 
     def _get_access_token(self, service_account_json: str | None = None) -> str:
         raw = (
@@ -417,31 +689,64 @@ class IndexingService:
             raise RuntimeError("Google OAuth token response did not include access_token.")
         return token
 
+    def get_access_token(self, service_account_json: str) -> str:
+        """Return a read-only Search Console access token for a verified service account."""
+        return self._get_access_token(service_account_json)
+
     def _inspect_url(
         self,
         site_url: str,
         inspection_url: str,
         service_account_json: str | None = None,
+        *,
+        access_token: str | None = None,
     ) -> dict[str, Any]:
-        token = self._get_access_token(service_account_json)
+        token = access_token or self._get_access_token(service_account_json)
         response = httpx.post(
             "https://searchconsole.googleapis.com/v1/urlInspection/index:inspect",
             headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
             json={"inspectionUrl": inspection_url, "siteUrl": site_url},
             timeout=45,
         )
+        if response.status_code in {403, 429}:
+            try:
+                body = response.json()
+            except ValueError:
+                body = {}
+            error = body.get("error") if isinstance(body, dict) else None
+            reasons = []
+            if isinstance(error, dict):
+                reasons.extend(
+                    str(item.get("reason") or "")
+                    for item in error.get("errors", [])
+                    if isinstance(item, dict)
+                )
+                reasons.append(str(error.get("message") or ""))
+                reasons.append(str(error.get("status") or ""))
+            if response.status_code == 429 or any(
+                marker in " ".join(reasons).lower()
+                for marker in ("quota", "ratelimit", "rate limit")
+            ):
+                retry_after = response.headers.get("retry-after", "")
+                try:
+                    retry_seconds = max(60, min(86400, int(retry_after)))
+                except ValueError:
+                    retry_seconds = 900
+                raise IndexingQuotaExceeded(retry_seconds)
         response.raise_for_status()
         return response.json()
 
     def _technical_check(self, url: str) -> dict[str, Any]:
         try:
-            response = httpx.get(
+            response = self.fetcher.fetch(
                 url,
-                follow_redirects=True,
-                timeout=20,
-                headers={"User-Agent": "ContentHubAI/4.1 TechnicalIndexCheck"},
+                accept="text/html",
+                max_bytes=min(self.settings.scanner_max_response_bytes, 1_048_576),
+                timeout_seconds=20,
+                max_retries=0,
+                stop_on_redirect=False,
             )
-        except httpx.HTTPError as exc:
+        except (ScannerError, SSRFBlockedError, httpx.HTTPError) as exc:
             return {"status": "failed", "http_status": None, "error": str(exc)[:500]}
         soup = BeautifulSoup(response.text, "html.parser")
         robots = soup.find("meta", attrs={"name": "robots"})
@@ -457,16 +762,26 @@ class IndexingService:
             "noindex": blocked,
         }
 
-    def execute_job(self, job_id: int) -> IndexingJob:
-        job = self.db.get(IndexingJob, job_id)
+    def execute_job(
+        self, job_id: int, *, limit: int | None = None, verify_backlinks: bool = True,
+        automation_run_id: int | None = None,
+    ) -> IndexingJob:
+        self.recover_stale_jobs()
+        job = self.db.get(IndexingJob, job_id, with_for_update=True, populate_existing=True)
         if job is None:
             raise NotFoundError(f"Indexing job #{job_id} not found.")
+        managed = job.job_uuid.startswith(MANAGED_RECHECK_PREFIX)
+        if managed and job.job_uuid != f"{MANAGED_RECHECK_PREFIX}{automation_run_id}":
+            raise ConflictError("Run this managed indexing job through its Automation owner.")
         if job.status not in {"queued", "deferred"}:
+            return job
+        if job.status == "deferred" and job.available_at > utc_now_naive():
             return job
         guardian = self.health_service.get_system_resources()
         if guardian.guardian_status == "critical":
             job.status = "deferred"
             job.deferred_reason = "Resource Guardian critical pressure."
+            job.available_at = utc_now_naive() + timedelta(minutes=2)
             self.db.commit()
             return job
 
@@ -481,19 +796,56 @@ class IndexingService:
             self.db.commit()
             return job
 
-        for content_id in job.content_ids_json:
+        authorized_property = (website.gsc_property_url or "").strip() if managed else ""
+        service_account_json = self._website_service_account_json(website)
+        access_token: str | None = None
+        pending_ids = job.content_ids_json[job.progress_count:]
+        for content_id in pending_ids[:limit]:
+            job.heartbeat_at = utc_now_naive()
             content = self.db.get(WebsiteContent, content_id)
             if content is None:
                 job.failed_count += 1
                 job.progress_count += 1
+                self.db.commit()
                 continue
-            url = (content.canonical_url or content.url or "").strip()
+            url = content.url.strip()
             if content.google_index_status == "indexed":
                 job.skipped_count += 1
                 job.progress_count += 1
                 job.processed_count += 1
+                self.db.commit()
                 continue
             now = utc_now_naive()
+            if managed:
+                # Recheck authorization and the recorded request even when resuming a native job.
+                self.db.refresh(website)
+                self.db.refresh(content)
+                url = content.url.strip()
+                request = self._recorded_request_query(job.website_id, content.id, url, now)
+                if (
+                    content.website_id != job.website_id or content.is_excluded
+                    or content.google_index_status == "indexed"
+                    or not website.gsc_property_verified_at
+                    or (website.gsc_property_url or "").strip() != authorized_property
+                    or not self._property_authorizes(website, url)
+                    or self.db.scalar(request.limit(1)) is None
+                ):
+                    if content.google_index_status == "queued":
+                        content.google_index_status = (
+                            "not_indexed" if content.google_index_verdict in {"NEUTRAL", "FAIL"}
+                            else "uninspected"
+                        )
+                    job.skipped_count += 1
+                    job.progress_count += 1
+                    job.processed_count += 1
+                    self.db.commit()
+                    continue
+                if not self._inspection_budget(authorized_property, now):
+                    job.status = "deferred"
+                    job.deferred_reason = "The Search Console inspection budget is used."
+                    job.available_at = now + timedelta(hours=1)
+                    self.db.commit()
+                    return job
             content.google_index_last_attempt_at = now
 
             if not self._property_authorizes(website, url):
@@ -521,13 +873,29 @@ class IndexingService:
             technical = self._technical_check(url)
             inspection: dict[str, Any] | None = None
             try:
-                service_account_json = self._website_service_account_json(website)
+                if access_token is None:
+                    access_token = self._get_access_token(service_account_json)
                 inspection = self._inspect_url(
                     website.gsc_property_url or "",
                     url,
                     service_account_json,
+                    access_token=access_token,
                 )
-            except Exception as exc:
+            except IndexingQuotaExceeded as exc:
+                return self._defer_inspection(
+                    job, content, url=url, technical_status=technical["status"],
+                    retry_after_seconds=exc.retry_after_seconds,
+                    reason=str(exc), inspection_status="quota_exceeded",
+                )
+            except (httpx.HTTPError, RuntimeError, TypeError, ValueError) as exc:
+                if managed and self._transient_inspection_error(exc):
+                    delay = self._transient_inspection_delay(job.id, content.id, exc)
+                    return self._defer_inspection(
+                        job, content, url=url, technical_status=technical["status"],
+                        retry_after_seconds=delay,
+                        reason="Search Console temporarily unavailable during URL inspection.",
+                        inspection_status="transient_inspection_error",
+                    )
                 content.google_index_status = "failed"
                 job.failed_count += 1
                 job.progress_count += 1
@@ -595,32 +963,146 @@ class IndexingService:
             job.heartbeat_at = utc_now_naive()
             self.db.commit()
 
-        self._verify_published_backlinks(job.website_id)
+        if job.progress_count < len(job.content_ids_json):
+            job.status = "queued"
+            self.db.commit()
+            return job
+
+        if verify_backlinks and not self.settings.automation_managed_schedules:
+            self._verify_published_backlinks(job.website_id)
         job.status = "completed"
         job.completed_at = utc_now_naive()
         self.db.commit()
         self.db.refresh(job)
         return job
 
-    def _verify_published_backlinks(self, website_id: int) -> None:
-        posts = list(
-            self.db.execute(
-                select(SocialPost)
-                .where(SocialPost.website_id == website_id)
-                .where(SocialPost.published_url.is_not(None))
-                .where(SocialPost.backlink_status != "found")
-            ).scalars()
+    @staticmethod
+    def _transient_inspection_error(exc: Exception) -> bool:
+        if isinstance(exc, httpx.HTTPStatusError):
+            status = exc.response.status_code
+            return status == 408 or 500 <= status < 600
+        return isinstance(exc, httpx.TransportError)
+
+    def _transient_inspection_delay(
+        self, job_id: int, content_id: int, exc: Exception,
+    ) -> int:
+        attempts = self.db.scalar(
+            select(func.count()).select_from(IndexingHistory).where(
+                IndexingHistory.job_id == job_id,
+                IndexingHistory.website_content_id == content_id,
+                IndexingHistory.inspection_status == "transient_inspection_error",
+            )
         )
-        for post in posts:
-            source = (post.target_url_with_utm or post.source_url or "").strip()
-            permalink = (post.published_url or "").strip()
-            if not source or not permalink:
-                continue
-            try:
-                response = httpx.get(permalink, follow_redirects=True, timeout=20)
-                found = source.lower() in response.text.lower()
-                post.backlink_status = "found" if found else "missing"
-            except httpx.HTTPError:
-                post.backlink_status = "check_failed"
-            post.backlink_checked_at = utc_now_naive()
+        delay = min(3600, 60 * 2 ** min(int(attempts or 0), 6))
+        if not isinstance(exc, httpx.HTTPStatusError):
+            return delay
+        retry_after = exc.response.headers.get("Retry-After", "").strip()
+        if retry_after.isascii() and retry_after.isdigit() and len(retry_after) <= 8:
+            return max(delay, min(86400, int(retry_after)))
+        try:
+            retry_at = parsedate_to_datetime(retry_after)
+            if retry_at.tzinfo is not None:
+                return max(delay, min(86400, ceil((retry_at - datetime.now(UTC)).total_seconds())))
+        except (TypeError, ValueError, OverflowError):
+            pass
+        return delay
+
+    def _defer_inspection(
+        self, job: IndexingJob, content: WebsiteContent, *, url: str, technical_status: str,
+        retry_after_seconds: int, reason: str, inspection_status: str,
+    ) -> IndexingJob:
+        now = utc_now_naive()
+        job.status = "deferred"
+        job.deferred_reason = reason
+        job.available_at = now + timedelta(seconds=retry_after_seconds)
+        self.db.add(IndexingHistory(
+            job_id=job.id,
+            website_id=job.website_id,
+            website_content_id=content.id,
+            url=url,
+            outcome="deferred",
+            inspection_status=inspection_status,
+            technical_status=technical_status,
+            details_json={"retry_after_seconds": retry_after_seconds},
+            error_message=reason,
+        ))
+        job.heartbeat_at = now
         self.db.commit()
+        self.db.refresh(job)
+        return job
+
+    def recover_stale_jobs(self, *, website_id: int | None = None) -> list[IndexingJob]:
+        now = utc_now_naive()
+        cutoff = now - timedelta(minutes=self.STALE_TIMEOUT_MINUTES)
+        statement = select(IndexingJob).where(
+            IndexingJob.status == "processing",
+            or_(
+                IndexingJob.heartbeat_at < cutoff,
+                (
+                    IndexingJob.heartbeat_at.is_(None)
+                    & (IndexingJob.started_at < cutoff)
+                ),
+            ),
+        )
+        if website_id is not None:
+            statement = statement.where(IndexingJob.website_id == website_id)
+        stale_jobs = list(self.db.execute(statement.with_for_update()).scalars())
+        for job in stale_jobs:
+            job.status = "deferred"
+            job.deferred_reason = (
+                f"Recovered stale worker after {self.STALE_TIMEOUT_MINUTES} minutes."
+            )
+            job.available_at = now
+            job.heartbeat_at = now
+        if stale_jobs:
+            self.db.commit()
+        return stale_jobs
+
+    def _verify_published_backlinks(self, website_id: int) -> None:
+        retry_cutoff = utc_now_naive() - timedelta(hours=20)
+        posts = self.db.execute(
+            select(SocialPost, SocialProfile, Platform.platform_key, WebsiteContent.url)
+            .join(SocialProfile, SocialProfile.id == SocialPost.social_profile_id)
+            .join(Platform, Platform.id == SocialPost.platform_id)
+            .outerjoin(WebsiteContent, WebsiteContent.id == SocialPost.website_content_id)
+            .where(SocialPost.website_id == website_id)
+            .where(SocialPost.publishing_status.in_(("published", "manually_published")))
+            .where(SocialPost.published_url.is_not(None))
+            .where(SocialPost.backlink_status != "found")
+            .where(or_(
+                SocialPost.backlink_checked_at.is_(None),
+                SocialPost.backlink_checked_at < retry_cutoff,
+            ))
+            .order_by(SocialPost.backlink_checked_at.asc(), SocialPost.id.asc())
+            .limit(10)
+        ).all()
+        for post, profile, platform, content_url in posts:
+            target = (post.target_url_with_utm or post.source_url or content_url or "").strip()
+            permalink = publication_permalink(post.published_url, profile, platform)
+            if not target or not permalink:
+                post.backlink_status = "not_checked"
+            else:
+                try:
+                    fetched = self.fetcher.fetch(
+                        permalink,
+                        accept="text/html",
+                        max_bytes=min(self.settings.scanner_max_response_bytes, 1_048_576),
+                        timeout_seconds=8,
+                        max_retries=0,
+                    )
+                    found = None
+                    if fetched.status_code == 200:
+                        found = backlink_exists(
+                            fetched.text,
+                            permalink=permalink,
+                            final_url=fetched.final_url,
+                            target=target,
+                        )
+                    post.backlink_status = (
+                        "check_failed" if found is None else ("found" if found else "missing")
+                    )
+                except (ScannerError, SSRFBlockedError, httpx.HTTPError):
+                    post.backlink_status = "check_failed"
+            post.backlink_checked_at = utc_now_naive()
+        if posts:
+            self.db.commit()

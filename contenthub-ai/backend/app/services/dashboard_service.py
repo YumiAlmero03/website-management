@@ -122,7 +122,7 @@ ROADMAP_MODULES: tuple[PhaseModuleStatus, ...] = (
         label="Automation Engine",
         route="/automation",
         phase=6,
-        status="not_implemented",
+        status="active",
         summary="MySQL persistent job queue, retries, and background worker.",
     ),
     PhaseModuleStatus(
@@ -346,7 +346,7 @@ class DashboardService:
         return DashboardSummaryResponse(
             generated_at=now,
             timezone=tz_name,
-            current_phase=4,
+            current_phase=6,
             filtered_website_id=website_id,
             filtered_category_id=category_id,
             database=db_health,

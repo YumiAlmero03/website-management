@@ -282,6 +282,27 @@ def update_post_media(
 
 
 @router.post(
+    "/social-posts/{post_id}/sync-featured-image",
+    response_model=SocialPostResponse,
+)
+def sync_post_featured_image(
+    post_id: int,
+    request: Request,
+    admin: Annotated[AuthenticatedSession, Depends(require_csrf)],
+    service: Annotated[PublishingService, Depends(get_publishing_service)],
+    force_refresh: bool = Query(default=False),
+    attach_to_post: bool = Query(default=True),
+) -> SocialPostResponse:
+    return service.sync_post_featured_image(
+        post_id,
+        force_refresh=force_refresh,
+        attach_to_post=attach_to_post,
+        user_id=admin.user.id,
+        ip_address=extract_client_ip(request),
+    )
+
+
+@router.post(
     "/social-posts/{post_id}/publish",
     response_model=PublishingJobResponse,
     status_code=status.HTTP_202_ACCEPTED,

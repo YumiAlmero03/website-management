@@ -3,8 +3,14 @@ from __future__ import annotations
 from urllib.parse import urlparse
 from urllib.robotparser import RobotFileParser
 
-from app.services.scanner.exceptions import ScannerError
+from app.services.scanner.exceptions import RobotsDisallowedError, ScannerError
 from app.services.scanner.security import SafeHttpFetcher
+
+
+class RobotsRateLimitedError(ScannerError):
+    def __init__(self, retry_after: str | None) -> None:
+        super().__init__("The provider rate-limited robots.txt retrieval.")
+        self.retry_after = retry_after
 
 
 class RobotsPolicyChecker:
@@ -16,10 +22,12 @@ class RobotsPolicyChecker:
         fetcher: SafeHttpFetcher,
         user_agent: str,
         respect_robots: bool = True,
+        strict_errors: bool = False,
     ) -> None:
         self.fetcher = fetcher
         self.user_agent = user_agent
         self.respect_robots = respect_robots
+        self.strict_errors = strict_errors
         self._cache: dict[str, tuple[RobotFileParser | None, list[str]]] = {}
 
     def _load(self, origin: str) -> tuple[RobotFileParser | None, list[str]]:
@@ -31,8 +39,16 @@ class RobotsPolicyChecker:
         try:
             response = self.fetcher.fetch(robots_url, accept="text/plain,*/*", max_retries=1)
         except ScannerError:
+            if self.strict_errors:
+                raise
             self._cache[origin] = (None, [])
             return None, []
+
+        if self.strict_errors:
+            if response.status_code == 429:
+                raise RobotsRateLimitedError(response.headers.get("retry-after"))
+            if response.status_code in {401, 403}:
+                raise RobotsDisallowedError("The provider restricted access to robots.txt.")
 
         if response.status_code != 200:
             self._cache[origin] = (None, [])

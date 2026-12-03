@@ -36,16 +36,24 @@ export function formatMegabytes(mb: number): string {
 export function extractErrorMessage(error: unknown, fallback = 'An unexpected error occurred.'): string {
   if (error && typeof error === 'object') {
     const err = error as {
-      data?: { detail?: string }
-      response?: { _data?: { detail?: string } }
+      data?: { detail?: unknown }
+      response?: { _data?: { detail?: unknown } }
       statusMessage?: string
       message?: string
     }
-    if (typeof err.data?.detail === 'string' && err.data.detail.trim()) {
-      return err.data.detail
-    }
-    if (typeof err.response?._data?.detail === 'string' && err.response._data.detail.trim()) {
-      return err.response._data.detail
+    for (const detail of [err.data?.detail, err.response?._data?.detail]) {
+      if (typeof detail === 'string' && detail.trim()) return detail
+      if (!Array.isArray(detail)) continue
+      const fieldErrors = detail.flatMap((item: unknown) => {
+        if (!item || typeof item !== 'object') return []
+        const entry = item as { loc?: unknown; msg?: unknown }
+        if (typeof entry.msg !== 'string' || !entry.msg.trim()) return []
+        const field = Array.isArray(entry.loc)
+          ? entry.loc.slice(1).filter(part => typeof part === 'string').join(' ').replaceAll('_', ' ')
+          : ''
+        return [field ? `${field} — ${entry.msg}` : entry.msg]
+      })
+      if (fieldErrors.length) return fieldErrors.join(' ')
     }
     if (typeof err.message === 'string' && err.message.trim()) {
       return err.message

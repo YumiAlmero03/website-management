@@ -715,6 +715,7 @@ class InMemoryContentRepository:
         return {
             "total_discovered": len(non_excl),
             "total_extracted": sum(1 for r in non_excl if r.extraction_status == "extracted"),
+            "indexed_count": sum(1 for r in non_excl if r.google_index_status == "indexed"),
             "homepage_count": sum(1 for r in non_excl if r.content_type == "homepage"),
             "page_count": sum(1 for r in non_excl if r.content_type == "page"),
             "game_page_count": sum(1 for r in non_excl if r.content_type == "game_page"),
@@ -959,6 +960,7 @@ class InMemoryScanLogRepository:
         trigger_type: str,
         scan_mode: str = "full",
         status: str = "pending",
+        exclusive: bool = False,
     ) -> WebsiteScanLog:
         self._seq += 1
         now = utc_now_naive()
@@ -1229,6 +1231,7 @@ def test_settings(tmp_path: Any) -> Settings:
         (storage_dir / sub).mkdir(parents=True, exist_ok=True)
     return Settings(
         app_env="test",
+        automation_managed_schedules=False,
         app_secret_key="a" * 64,
         app_encryption_key=Fernet.generate_key().decode("utf-8"),
         session_cookie_secure=False,

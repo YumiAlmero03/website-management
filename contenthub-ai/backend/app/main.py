@@ -4,7 +4,7 @@ import asyncio
 import contextlib
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import UTC, datetime
 from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, Request
@@ -20,31 +20,39 @@ from app.database import reset_engine
 from app.routers import (
     ai,
     auth,
+    automation,
     categories,
     content_approvals,
+    content_sources,
     contents,
+    cron,
     dashboard,
+    editorial,
     health,
     indexing,
     logs,
     media,
+    mediums,
     publishing,
     scans,
+    seo,
     social_posts,
     social_profiles,
     websites,
 )
 from app.routers import settings as settings_router
+from app.services.monitoring.cron import track_run
 
 logger = get_logger("main")
 
 
-async def _daily_indexing_scheduler_loop(cfg: Settings) -> None:
+async def _daily_indexing_scheduler_loop(app: FastAPI, cfg: Settings) -> None:
     """Trigger daily indexing at the configured local time (default 11:00 AM Asia/Manila)."""
     tz = ZoneInfo(cfg.app_timezone)
     last_triggered_date: str | None = None
     while True:
         try:
+            app.state.indexing_scheduler_check = datetime.now(UTC)
             now_local = datetime.now(tz)
             today_key = now_local.strftime("%Y-%m-%d")
             if (
@@ -59,7 +67,16 @@ async def _daily_indexing_scheduler_loop(cfg: Settings) -> None:
                     cfg.indexing_daily_run_minute,
                     cfg.app_timezone,
                 )
-                await asyncio.to_thread(run_daily_indexing)
+                app.state.indexing_scheduler_running = True
+                try:
+                    await asyncio.to_thread(
+                        track_run,
+                        cfg,
+                        "indexing-scheduler",
+                        lambda outcome: run_daily_indexing(outcome=outcome),
+                    )
+                finally:
+                    app.state.indexing_scheduler_running = False
         except Exception as exc:  # pragma: no cover - defensive background loop guard
             logger.warning("Daily indexing scheduler check failed: %s", type(exc).__name__)
         await asyncio.sleep(30)
@@ -67,14 +84,15 @@ async def _daily_indexing_scheduler_loop(cfg: Settings) -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
-    cfg = get_settings()
+    cfg = _app.state.settings
     configure_logging(debug=cfg.app_debug)
     logger.info("ContentHub AI backend starting (env=%s, version=%s)", cfg.app_env, cfg.app_version)
     if cfg.is_root_db_user:
         logger.warning("DB_USER is configured as 'root'; switch to a least-privilege MySQL user.")
     scheduler_task: asyncio.Task[None] | None = None
-    if cfg.indexing_daily_schedule_enabled:
-        scheduler_task = asyncio.create_task(_daily_indexing_scheduler_loop(cfg))
+    if cfg.indexing_daily_schedule_enabled and not cfg.automation_managed_schedules:
+        scheduler_task = asyncio.create_task(_daily_indexing_scheduler_loop(_app, cfg))
+    _app.state.indexing_scheduler_task = scheduler_task
     try:
         yield
     finally:
@@ -96,6 +114,8 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         openapi_url="/api/openapi.json" if cfg.app_debug else None,
         lifespan=lifespan,
     )
+
+    app.state.settings = cfg
 
     app.add_middleware(
         CORSMiddleware,
@@ -136,8 +156,10 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         )
 
     api_prefix = "/api/v1"
+    app.include_router(cron.router, prefix=api_prefix)
     app.include_router(health.router, prefix=api_prefix)
     app.include_router(auth.router, prefix=api_prefix)
+    app.include_router(automation.router, prefix=api_prefix)
     app.include_router(dashboard.router, prefix=api_prefix)
     app.include_router(settings_router.router, prefix=api_prefix)
     app.include_router(logs.router, prefix=api_prefix)
@@ -146,12 +168,16 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     app.include_router(scans.router, prefix=api_prefix)
     app.include_router(contents.router, prefix=api_prefix)
     app.include_router(content_approvals.router, prefix=api_prefix)
+    app.include_router(content_sources.router, prefix=api_prefix)
     app.include_router(media.router, prefix=api_prefix)
+    app.include_router(mediums.router, prefix=api_prefix)
     app.include_router(social_profiles.router, prefix=api_prefix)
     app.include_router(ai.router, prefix=api_prefix)
     app.include_router(social_posts.router, prefix=api_prefix)
     app.include_router(publishing.router, prefix=api_prefix)
     app.include_router(indexing.router, prefix=api_prefix)
+    app.include_router(seo.router, prefix=api_prefix)
+    app.include_router(editorial.router, prefix=api_prefix)
 
     return app
 

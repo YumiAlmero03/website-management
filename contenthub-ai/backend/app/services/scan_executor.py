@@ -283,6 +283,7 @@ class ScanExecutorService:
             scan_mode=scan_mode,
             trigger_type=trigger_type,
             status="pending",
+            exclusive=True,
         )
         self.activity_repo.create(
             user_id=user_id,
@@ -393,13 +394,18 @@ class ScanExecutorService:
                 if incomplete is not None and incomplete.urls_pending_extraction > 0
                 else ("incremental" if site.initial_scan_completed else "full")
             )
-            scan = self.scan_log_repo.create(
-                website_id=site.id,
-                scan_method=site.discovery_method,
-                scan_mode=mode,
-                trigger_type="scheduled",
-                status="pending",
-            )
+            try:
+                scan = self.scan_log_repo.create(
+                    website_id=site.id,
+                    scan_method=site.discovery_method,
+                    scan_mode=mode,
+                    trigger_type="scheduled",
+                    status="pending",
+                    exclusive=True,
+                )
+            except (ConflictError, NotFoundError):
+                skipped_locked += 1
+                continue
             result = self.execute_scan(scan.id)
             executed += 1
             if result.status in {"completed", "partially_completed", "incomplete"}:

@@ -405,7 +405,7 @@ class FacebookPagesAdapter(BasePublisherAdapter):
 
         res_json = resp.json() if resp.content else {}
         ext_id = str(res_json.get("post_id") or res_json.get("id") or "").strip() or None
-        pub_url = self._fetch_permalink(ext_id=ext_id, page_id=page_id, token=token)
+        pub_url = self._fetch_permalink(ext_id=ext_id, token=token)
         return PublishResult(
             external_post_id=ext_id,
             published_url=pub_url,
@@ -415,7 +415,7 @@ class FacebookPagesAdapter(BasePublisherAdapter):
         )
 
     def _fetch_permalink(
-        self, *, ext_id: str | None, page_id: str, token: str
+        self, *, ext_id: str | None, token: str
     ) -> str | None:
         if not ext_id:
             return None
@@ -431,7 +431,7 @@ class FacebookPagesAdapter(BasePublisherAdapter):
                     return link.strip()
         except PublisherError:
             pass
-        return f"https://www.facebook.com/{page_id}"
+        return None
 
     def reconcile_publication(
         self,

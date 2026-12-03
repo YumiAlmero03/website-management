@@ -126,6 +126,7 @@ class WebsiteService:
         breakdown = ContentBreakdownCounts(
             total_discovered=raw_stats["total_discovered"],
             total_extracted=raw_stats["total_extracted"],
+            indexed=raw_stats["indexed_count"],
             homepage=raw_stats["homepage_count"],
             page=raw_stats["page_count"],
             game_page=raw_stats.get("game_page_count", 0),

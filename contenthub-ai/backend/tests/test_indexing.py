@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
@@ -14,8 +14,10 @@ from sqlalchemy.dialects import mysql
 from app.config import Settings
 from app.core.dependencies import get_indexing_service
 from app.core.exceptions import ValidationAppError
+from app.models.base import utc_now_naive
 from app.models.indexing import IndexingJob
-from app.services.indexing_service import IndexingService
+from app.models.website import Website
+from app.services.indexing_service import IndexingQuotaExceeded, IndexingService
 
 
 def test_start_builds_mysql_compatible_query_and_dispatches_job(
@@ -29,16 +31,22 @@ def test_start_builds_mysql_compatible_query_and_dispatches_job(
     )
     content = SimpleNamespace(
         id=23,
-        canonical_url="https://example.com/article",
+        canonical_url="https://example.com/",
         url="https://example.com/article",
         google_index_status="uninspected",
     )
+    other_content = SimpleNamespace(
+        id=24,
+        canonical_url=content.canonical_url,
+        url="https://example.com/other-article",
+        google_index_status="uninspected",
+    )
     active_job_result = SimpleNamespace(scalar_one_or_none=lambda: None)
-    eligible_content_result = SimpleNamespace(scalars=lambda: [content])
+    eligible_content_result = SimpleNamespace(scalars=lambda: [content, other_content])
     latest_job = SimpleNamespace(
         status="queued",
         progress_count=0,
-        requested_count=1,
+        requested_count=2,
         processed_count=0,
         indexed_count=0,
         skipped_count=0,
@@ -49,6 +57,7 @@ def test_start_builds_mysql_compatible_query_and_dispatches_job(
     db = Mock(spec=["get", "execute", "add", "flush", "commit", "refresh"])
     db.get.return_value = site
     db.execute.side_effect = [
+        SimpleNamespace(scalars=lambda: []),
         active_job_result,
         eligible_content_result,
         active_job_result,
@@ -65,14 +74,14 @@ def test_start_builds_mysql_compatible_query_and_dispatches_job(
 
     status = service.start(1)
 
-    eligible_query = db.execute.call_args_list[1].args[0]
+    eligible_query = db.execute.call_args_list[2].args[0]
     compiled_query = str(eligible_query.compile(dialect=mysql.dialect()))
     assert "NULLS LAST" not in compiled_query
     assert "NULLS FIRST" not in compiled_query
     assert status["state"] == "queued"
-    assert status["total"] == 1
+    assert status["total"] == 2
     assert dispatched == [72]
-    assert content.google_index_status == "queued"
+    assert content.google_index_status == other_content.google_index_status == "queued"
 
 
 def test_start_restores_content_if_worker_cannot_be_launched(
@@ -92,6 +101,7 @@ def test_start_restores_content_if_worker_cannot_be_launched(
         encrypted_gsc_service_account_json="encrypted-test-key",
     )
     db.execute.side_effect = [
+        SimpleNamespace(scalars=lambda: []),
         SimpleNamespace(scalar_one_or_none=lambda: None),
         SimpleNamespace(scalars=lambda: [content]),
     ]
@@ -379,7 +389,7 @@ def test_execute_job_uses_health_service_resource_check(test_settings: Settings)
     )
     db = Mock(spec=["get", "execute", "commit", "refresh"])
     db.get.side_effect = [job, SimpleNamespace(id=1)]
-    db.execute.return_value = SimpleNamespace(scalars=lambda: [])
+    db.execute.return_value = SimpleNamespace(scalars=lambda: [], all=lambda: [])
     health_service = Mock(spec=["get_system_resources"])
     health_service.get_system_resources.return_value = SimpleNamespace(
         guardian_status="normal",
@@ -394,3 +404,156 @@ def test_execute_job_uses_health_service_resource_check(test_settings: Settings)
 
     assert completed.status == "completed"
     health_service.get_system_resources.assert_called_once_with()
+
+
+def test_deferred_indexing_job_waits_until_quota_retry_time(
+    test_settings: Settings,
+) -> None:
+    site = SimpleNamespace(
+        id=1,
+        gsc_property_url="https://example.com/",
+        gsc_property_verified_at=datetime(2026, 11, 28),
+        encrypted_gsc_service_account_json="encrypted-test-key",
+    )
+    active_job = SimpleNamespace(
+        status="deferred",
+        available_at=utc_now_naive() + timedelta(days=1),
+        progress_count=2,
+        requested_count=10,
+        processed_count=2,
+        indexed_count=1,
+        skipped_count=1,
+        ready_count=0,
+        failed_count=0,
+    )
+    db = Mock(spec=["get", "execute"])
+    db.get.return_value = site
+    db.execute.side_effect = [
+        SimpleNamespace(scalars=lambda: []),
+        SimpleNamespace(scalar_one_or_none=lambda: active_job),
+        SimpleNamespace(scalar_one_or_none=lambda: active_job),
+    ]
+    dispatch = Mock()
+    service = IndexingService(
+        db=db,
+        settings=test_settings,
+        health_service=Mock(),
+        dispatcher=dispatch,
+    )
+
+    result = service.start(1)
+
+    assert result["state"] == "deferred"
+    dispatch.assert_not_called()
+    db.get.assert_called_once_with(Website, 1, with_for_update=True)
+
+
+def test_index_inspection_quota_defers_job_without_failing_remaining_urls(
+    test_settings: Settings,
+    monkeypatch: Any,
+) -> None:
+    content = SimpleNamespace(
+        id=23,
+        canonical_url="https://example.com/",
+        url="https://example.com/article",
+        google_index_status="queued",
+        google_index_last_attempt_at=None,
+    )
+    site = SimpleNamespace(
+        id=1,
+        gsc_property_url="https://example.com/",
+        encrypted_gsc_service_account_json="encrypted-test-key",
+    )
+    job = IndexingJob(
+        id=72,
+        job_uuid="quota-index-job",
+        website_id=1,
+        status="queued",
+        requested_count=1,
+        processed_count=0,
+        indexed_count=0,
+        skipped_count=0,
+        ready_count=0,
+        failed_count=0,
+        progress_count=0,
+        content_ids_json=[23],
+        available_at=datetime(2026, 11, 28),
+    )
+    db = Mock(spec=["get", "execute", "add", "commit", "refresh"])
+    db.execute.return_value = SimpleNamespace(scalars=lambda: [])
+    db.get.side_effect = [job, site, content]
+    health = Mock(spec=["get_system_resources"])
+    health.get_system_resources.return_value = SimpleNamespace(guardian_status="normal")
+    service = IndexingService(db=db, settings=test_settings, health_service=health)
+    monkeypatch.setattr(service, "_website_service_account_json", lambda _site: "credentials")
+    monkeypatch.setattr(service, "_get_access_token", lambda _credentials: "inspection-token")
+    monkeypatch.setattr(service, "_technical_check", lambda _url: {"status": "ready"})
+
+    def hit_quota(_property: str, url: str, *_args: Any, **_kwargs: Any) -> None:
+        assert url == "https://example.com/article"
+        raise IndexingQuotaExceeded(900)
+
+    monkeypatch.setattr(service, "_inspect_url", hit_quota)
+
+    result = service.execute_job(72)
+
+    assert result.status == "deferred"
+    assert result.failed_count == 0
+    assert result.progress_count == 0
+    assert result.available_at > datetime(2026, 11, 28)
+    assert content.google_index_status == "queued"
+    assert db.add.call_args.args[0].inspection_status == "quota_exceeded"
+    assert db.add.call_args.args[0].url == content.url
+
+
+def test_recover_stale_indexing_worker_requeues_job(test_settings: Settings) -> None:
+    stale_job = SimpleNamespace(
+        status="processing",
+        heartbeat_at=datetime(2026, 11, 28),
+        started_at=datetime(2026, 11, 28),
+        available_at=datetime(2026, 11, 28),
+        deferred_reason=None,
+    )
+    db = Mock(spec=["execute", "commit"])
+    db.execute.return_value = SimpleNamespace(scalars=lambda: [stale_job])
+    service = IndexingService(db=db, settings=test_settings, health_service=Mock())
+
+    recovered = service.recover_stale_jobs(website_id=1)
+
+    assert recovered == [stale_job]
+    assert stale_job.status == "deferred"
+    assert stale_job.available_at > datetime(2026, 11, 28)
+    assert "Recovered stale worker" in stale_job.deferred_reason
+    db.commit.assert_called_once_with()
+
+
+def test_daily_budget_is_shared_across_websites(test_settings: Settings) -> None:
+    db = Mock(spec=["execute", "scalar", "commit"])
+    db.scalar.return_value = 50
+    db.execute.side_effect = [
+        None,
+        SimpleNamespace(scalars=lambda: [SimpleNamespace(id=1), SimpleNamespace(id=2)]),
+        SimpleNamespace(scalar_one_or_none=lambda: None),
+        SimpleNamespace(scalar_one_or_none=lambda: None),
+    ]
+    service = IndexingService(db=db, settings=test_settings, health_service=Mock())
+    limits: list[int] = []
+
+    def start(site_id: int, *, limit: int, attempted_since: datetime) -> None:
+        assert attempted_since <= utc_now_naive()
+        limits.append(limit)
+        service.dispatcher(site_id)
+
+    completed = {
+        1: SimpleNamespace(progress_count=25, status="completed"),
+        2: SimpleNamespace(progress_count=125, status="completed"),
+    }
+    service.start = Mock(side_effect=start)
+    service.execute_job = Mock(side_effect=completed.__getitem__)
+    service.get_status = Mock(return_value={"state": "completed"})
+    service._verify_published_backlinks = Mock()
+
+    service.run_daily_indexing(execute_inline=True)
+
+    assert limits == [75, 125]
+    assert service._verify_published_backlinks.call_count == 2

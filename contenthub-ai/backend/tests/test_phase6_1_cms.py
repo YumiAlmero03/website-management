@@ -1,0 +1,97 @@
+import json
+from urllib.parse import parse_qs
+
+import httpx
+import pytest
+
+from app.core.exceptions import ConflictError, ValidationAppError
+from app.core.security import encrypt_secret
+from tests.test_phase5_article_publishing import _EditorialRepo, _service, _verified_profile
+
+
+def test_telegraph_keeps_drafts_local_and_updates_an_approved_page() -> None:
+    requests: list[tuple[str, dict[str, list[str]]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "api.telegra.ph" and not request.url.query
+        form = parse_qs(request.content.decode())
+        requests.append((request.url.path, form))
+        if request.url.path == "/getAccountInfo":
+            return httpx.Response(200, json={"ok": True, "result": {"short_name": "QA"}})
+        return httpx.Response(
+            200,
+            json={
+                "ok": True,
+                "result": {"path": "qa-12-03", "url": "https://telegra.ph/qa-12-03"},
+            },
+        )
+
+    repo = _EditorialRepo(platform="telegraph", credentials={})
+    service = _service(repo, httpx.MockTransport(handler))
+    repo.profile.encrypted_credentials = encrypt_secret(
+        json.dumps({"access_token": "mock-telegraph-secret"}),
+        service.settings.app_encryption_key,
+    )
+    repo.profile.settings_json = {"author_name": "QA Writer", "token": "hidden-legacy-value"}
+    _verified_profile(service, repo)
+    assert service.list_profiles(7)[0].settings_json == {"author_name": "QA Writer"}
+    with pytest.raises(ValidationAppError, match="drafts stay"):
+        service.enqueue_publication(7, 3, 12, requested_status="draft", dispatch=False)
+    assert [path for path, _ in requests] == ["/getAccountInfo"]
+
+    queued = service.enqueue_publication(7, 3, 12, requested_status="publish", dispatch=False)
+    repo.article.body_html = "<p>Edited while queued.</p>"
+    assert service.execute_job(queued.job.id).status == "failed"
+    assert len(requests) == 1
+
+    repo.article.status = "draft"
+    with pytest.raises(ConflictError, match="Approve"):
+        service.enqueue_publication(7, 3, 12, requested_status="publish", dispatch=False)
+    repo.article.status = "approved"
+    queued = service.enqueue_publication(7, 3, 12, requested_status="publish", dispatch=False)
+    assert service.execute_job(queued.job.id).status == "completed"
+    assert repo.records[-1].published_url == "https://telegra.ph/qa-12-03"
+    assert requests[-1][0] == "/createPage"
+    assert json.loads(requests[-1][1]["content"][0]) == [
+        {
+            "tag": "p",
+            "children": ["Edited while queued."],
+        }
+    ]
+
+    repo.article.status = "approved"
+    repo.article.body_html = "<h2>Update</h2><p>A revised approved page.</p>"
+    queued = service.enqueue_publication(7, 3, 12, requested_status="publish", dispatch=False)
+    assert service.execute_job(queued.job.id).status == "completed"
+    assert requests[-1][0] == "/editPage/qa-12-03"
+
+
+def test_blogger_reuses_the_existing_draft_when_publishing() -> None:
+    mutations: list[tuple[str, str, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "oauth2.googleapis.com":
+            return httpx.Response(200, json={"access_token": "mock"})
+        if request.url.path.endswith("/users/self/blogs"):
+            return httpx.Response(200, json={"items": [{"id": "123456789", "name": "Demo"}]})
+        mutations.append((request.method, request.url.path, request.url.params.get("isDraft")))
+        return httpx.Response(
+            200,
+            json={
+                "id": "73",
+                "url": "https://example.blogspot.com/approved-article.html",
+            },
+        )
+
+    repo = _EditorialRepo(platform="blogger", credentials={})
+    service = _service(repo, httpx.MockTransport(handler))
+    _verified_profile(service, repo)
+    draft = service.enqueue_publication(7, 3, 12, requested_status="draft", dispatch=False)
+    assert service.execute_job(draft.job.id).status == "completed"
+    publish = service.enqueue_publication(7, 3, 12, requested_status="publish", dispatch=False)
+    assert service.execute_job(publish.job.id).status == "completed"
+    assert mutations == [
+        ("POST", "/blogger/v3/blogs/123456789/posts", "true"),
+        ("PUT", "/blogger/v3/blogs/123456789/posts/73", None),
+        ("POST", "/blogger/v3/blogs/123456789/posts/73/publish", None),
+    ]

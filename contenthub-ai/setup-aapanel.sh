@@ -173,6 +173,10 @@ start_services() {
     as_app "$SUPERVISORCTL_BIN" -c "$SUPERVISOR_CONFIG" reread
     as_app "$SUPERVISORCTL_BIN" -c "$SUPERVISOR_CONFIG" update
     as_app "$SUPERVISORCTL_BIN" -c "$SUPERVISOR_CONFIG" restart contenthub-api
+    if as_app "$SUPERVISORCTL_BIN" -c "$SUPERVISOR_CONFIG" status contenthub-automation 2>/dev/null |
+       grep -q 'contenthub-automation'; then
+      as_app "$SUPERVISORCTL_BIN" -c "$SUPERVISOR_CONFIG" restart contenthub-automation
+    fi
   else
     as_app "$SUPERVISORD_BIN" -c "$SUPERVISOR_CONFIG"
   fi
@@ -352,6 +356,7 @@ node = sys.argv[3]
 runtime = storage / "runtime"
 backend = app / "backend"
 command = shlex.join([str(backend / ".venv/bin/python"), "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8100", "--workers", "2"])
+worker_command = shlex.join([str(backend / ".venv/bin/python"), "-m", "workers.automation", "work"])
 config = f"""[unix_http_server]
 file={runtime}/supervisor.sock
 chmod=0700
@@ -379,6 +384,21 @@ stopasgroup=true
 killasgroup=true
 redirect_stderr=true
 stdout_logfile={storage}/logs/api.log
+stdout_logfile_maxbytes=10MB
+stdout_logfile_backups=3
+environment=PYTHONUNBUFFERED="1",TZ="Asia/Manila"
+
+[program:contenthub-automation]
+directory={backend}
+command={worker_command}
+autostart=true
+autorestart=unexpected
+startsecs=0
+stopwaitsecs=90
+stopasgroup=true
+killasgroup=true
+redirect_stderr=true
+stdout_logfile={storage}/logs/automation-worker.log
 stdout_logfile_maxbytes=10MB
 stdout_logfile_backups=3
 environment=PYTHONUNBUFFERED="1",TZ="Asia/Manila"

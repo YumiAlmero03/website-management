@@ -300,6 +300,7 @@ export interface WebsiteCategoryListResponse {
 export interface ContentBreakdownCounts {
   total_discovered: number
   total_extracted: number
+  indexed: number
   homepage: number
   page: number
   game_page?: number
@@ -462,6 +463,7 @@ export interface ContentRevision {
 export interface ContentStats {
   total_discovered: number
   total_extracted: number
+  indexed_count: number
   homepage_count: number
   page_count: number
   game_page_count?: number
@@ -1015,6 +1017,14 @@ export interface SocialPostRevisionItem {
   created_at: string
 }
 
+export interface SocialPostMediaPreviewItem {
+  media_asset_id: number
+  preview_url: string | null
+  file_name: string | null
+  alt_text: string | null
+  role: string
+}
+
 export interface SocialPostItem {
   id: number
   website_id: number
@@ -1022,6 +1032,8 @@ export interface SocialPostItem {
   website_content_id: number | null
   source_title: string | null
   source_content_type: string | null
+  source_featured_media_id: number | null
+  source_featured_image_url: string | null
   focus_keyphrase: string | null
   social_profile_id: number
   social_profile_name: string | null
@@ -1032,6 +1044,7 @@ export interface SocialPostItem {
   featured_media_id: number | null
   featured_image_url: string | null
   media_count: number
+  media_attachments: SocialPostMediaPreviewItem[]
   ai_generation_job_id: number | null
   ai_provider_id: number | null
   generation_model: string | null
@@ -1057,6 +1070,10 @@ export interface SocialPostItem {
   published_at: string | null
   external_post_id: string | null
   published_url: string | null
+  backlink_target_url: string | null
+  backlink_status: string
+  backlink_checked_at: string | null
+  google_index_status: string | null
   verification_status: string
   last_publish_error: string | null
   last_publish_attempt_at: string | null

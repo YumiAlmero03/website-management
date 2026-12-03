@@ -5,7 +5,7 @@ from datetime import datetime
 from typing import Any
 
 from app.config import Settings
-from app.core.exceptions import NotFoundError, ValidationAppError
+from app.core.exceptions import ConflictError, NotFoundError, ValidationAppError
 from app.models.base import ensure_utc, utc_now, utc_now_naive
 from app.models.social_post import SocialPost
 from app.repositories.activity_log_repo import ActivityLogRepositoryProtocol
@@ -19,6 +19,7 @@ from app.repositories.website_repo import WebsiteRepositoryProtocol
 from app.schemas.common import PaginationMeta
 from app.schemas.social_post import (
     SocialPostListResponse,
+    SocialPostMediaPreviewItem,
     SocialPostRejectRequest,
     SocialPostResponse,
     SocialPostRevisionResponse,
@@ -30,6 +31,7 @@ from app.services.ai.response_validator import (
     measure_platform_character_count,
     sanitize_hashtags,
 )
+from app.services.publishers.backlinks import property_authorizes_url, publication_permalink
 from app.services.publishers.validator import build_utm_url
 
 ALLOWED_DRAFT_STATUSES: tuple[str, ...] = (
@@ -82,14 +84,68 @@ class SocialPostService:
             if row.website_content_id and self.keyword_repo is not None
             else None
         )
-        media = self.media_repo.get_by_id(row.featured_media_id) if row.featured_media_id else None
-        featured_img_url = None
-        if media is not None:
-            featured_img_url = (
-                f"/api/v1/media/{media.id}/file" if media.file_path else media.source_url
+        def _asset_preview_url(asset_obj: Any) -> str | None:
+            if asset_obj is None:
+                return None
+            return (
+                f"/api/v1/media/{asset_obj.id}/file"
+                if asset_obj.file_path
+                else asset_obj.source_url
             )
+
+        source_media = (
+            self.media_repo.get_by_id(content.featured_media_id)
+            if content is not None and content.featured_media_id
+            else None
+        )
+        source_featured_img_url = _asset_preview_url(source_media)
+
+        media = self.media_repo.get_by_id(row.featured_media_id) if row.featured_media_id else None
         extra_media = self.pub_repo.list_post_media(row.id) if self.pub_repo is not None else []
-        media_count = len(extra_media) if extra_media else (1 if media is not None else 0)
+        media_attachments: list[SocialPostMediaPreviewItem] = []
+        if extra_media:
+            for att in extra_media:
+                att_asset = self.media_repo.get_by_id(att.media_asset_id)
+                media_attachments.append(
+                    SocialPostMediaPreviewItem(
+                        media_asset_id=att.media_asset_id,
+                        preview_url=_asset_preview_url(att_asset),
+                        file_name=att_asset.file_name if att_asset else None,
+                        alt_text=att.alt_text or (att_asset.alt_text if att_asset else None),
+                        role=att.role,
+                    )
+                )
+        elif media is not None:
+            media_attachments.append(
+                SocialPostMediaPreviewItem(
+                    media_asset_id=media.id,
+                    preview_url=_asset_preview_url(media),
+                    file_name=media.file_name,
+                    alt_text=media.alt_text,
+                    role="primary",
+                )
+            )
+
+        featured_img_url = _asset_preview_url(media)
+        if featured_img_url is None and media_attachments:
+            featured_img_url = media_attachments[0].preview_url
+        media_count = len(media_attachments)
+
+        platform_key = platform.platform_key if platform else None
+        permalink = publication_permalink(row.published_url, profile, platform_key)
+        backlink_target = (
+            row.target_url_with_utm or row.source_url or (content.url if content else None)
+        )
+        google_status = None
+        if permalink:
+            if not site or not site.gsc_property_verified_at or not property_authorizes_url(
+                (site.gsc_property_url or "").strip(), permalink,
+            ):
+                google_status = "not_verifiable"
+            else:
+                google_status = "uninspected"
+                if content and content.url.strip() == permalink.strip():
+                    google_status = content.google_index_status or "uninspected"
 
         return SocialPostResponse(
             id=row.id,
@@ -98,16 +154,19 @@ class SocialPostService:
             website_content_id=row.website_content_id,
             source_title=content.title if content else None,
             source_content_type=content.content_type if content else None,
+            source_featured_media_id=content.featured_media_id if content else None,
+            source_featured_image_url=source_featured_img_url,
             focus_keyphrase=kw.focus_keyphrase if kw else None,
             social_profile_id=row.social_profile_id,
             social_profile_name=profile.profile_name if profile else None,
             publishing_method=profile.publishing_method if profile else None,
             platform_id=row.platform_id,
-            platform_key=platform.platform_key if platform else None,
+            platform_key=platform_key,
             platform_display_name=platform.display_name if platform else None,
             featured_media_id=row.featured_media_id,
             featured_image_url=featured_img_url,
             media_count=media_count,
+            media_attachments=media_attachments,
             ai_generation_job_id=row.ai_generation_job_id,
             ai_provider_id=row.ai_provider_id,
             generation_model=row.generation_model,
@@ -132,7 +191,11 @@ class SocialPostService:
             display_timezone=row.display_timezone,
             published_at=ensure_utc(row.published_at),
             external_post_id=row.external_post_id,
-            published_url=row.published_url,
+            published_url=permalink,
+            backlink_target_url=backlink_target,
+            backlink_status=(row.backlink_status or "not_checked") if permalink else "not_checked",
+            backlink_checked_at=ensure_utc(row.backlink_checked_at) if permalink else None,
+            google_index_status=google_status,
             verification_status=row.verification_status,
             last_publish_error=row.last_publish_error,
             last_publish_attempt_at=ensure_utc(row.last_publish_attempt_at),
@@ -210,6 +273,8 @@ class SocialPostService:
         profile = self.profile_repo.get_by_id(profile_id)
         if profile is None:
             raise NotFoundError(f"Social profile #{profile_id} not found.")
+        if reason := self.profile_repo.medium_block_reason(profile):
+            raise ConflictError(reason)
         site = self.website_repo.get_by_id(profile.website_id)
         platform = self.profile_repo.get_platform_by_id(profile.platform_id)
         if site is None or platform is None:
@@ -342,6 +407,8 @@ class SocialPostService:
         featured_media_id = existing.featured_media_id
         if payload.clear_featured_media:
             featured_media_id = None
+            if self.pub_repo is not None:
+                self.pub_repo.replace_post_media(existing.id, [])
         elif payload.featured_media_id is not None:
             featured_media_id = payload.featured_media_id
 

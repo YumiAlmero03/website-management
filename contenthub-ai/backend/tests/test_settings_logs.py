@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 from typing import Any
+from unittest.mock import Mock
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.config import Settings
+from app.core.dependencies import get_db_session
 from app.core.security import decrypt_secret
 
 
@@ -90,6 +93,7 @@ def test_settings_require_auth_and_csrf_and_encrypt_secrets(
 def test_activity_logs_pagination_filtering_and_redaction(
     auth_client: tuple[TestClient, str],
     memory_repos: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     authed, _csrf = auth_client
 
@@ -114,6 +118,9 @@ def test_activity_logs_pagination_filtering_and_redaction(
     assert first["metadata"]["api_key"] == "[REDACTED]"
     assert first["metadata"]["setting"] == "backups.retention_days"
 
+    db = Mock(spec=["execute"])
+    db.execute.return_value.scalar_one.return_value = 0
+    monkeypatch.setitem(authed.app.dependency_overrides, get_db_session, lambda: db)
     background = authed.get("/api/v1/logs/background")
     assert background.status_code == 200
     names = {item["function"] for item in background.json()["items"]}

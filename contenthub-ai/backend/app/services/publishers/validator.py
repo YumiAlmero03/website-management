@@ -85,6 +85,7 @@ def validate_publish_preflight(
     active_job: PublishingJob | None = None,
     daily_published_count: int = 0,
     latest_profile_publication: PublicationRecord | None = None,
+    medium_block_reason: str | None = None,
     target_method: str | None = None,
     confirm_paid_api: bool = False,
 ) -> PreflightResult:
@@ -97,6 +98,9 @@ def validate_publish_preflight(
         checks.append({"name": name, "passed": passed, "detail": detail})
         if not passed:
             errors.append(detail)
+
+    if medium_block_reason:
+        add_check("medium_available", False, medium_block_reason)
 
     # 1. Website is active
     site_ok = website is not None and website.status == "active"
@@ -304,23 +308,22 @@ def validate_publish_preflight(
             }
         )
 
-    # 9. Media availability
+    # 9. Media availability (optional across Social Publishing)
     has_media = bool((media_rows and len(media_rows) > 0) or post.featured_media_id is not None)
-    requires_media = bool(caps.get("requires_media")) or bool(
-        profile and profile.default_media_required
+    platform_prefers_media = bool(caps.get("requires_media"))
+    add_check(
+        "media_attachments",
+        True,
+        (
+            "Media attachment present."
+            if has_media
+            else "No media attached (media attachments are optional)."
+        ),
     )
-    if requires_media and method == "api":
-        add_check(
-            "required_media_available",
-            has_media,
-            (
-                "Required media attachment present."
-                if has_media
-                else (
-                    f"{platform.display_name if platform else 'Platform'} "
-                    "requires an image attachment."
-                )
-            ),
+    if platform_prefers_media and method == "api" and not has_media:
+        warnings.append(
+            f"{platform.display_name if platform else 'This platform'} API typically expects an "
+            "image attachment; attach media or publish manually if the API rejects text-only posts."
         )
 
     # 10. Caption limit & restricted keywords

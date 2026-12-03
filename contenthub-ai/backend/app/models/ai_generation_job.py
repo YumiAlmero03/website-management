@@ -49,9 +49,8 @@ class AiGenerationJob(TimestampMixin, Base):
         ForeignKey("website_contents.id", name="fk_ai_jobs_content_id", ondelete="SET NULL"),
         nullable=True,
     )
-    target_profile_ids_json: Mapped[list[int]] = mapped_column(
-        JSON, nullable=False, default=list
-    )
+    target_profile_ids_json: Mapped[list[int]] = mapped_column(JSON, nullable=False, default=list)
+    job_payload_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     ai_provider_id: Mapped[int | None] = mapped_column(
         BigInteger,
         ForeignKey("ai_providers.id", name="fk_ai_jobs_provider_id", ondelete="SET NULL"),

@@ -2,10 +2,11 @@ from __future__ import annotations
 
 from typing import Any, Protocol
 
-from sqlalchemy import select
+from sqlalchemy import Select, or_, select
 from sqlalchemy.orm import Session
 
 from app.models.base import utc_now_naive
+from app.models.medium import Medium, MediumPlatform, WebsiteMediumAssignment
 from app.models.platform import Platform
 from app.models.social_profile import SocialProfile
 
@@ -29,6 +30,10 @@ class SocialProfileRepositoryProtocol(Protocol):
     def list_all(self, *, website_id: int | None = None) -> list[SocialProfile]: ...
 
     def get_by_id(self, profile_id: int) -> SocialProfile | None: ...
+
+    def medium_block_reason(
+        self, profile: SocialProfile, *, external: bool = False
+    ) -> str | None: ...
 
     def create(self, data: dict[str, Any]) -> SocialProfile: ...
 
@@ -56,6 +61,35 @@ class SQLAlchemySocialProfileRepository:
     def get_platform_by_id(self, platform_id: int) -> Platform | None:
         return self.db.get(Platform, platform_id)
 
+    @staticmethod
+    def _active_medium(medium_id: Any, website_id: Any) -> Select[tuple[str]]:
+        return (
+            select(MediumPlatform.category)
+            .select_from(Medium)
+            .join(MediumPlatform, Medium.platform_id == MediumPlatform.id)
+            .join(WebsiteMediumAssignment, WebsiteMediumAssignment.medium_id == Medium.id)
+            .where(
+                Medium.id == medium_id,
+                WebsiteMediumAssignment.website_id == website_id,
+                Medium.is_archived.is_(False),
+                Medium.is_active.is_(True),
+                MediumPlatform.is_active.is_(True),
+                MediumPlatform.category.in_(("social", "manual")),
+            )
+        )
+
+    def medium_block_reason(
+        self, profile: SocialProfile, *, external: bool = False
+    ) -> str | None:
+        if profile.medium_id is None:
+            return None
+        category = self.db.scalar(self._active_medium(profile.medium_id, profile.website_id))
+        if category is None:
+            return "The linked Medium account must be active and assigned to this website."
+        if external and category == "manual":
+            return "This Medium account uses manual posting."
+        return None
+
     def list_for_website(
         self,
         website_id: int,
@@ -71,6 +105,11 @@ class SQLAlchemySocialProfileRepository:
             stmt = stmt.where(SocialProfile.generation_enabled.is_(True))
         if automatic_only:
             stmt = stmt.where(SocialProfile.automatic_generation_enabled.is_(True))
+        if active_only or generation_only or automatic_only:
+            stmt = stmt.where(or_(
+                SocialProfile.medium_id.is_(None),
+                self._active_medium(SocialProfile.medium_id, SocialProfile.website_id).exists(),
+            ))
         stmt = stmt.order_by(SocialProfile.id.asc())
         return list(self.db.execute(stmt).scalars().all())
 

@@ -24,6 +24,10 @@ from app.repositories.content_repo import (
     ContentRepositoryProtocol,
     SQLAlchemyContentRepository,
 )
+from app.repositories.editorial_repo import (
+    EditorialRepositoryProtocol,
+    SQLAlchemyEditorialRepository,
+)
 from app.repositories.keyword_approval_repo import (
     KeywordApprovalRepositoryProtocol,
     SQLAlchemyKeywordApprovalRepository,
@@ -65,6 +69,8 @@ from app.services.category_service import WebsiteCategoryService
 from app.services.content_approval_service import ContentApprovalService
 from app.services.content_service import ContentService
 from app.services.dashboard_service import DashboardService
+from app.services.editorial.article_publishing_service import ArticlePublishingService
+from app.services.editorial.editorial_service import EditorialService
 from app.services.indexing_service import IndexingService
 from app.services.media_service import MediaService
 from app.services.monitoring.health_service import HealthService
@@ -81,6 +87,7 @@ from app.services.scan_executor import (
     default_subprocess_dispatcher,
 )
 from app.services.scanner.security import SafeHttpFetcher
+from app.services.seo.research_service import SearchConsoleResearchService
 from app.services.settings_service import SettingsService
 from app.services.social_image_generation_service import SocialImageGenerationService
 from app.services.social_post_service import SocialPostService
@@ -158,6 +165,12 @@ def get_content_repo(
     db: Annotated[Session, Depends(get_db_session)],
 ) -> ContentRepositoryProtocol:
     return SQLAlchemyContentRepository(db)
+
+
+def get_editorial_repo(
+    db: Annotated[Session, Depends(get_db_session)],
+) -> EditorialRepositoryProtocol:
+    return SQLAlchemyEditorialRepository(db)
 
 
 def get_scan_log_repo(
@@ -470,6 +483,7 @@ def get_ai_generation_service(
     keyword_approval_repo: Annotated[
         KeywordApprovalRepositoryProtocol, Depends(get_keyword_approval_repo)
     ],
+    editorial_repo: Annotated[EditorialRepositoryProtocol, Depends(get_editorial_repo)],
 ) -> AiGenerationService:
     return AiGenerationService(
         settings=settings,
@@ -485,6 +499,7 @@ def get_ai_generation_service(
         provider_client=provider_client,
         dispatcher=dispatcher,
         keyword_approval_repo=keyword_approval_repo,
+        editorial_repo=editorial_repo,
     )
 
 
@@ -651,11 +666,69 @@ def get_content_service(
 def get_indexing_service(
     db: Annotated[Session, Depends(get_db_session)],
     settings: Annotated[Settings, Depends(get_app_settings)],
+    fetcher: Annotated[SafeHttpFetcher, Depends(get_http_fetcher)],
 ) -> IndexingService:
     return IndexingService(
         db=db,
         settings=settings,
         health_service=HealthService(settings=settings),
+        fetcher=fetcher,
+    )
+
+
+def get_search_console_research_service(
+    settings: Annotated[Settings, Depends(get_app_settings)],
+    website_repo: Annotated[WebsiteRepositoryProtocol, Depends(get_website_repo)],
+    content_repo: Annotated[ContentRepositoryProtocol, Depends(get_content_repo)],
+    keyword_repo: Annotated[KeywordApprovalRepositoryProtocol, Depends(get_keyword_approval_repo)],
+    editorial_repo: Annotated[EditorialRepositoryProtocol, Depends(get_editorial_repo)],
+    indexing_service: Annotated[IndexingService, Depends(get_indexing_service)],
+) -> SearchConsoleResearchService:
+    return SearchConsoleResearchService(
+        settings=settings,
+        website_repo=website_repo,
+        content_repo=content_repo,
+        keyword_repo=keyword_repo,
+        editorial_repo=editorial_repo,
+        access_token_getter=indexing_service.get_access_token,
+    )
+
+
+def get_editorial_service(
+    db: Annotated[Session, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_app_settings)],
+    website_repo: Annotated[WebsiteRepositoryProtocol, Depends(get_website_repo)],
+    content_repo: Annotated[ContentRepositoryProtocol, Depends(get_content_repo)],
+    keyword_repo: Annotated[KeywordApprovalRepositoryProtocol, Depends(get_keyword_approval_repo)],
+    editorial_repo: Annotated[EditorialRepositoryProtocol, Depends(get_editorial_repo)],
+    fetcher: Annotated[SafeHttpFetcher, Depends(get_http_fetcher)],
+) -> EditorialService:
+    from app.services.mediums import MediumService
+
+    return EditorialService(
+        settings=settings,
+        website_repo=website_repo,
+        content_repo=content_repo,
+        keyword_repo=keyword_repo,
+        editorial_repo=editorial_repo,
+        fetcher=fetcher,
+        medium_service=MediumService(db),
+    )
+
+
+def get_article_publishing_service(
+    db: Annotated[Session, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_app_settings)],
+    website_repo: Annotated[WebsiteRepositoryProtocol, Depends(get_website_repo)],
+    editorial_repo: Annotated[EditorialRepositoryProtocol, Depends(get_editorial_repo)],
+) -> ArticlePublishingService:
+    from app.services.mediums import MediumService
+
+    return ArticlePublishingService(
+        settings=settings,
+        website_repo=website_repo,
+        editorial_repo=editorial_repo,
+        medium_service=MediumService(db),
     )
 
 

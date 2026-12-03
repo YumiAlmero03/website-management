@@ -64,6 +64,10 @@ class PublishingConnectionService:
             raise NotFoundError(f"Platform #{profile.platform_id} not found.")
         return profile, platform
 
+    def _require_external_medium(self, profile: SocialProfile) -> None:
+        if reason := self.profile_repo.medium_block_reason(profile, external=True):
+            raise ConflictError(reason)
+
     def _decrypt_profile_credentials(
         self, profile: SocialProfile
     ) -> dict[str, str | None]:
@@ -254,6 +258,8 @@ class PublishingConnectionService:
         ip_address: str | None,
     ) -> ConnectAccountResponse:
         profile, platform = self._load_profile_and_platform(profile_id)
+        if payload.mode != "manual" and platform.platform_key != "custom_social":
+            self._require_external_medium(profile)
         conn = self.get_or_init_connection(profile, platform)
         adapter = self.registry.get(
             platform.platform_key,
@@ -399,6 +405,7 @@ class PublishingConnectionService:
         ip_address: str | None,
     ) -> SocialProfileConnectionResponse:
         profile, platform = self._load_profile_and_platform(profile_id)
+        self._require_external_medium(profile)
         state_row = self.pub_repo.get_oauth_state_by_hash(hash_token(payload.state))
         if (
             state_row is None
@@ -576,6 +583,7 @@ class PublishingConnectionService:
         ip_address: str | None,
     ) -> SocialProfileConnectionResponse:
         profile, platform = self._load_profile_and_platform(profile_id)
+        self._require_external_medium(profile)
         conn = self.get_or_init_connection(profile, platform)
         chosen_id = payload.target_resource_id.strip()
         chosen_name = (payload.target_resource_name or "").strip() or None
@@ -648,6 +656,8 @@ class PublishingConnectionService:
         ip_address: str | None,
     ) -> SocialProfileConnectionResponse:
         profile, platform = self._load_profile_and_platform(profile_id)
+        if profile.publishing_method == "api" and platform.platform_key != "custom_social":
+            self._require_external_medium(profile)
         conn = self.get_or_init_connection(profile, platform)
         adapter = self.registry.get(
             platform.platform_key, publishing_method=profile.publishing_method
@@ -798,6 +808,7 @@ class PublishingConnectionService:
         profile, platform = self._load_profile_and_platform(profile_id)
         if profile.publishing_method == "manual" or platform.platform_key == "custom_social":
             return self.verify_connection(profile.id, user_id=user_id, ip_address=ip_address)
+        self._require_external_medium(profile)
         adapter = self.registry.get(platform.platform_key, publishing_method="api")
         decrypted = self._decrypt_profile_credentials(profile)
         try:

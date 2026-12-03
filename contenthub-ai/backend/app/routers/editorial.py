@@ -1,0 +1,562 @@
+from typing import Annotated
+
+from fastapi import APIRouter, Body, Depends, Query, Request, status
+
+from app.core.dependencies import (
+    extract_client_ip,
+    get_ai_generation_service,
+    get_article_publishing_service,
+    get_editorial_service,
+    require_admin,
+    require_csrf,
+)
+from app.schemas.ai import AiGenerationJobResponse, GenerateArticleRequest
+from app.schemas.editorial import (
+    ArticleLinkResponse,
+    ArticleListResponse,
+    ArticlePublicationJobResponse,
+    ArticlePublicationResponse,
+    ArticlePublishingProfileCreateRequest,
+    ArticlePublishingProfileResponse,
+    ArticlePublishingProfileUpdateRequest,
+    ArticlePublishQueueResponse,
+    ArticlePublishRequest,
+    ArticleResponse,
+    ArticleRevisionResponse,
+    ArticleSaveRequest,
+    ArticleSourceCreateRequest,
+    ArticleSourceResponse,
+    EditorialPlanGenerateRequest,
+    EditorialPlanResponse,
+    EditorialSettings,
+    EditorialSettingsResponse,
+    EditorialTopicCreateRequest,
+    EditorialTopicListResponse,
+    EditorialTopicResponse,
+    EditorialTopicUpdateRequest,
+    ManualArticlePublishRequest,
+    SeoValidationResult,
+    TelegraphAccountCreateRequest,
+)
+from app.services.ai.generation_service import AiGenerationService
+from app.services.auth_service import AuthenticatedSession
+from app.services.editorial.article_publishing_service import ArticlePublishingService
+from app.services.editorial.editorial_service import EditorialService
+
+router = APIRouter(prefix="/editorial", tags=["Editorial Planning"])
+
+
+@router.get("/websites/{website_id}/settings", response_model=EditorialSettingsResponse)
+def get_editorial_settings(
+    website_id: int,
+    _admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    service: Annotated[EditorialService, Depends(get_editorial_service)],
+) -> EditorialSettingsResponse:
+    return EditorialSettingsResponse(**service.get_settings(website_id))
+
+
+@router.put(
+    "/websites/{website_id}/settings",
+    response_model=EditorialSettingsResponse,
+    dependencies=[Depends(require_csrf)],
+)
+def update_editorial_settings(
+    website_id: int,
+    data: EditorialSettings,
+    admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    service: Annotated[EditorialService, Depends(get_editorial_service)],
+) -> EditorialSettingsResponse:
+    return EditorialSettingsResponse(
+        **service.update_settings(website_id, data.model_dump(), user_id=admin.user.id)
+    )
+
+
+@router.get(
+    "/websites/{website_id}/publishing-profiles",
+    response_model=list[ArticlePublishingProfileResponse],
+)
+def list_article_publishing_profiles(
+    website_id: int,
+    _admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    service: Annotated[ArticlePublishingService, Depends(get_article_publishing_service)],
+) -> list[ArticlePublishingProfileResponse]:
+    return service.list_profiles(website_id)
+
+
+@router.post(
+    "/websites/{website_id}/publishing-profiles",
+    response_model=ArticlePublishingProfileResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_csrf)],
+)
+def create_article_publishing_profile(
+    website_id: int,
+    data: ArticlePublishingProfileCreateRequest,
+    _admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    service: Annotated[ArticlePublishingService, Depends(get_article_publishing_service)],
+) -> ArticlePublishingProfileResponse:
+    return service.create_profile(website_id, data.model_dump())
+
+
+@router.patch(
+    "/websites/{website_id}/publishing-profiles/{profile_id}",
+    response_model=ArticlePublishingProfileResponse,
+    dependencies=[Depends(require_csrf)],
+)
+def update_article_publishing_profile(
+    website_id: int,
+    profile_id: int,
+    data: ArticlePublishingProfileUpdateRequest,
+    _admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    service: Annotated[ArticlePublishingService, Depends(get_article_publishing_service)],
+) -> ArticlePublishingProfileResponse:
+    return service.update_profile(website_id, profile_id, data.model_dump(exclude_unset=True))
+
+
+@router.post(
+    "/websites/{website_id}/publishing-profiles/{profile_id}/test",
+    response_model=ArticlePublishingProfileResponse,
+    dependencies=[Depends(require_csrf)],
+)
+def test_article_publishing_profile(
+    website_id: int,
+    profile_id: int,
+    _admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    service: Annotated[ArticlePublishingService, Depends(get_article_publishing_service)],
+) -> ArticlePublishingProfileResponse:
+    return service.test_profile(website_id, profile_id)
+
+
+@router.post(
+    "/websites/{website_id}/publishing-profiles/{profile_id}/telegraph-account",
+    response_model=ArticlePublishingProfileResponse,
+    dependencies=[Depends(require_csrf)],
+)
+def create_telegraph_account(
+    website_id: int,
+    profile_id: int,
+    _data: TelegraphAccountCreateRequest,
+    _admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    service: Annotated[ArticlePublishingService, Depends(get_article_publishing_service)],
+) -> ArticlePublishingProfileResponse:
+    return service.create_telegraph_account(website_id, profile_id)
+
+
+@router.get("/websites/{website_id}/publishing-profiles/{profile_id}/blogger-blogs")
+def list_blogger_blogs(
+    website_id: int,
+    profile_id: int,
+    _admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    service: Annotated[ArticlePublishingService, Depends(get_article_publishing_service)],
+) -> list[dict[str, str]]:
+    return service.list_blogger_blogs(website_id, profile_id)
+
+
+@router.get("/websites/{website_id}/plans", response_model=list[EditorialPlanResponse])
+def list_editorial_plans(
+    website_id: int,
+    _admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    service: Annotated[EditorialService, Depends(get_editorial_service)],
+    limit: int = Query(default=100, ge=1, le=250),
+) -> list[EditorialPlanResponse]:
+    return [
+        EditorialPlanResponse.model_validate(row)
+        for row in service.list_plans(website_id, limit=limit)
+    ]
+
+
+@router.post(
+    "/websites/{website_id}/plans",
+    response_model=EditorialPlanResponse,
+    dependencies=[Depends(require_csrf)],
+)
+def generate_editorial_plan(
+    website_id: int,
+    data: EditorialPlanGenerateRequest,
+    admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    service: Annotated[EditorialService, Depends(get_editorial_service)],
+) -> EditorialPlanResponse:
+    result = service.generate_plan(
+        website_id,
+        plan_type=data.plan_type,
+        starts_at=data.starts_at,
+        ends_at=data.ends_at,
+        article_count=data.article_count,
+        user_id=admin.user.id,
+        medium_id=data.medium_id,
+        post_type=data.post_type,
+    )
+    return EditorialPlanResponse.model_validate(result["plan"])
+
+
+@router.get("/websites/{website_id}/topics", response_model=EditorialTopicListResponse)
+def list_editorial_topics(
+    website_id: int,
+    _admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    service: Annotated[EditorialService, Depends(get_editorial_service)],
+    status: str | None = None,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=100),
+) -> EditorialTopicListResponse:
+    return EditorialTopicListResponse(
+        **service.list_topics(website_id, status=status, page=page, page_size=page_size)
+    )
+
+
+@router.post(
+    "/websites/{website_id}/topics",
+    response_model=EditorialTopicResponse,
+    dependencies=[Depends(require_csrf)],
+)
+def create_editorial_topic(
+    website_id: int,
+    data: EditorialTopicCreateRequest,
+    admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    service: Annotated[EditorialService, Depends(get_editorial_service)],
+) -> EditorialTopicResponse:
+    return EditorialTopicResponse.model_validate(
+        service.create_topic(website_id, data.model_dump(), user_id=admin.user.id)
+    )
+
+
+@router.patch(
+    "/websites/{website_id}/topics/{topic_id}",
+    response_model=EditorialTopicResponse,
+    dependencies=[Depends(require_csrf)],
+)
+def update_editorial_topic(
+    website_id: int,
+    topic_id: int,
+    data: EditorialTopicUpdateRequest,
+    _admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    service: Annotated[EditorialService, Depends(get_editorial_service)],
+) -> EditorialTopicResponse:
+    return EditorialTopicResponse.model_validate(
+        service.update_topic(website_id, topic_id, data.model_dump(exclude_unset=True))
+    )
+
+
+@router.post(
+    "/websites/{website_id}/topics/{topic_id}/brief",
+    response_model=EditorialTopicResponse,
+    dependencies=[Depends(require_csrf)],
+)
+def generate_editorial_topic_brief(
+    website_id: int,
+    topic_id: int,
+    _admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    service: Annotated[EditorialService, Depends(get_editorial_service)],
+) -> EditorialTopicResponse:
+    return EditorialTopicResponse.model_validate(service.generate_topic_brief(website_id, topic_id))
+
+
+@router.get("/websites/{website_id}/articles", response_model=ArticleListResponse)
+def list_editorial_articles(
+    website_id: int,
+    _admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    service: Annotated[EditorialService, Depends(get_editorial_service)],
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=100),
+) -> ArticleListResponse:
+    return ArticleListResponse(**service.list_articles(website_id, page=page, page_size=page_size))
+
+
+@router.post(
+    "/websites/{website_id}/topics/{topic_id}/article",
+    response_model=ArticleResponse,
+    dependencies=[Depends(require_csrf)],
+)
+def create_article_workspace(
+    website_id: int,
+    topic_id: int,
+    admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    service: Annotated[EditorialService, Depends(get_editorial_service)],
+) -> ArticleResponse:
+    return ArticleResponse.model_validate(
+        service.create_article(website_id, topic_id, user_id=admin.user.id)
+    )
+
+
+@router.get("/websites/{website_id}/articles/{article_id}", response_model=ArticleResponse)
+def get_editorial_article(
+    website_id: int,
+    article_id: int,
+    _admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    service: Annotated[EditorialService, Depends(get_editorial_service)],
+) -> ArticleResponse:
+    return ArticleResponse.model_validate(service.get_article(website_id, article_id))
+
+
+@router.get(
+    "/websites/{website_id}/articles/{article_id}/generation",
+    response_model=AiGenerationJobResponse | None,
+)
+def get_editorial_article_generation(
+    website_id: int,
+    article_id: int,
+    _admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    service: Annotated[AiGenerationService, Depends(get_ai_generation_service)],
+) -> AiGenerationJobResponse | None:
+    return service.get_article_generation(website_id, article_id)
+
+
+@router.post(
+    "/websites/{website_id}/articles/{article_id}/generate",
+    response_model=AiGenerationJobResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(require_csrf)],
+)
+def generate_editorial_article(
+    website_id: int,
+    article_id: int,
+    request: Request,
+    admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    service: Annotated[AiGenerationService, Depends(get_ai_generation_service)],
+    payload: Annotated[GenerateArticleRequest | None, Body()] = None,
+) -> AiGenerationJobResponse:
+    return service.enqueue_article_generation(
+        website_id,
+        article_id,
+        provider_id=(payload.provider_id if payload else None),
+        user_id=admin.user.id,
+        ip_address=extract_client_ip(request),
+    )
+
+
+@router.put(
+    "/websites/{website_id}/articles/{article_id}",
+    response_model=ArticleResponse,
+    dependencies=[Depends(require_csrf)],
+)
+def save_editorial_article(
+    website_id: int,
+    article_id: int,
+    data: ArticleSaveRequest,
+    admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    service: Annotated[EditorialService, Depends(get_editorial_service)],
+) -> ArticleResponse:
+    return ArticleResponse.model_validate(
+        service.save_article(
+            website_id,
+            article_id,
+            data.model_dump(),
+            user_id=admin.user.id,
+        )
+    )
+
+
+@router.post(
+    "/websites/{website_id}/articles/{article_id}/approve",
+    response_model=ArticleResponse,
+    dependencies=[Depends(require_csrf)],
+)
+def approve_editorial_article(
+    website_id: int,
+    article_id: int,
+    admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    service: Annotated[EditorialService, Depends(get_editorial_service)],
+) -> ArticleResponse:
+    return ArticleResponse.model_validate(
+        service.approve_article(website_id, article_id, user_id=admin.user.id)
+    )
+
+
+@router.post(
+    "/websites/{website_id}/articles/{article_id}/publish/{profile_id}",
+    response_model=ArticlePublishQueueResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(require_csrf)],
+)
+def publish_editorial_article(
+    website_id: int,
+    article_id: int,
+    profile_id: int,
+    data: ArticlePublishRequest,
+    _admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    service: Annotated[ArticlePublishingService, Depends(get_article_publishing_service)],
+) -> ArticlePublishQueueResponse:
+    return service.enqueue_publication(
+        website_id,
+        article_id,
+        profile_id,
+        requested_status=data.requested_status,
+    )
+
+
+@router.get(
+    "/publication-jobs/{job_id}",
+    response_model=ArticlePublicationJobResponse,
+)
+def get_article_publication_job(
+    job_id: int,
+    _admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    service: Annotated[ArticlePublishingService, Depends(get_article_publishing_service)],
+) -> ArticlePublicationJobResponse:
+    return service.get_job(job_id)
+
+
+@router.get(
+    "/websites/{website_id}/articles/{article_id}/publication-jobs",
+    response_model=list[ArticlePublicationJobResponse],
+)
+def list_article_publication_jobs(
+    website_id: int,
+    article_id: int,
+    _admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    service: Annotated[ArticlePublishingService, Depends(get_article_publishing_service)],
+) -> list[ArticlePublicationJobResponse]:
+    return [
+        ArticlePublicationJobResponse.model_validate(job)
+        for job in service.list_article_jobs(website_id, article_id)
+    ]
+
+
+@router.post(
+    "/publication-jobs/{job_id}/retry",
+    response_model=ArticlePublicationJobResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(require_csrf)],
+)
+def retry_article_publication_job(
+    job_id: int,
+    _admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    service: Annotated[ArticlePublishingService, Depends(get_article_publishing_service)],
+) -> ArticlePublicationJobResponse:
+    return service.retry_job(job_id)
+
+
+@router.get(
+    "/websites/{website_id}/articles/{article_id}/validation",
+    response_model=SeoValidationResult,
+)
+def validate_editorial_article(
+    website_id: int,
+    article_id: int,
+    _admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    service: Annotated[EditorialService, Depends(get_editorial_service)],
+) -> SeoValidationResult:
+    return SeoValidationResult(**service.validate_article(website_id, article_id))
+
+
+@router.get(
+    "/websites/{website_id}/articles/{article_id}/revisions",
+    response_model=list[ArticleRevisionResponse],
+)
+def list_article_revisions(
+    website_id: int,
+    article_id: int,
+    _admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    service: Annotated[EditorialService, Depends(get_editorial_service)],
+) -> list[ArticleRevisionResponse]:
+    return [
+        ArticleRevisionResponse.model_validate(row)
+        for row in service.list_revisions(website_id, article_id)
+    ]
+
+
+@router.get(
+    "/websites/{website_id}/articles/{article_id}/sources",
+    response_model=list[ArticleSourceResponse],
+)
+def list_article_sources(
+    website_id: int,
+    article_id: int,
+    _admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    service: Annotated[EditorialService, Depends(get_editorial_service)],
+) -> list[ArticleSourceResponse]:
+    return [
+        ArticleSourceResponse.model_validate(row)
+        for row in service.list_sources(website_id, article_id)
+    ]
+
+
+@router.post(
+    "/websites/{website_id}/articles/{article_id}/sources",
+    response_model=ArticleSourceResponse,
+    dependencies=[Depends(require_csrf)],
+)
+def add_article_source(
+    website_id: int,
+    article_id: int,
+    data: ArticleSourceCreateRequest,
+    _admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    service: Annotated[EditorialService, Depends(get_editorial_service)],
+) -> ArticleSourceResponse:
+    return ArticleSourceResponse.model_validate(
+        service.add_source(
+            website_id,
+            article_id,
+            source_url=str(data.source_url) if data.source_url else None,
+            reference_notes=data.reference_notes,
+        )
+    )
+
+
+@router.get(
+    "/websites/{website_id}/articles/{article_id}/links",
+    response_model=list[ArticleLinkResponse],
+)
+def list_article_links(
+    website_id: int,
+    article_id: int,
+    _admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    service: Annotated[EditorialService, Depends(get_editorial_service)],
+) -> list[ArticleLinkResponse]:
+    return [
+        ArticleLinkResponse.model_validate(row)
+        for row in service.list_links(website_id, article_id)
+    ]
+
+
+@router.post(
+    "/websites/{website_id}/articles/{article_id}/links/recommend",
+    response_model=list[ArticleLinkResponse],
+    dependencies=[Depends(require_csrf)],
+)
+def recommend_article_links(
+    website_id: int,
+    article_id: int,
+    _admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    service: Annotated[EditorialService, Depends(get_editorial_service)],
+) -> list[ArticleLinkResponse]:
+    return [
+        ArticleLinkResponse.model_validate(row)
+        for row in service.recommend_internal_links(website_id, article_id)
+    ]
+
+
+@router.get(
+    "/websites/{website_id}/articles/{article_id}/publications",
+    response_model=list[ArticlePublicationResponse],
+)
+def list_article_publications(
+    website_id: int,
+    article_id: int,
+    _admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    service: Annotated[EditorialService, Depends(get_editorial_service)],
+) -> list[ArticlePublicationResponse]:
+    return [
+        ArticlePublicationResponse.model_validate(row)
+        for row in service.list_publication_records(website_id, article_id)
+    ]
+
+
+@router.post(
+    "/websites/{website_id}/articles/{article_id}/manual-publication",
+    response_model=ArticlePublicationResponse,
+    dependencies=[Depends(require_csrf)],
+)
+def record_manual_article_publication(
+    website_id: int,
+    article_id: int,
+    data: ManualArticlePublishRequest,
+    admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    service: Annotated[EditorialService, Depends(get_editorial_service)],
+) -> ArticlePublicationResponse:
+    record = service.record_manual_publication(
+        website_id,
+        article_id,
+        str(data.published_url),
+        user_id=admin.user.id,
+    )
+    return ArticlePublicationResponse.model_validate(record)

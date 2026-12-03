@@ -1,3 +1,1561 @@
+<script setup lang="ts">
+import { Ban, Check, Plus, RefreshCw, RotateCcw, Save, Send, Sparkles } from 'lucide-vue-next'
+import { EditorContent, useEditor } from '@tiptap/vue-3'
+import { articleEditorExtensions, hasArticleBody, hydrateArticleEditor, serializeArticleBody } from '~/utils/articleEditor'
+import { extractErrorMessage } from '~/utils/format'
+import type { Medium } from '~/types/mediums'
+
+interface Topic {
+  id: number
+  title: string
+  focus_keyphrase: string
+  status: string
+}
+
+interface Article {
+  id: number
+  website_id: number
+  featured_media_id: number | null
+  topic_id: number
+  title: string
+  slug: string
+  focus_keyphrase: string
+  secondary_keywords_json: string[]
+  seo_title: string
+  meta_description: string
+  body_html: string
+  body_markdown: string
+  status: string
+}
+
+interface ValidationResult {
+  score: number
+  score_disclaimer: string
+  checks: Array<{ name: string; status: string; message: string }>
+  word_count: number
+}
+
+interface ArticleSource {
+  id: number
+  source_url: string | null
+  title: string
+  publisher: string | null
+  reference_notes: string | null
+}
+
+interface ArticleLink {
+  id: number
+  target_url: string
+  anchor_text: string
+  status: string
+}
+
+interface ArticleGenerationJob {
+  id: number
+  job_type: string
+  status: string
+  error_message: string | null
+  defer_reason: string | null
+  next_retry_at: string | null
+  result_summary: { article_id?: number; progress?: number; stage?: string } | null
+}
+
+type CmsPlatform = 'wordpress' | 'blogger' | 'telegraph'
+const cmsOptions: { label: string; value: CmsPlatform }[] = [
+  { label: 'WordPress', value: 'wordpress' },
+  { label: 'Blogger', value: 'blogger' },
+  { label: 'Telegraph', value: 'telegraph' },
+]
+
+interface ArticlePublishingProfile {
+  id: number
+  platform: CmsPlatform
+  medium_id: number | null
+  settings_json: {
+    author?: number; categories?: number[]; tags?: number[]; labels?: string[]
+    short_name?: string; author_name?: string; author_url?: string
+  }
+  name: string
+  destination_url: string | null
+  api_url: string | null
+  account_id: string | null
+  has_credentials: boolean
+  enabled: boolean
+  connection_status: string
+}
+
+interface ArticlePublicationJob {
+  id: number
+  status: string
+  error_message: string | null
+  result_json: { article_id?: number; published_url?: string | null } | null
+}
+
+const route = useRoute()
+const router = useRouter()
+const { request } = useApiClient()
+const uiStore = useUiStore()
+const toast = useToast()
+const mediumApi = useMediumsApi()
+const editorialMediums = ref<Medium[]>([])
+const mediumSettingsOpen = ref(Boolean(route.query.medium_id))
+const profileMediumId = ref(0)
+const blogOptions = ref<{ id: string; name: string; url: string }[]>([])
+const bloggerBlog = ref('')
+const cmsActionBusy = ref(false)
+const telegraphConfirm = ref(false)
+const telegraphTarget = ref<ArticlePublishingProfile | null>(null)
+const websiteId = computed(() => {
+  const routeSite = Number(route.query.website_id)
+  return uiStore.selectedWebsiteId ?? (Number.isSafeInteger(routeSite) && routeSite > 0 ? routeSite : null)
+})
+const topics = ref<Topic[]>([])
+const articles = ref<Article[]>([])
+const selectedTopicId = ref<number | undefined>()
+const selectedArticle = ref<Article | null>(null)
+const validation = ref<ValidationResult | null>(null)
+const revisions = ref<Array<{ id: number; revision_number: number; created_at: string; change_note: string | null }>>([])
+const publications = ref<Array<{ id: number; published_url: string | null; status: string; api_verified: boolean; administrator_reported: boolean; published_at: string | null }>>([])
+const sources = ref<ArticleSource[]>([])
+const links = ref<ArticleLink[]>([])
+const publishedUrl = ref('')
+const sourceUrl = ref('')
+const sourceNotes = ref('')
+const loading = ref(false)
+const saving = ref(false)
+const draftSaving = ref(false)
+const articleLoading = ref(false)
+const saveError = ref('')
+const savedSnapshot = ref('')
+let autosaveTimer: ReturnType<typeof setTimeout> | null = null
+let articleVersion = 0
+let loadVersion = 0
+const errorMessage = ref('')
+const generationJob = ref<ArticleGenerationJob | null>(null)
+let generationPoll: ReturnType<typeof setInterval> | null = null
+let generationPollBusy = false
+const publishingProfiles = ref<ArticlePublishingProfile[]>([])
+const editingProfileId = ref<number | undefined>()
+const publishProfileId = ref<number | undefined>()
+const profilePlatform = ref<CmsPlatform>('wordpress')
+const profileMedium = computed(() => editorialMediums.value.find(item => item.id === profileMediumId.value))
+const cmsPlatformChoices = computed(() => profileMedium.value
+  ? cmsOptions.filter(option => option.value === profileMedium.value?.platform_key)
+  : cmsOptions)
+const publishPlatform = computed(() => publishingProfiles.value.find(profile => profile.id === publishProfileId.value)?.platform)
+const wordpressAuthor = ref('')
+const wordpressCategories = ref('')
+const wordpressTags = ref('')
+const bloggerLabels = ref('')
+const telegraphShortName = ref('')
+const telegraphAuthor = ref('')
+const telegraphAuthorUrl = ref('')
+const telegraphAccessToken = ref('')
+const profileName = ref('')
+const profileDestinationUrl = ref('')
+const profileApiUrl = ref('')
+const profileAccountId = ref('')
+const wordpressUsername = ref('')
+const wordpressApplicationPassword = ref('')
+const bloggerClientId = ref('')
+const bloggerClientSecret = ref('')
+const bloggerRefreshToken = ref('')
+const publicationJob = ref<ArticlePublicationJob | null>(null)
+let publicationPoll: ReturnType<typeof setInterval> | null = null
+let publicationPollBusy = false
+const requestedPublishStatus = ref<'draft' | 'publish'>('draft')
+
+function syncEditorContent() {
+  if (editor.value && selectedArticle.value) hydrateArticleEditor(editor.value, selectedArticle.value)
+}
+
+const editor = useEditor({
+  extensions: articleEditorExtensions,
+  content: '',
+  onUpdate: ({ editor: currentEditor }) => {
+    if (selectedArticle.value) {
+      selectedArticle.value.body_html = serializeArticleBody(currentEditor)
+      selectedArticle.value.body_markdown = ''
+    }
+  },
+})
+const generationActive = computed(() =>
+  !!generationJob.value && ['queued', 'processing', 'deferred'].includes(generationJob.value.status),
+)
+const generationStatuses: Record<string, string> = {
+  queued: 'Queued',
+  processing: 'Generating',
+  completed: 'Completed',
+  deferred: 'Deferred',
+  partially_completed: 'Failed',
+  failed: 'Failed',
+  cancelled: 'Cancelled',
+}
+const generationStatusLabel = computed(() => generationJob.value
+  ? generationStatuses[generationJob.value.status] ?? generationJob.value.status
+  : '')
+const generationStatusMessage = computed(() => generationJob.value?.error_message
+  || generationJob.value?.defer_reason
+  || (generationActive.value ? `${generationJob.value?.result_summary?.progress ?? 0}%` : undefined))
+const draftSnapshot = computed(() => selectedArticle.value ? JSON.stringify(selectedArticle.value) : '')
+const draftDirty = computed(() => !!selectedArticle.value && draftSnapshot.value !== savedSnapshot.value)
+
+const editorLocked = computed(() => saving.value || generationActive.value || articleLoading.value)
+watch([editor, editorLocked], ([instance, locked]) => {
+  instance?.setEditable(!locked, false)
+}, { immediate: true })
+
+function setArticle(article: Article) {
+  savedSnapshot.value = JSON.stringify(article)
+  selectedArticle.value = article
+  saveError.value = ''
+  syncEditorContent()
+}
+
+function confirmArticleChange() {
+  if (draftSaving.value) return false
+  return !draftDirty.value || window.confirm('Leave without saving the current article changes?')
+}
+
+function clearArticle() {
+  articleVersion++
+  articleLoading.value = false
+  clearAutosave()
+  stopGenerationPolling()
+  stopPublicationPolling()
+  selectedArticle.value = null
+  generationJob.value = null
+  publicationJob.value = null
+  savedSnapshot.value = ''
+  saveError.value = ''
+}
+
+function clearAutosave() {
+  if (autosaveTimer) clearTimeout(autosaveTimer)
+  autosaveTimer = null
+}
+
+function scheduleAutosave() {
+  clearAutosave()
+  if (draftDirty.value && !draftSaving.value && !editorLocked.value) {
+    autosaveTimer = setTimeout(() => void saveArticle(false), 1200)
+  }
+}
+
+watch(draftSnapshot, scheduleAutosave)
+watch(editorLocked, scheduleAutosave)
+
+function warnBeforeUnload(event: BeforeUnloadEvent) {
+  if (draftDirty.value || draftSaving.value) {
+    event.preventDefault()
+    event.returnValue = ''
+  }
+}
+
+onBeforeRouteLeave(() => confirmArticleChange())
+
+async function load() {
+  const version = ++loadVersion
+  const siteId = websiteId.value
+  if (!siteId) {
+    topics.value = []
+    articles.value = []
+    publishingProfiles.value = []
+    clearArticle()
+    return
+  }
+  loading.value = true
+  errorMessage.value = ''
+  try {
+    const root = `/api/v1/editorial/websites/${siteId}`
+    const [topicResult, articleResult, profiles] = await Promise.all([
+      request<{ items: Topic[] }>(`${root}/topics?status=approved&page_size=100`),
+      request<{ items: Article[] }>(`${root}/articles?page_size=100`),
+      request<ArticlePublishingProfile[]>(`${root}/publishing-profiles`),
+    ])
+    if (version !== loadVersion) return
+    topics.value = topicResult.items
+    articles.value = articleResult.items
+    publishingProfiles.value = profiles
+    if (!profiles.some(profile => profile.id === publishProfileId.value && profile.enabled)) {
+      publishProfileId.value = profiles.find(profile => profile.enabled)?.id
+    }
+    const articleId = selectedArticle.value?.id || Number(route.query.id)
+    const routeSite = Number(route.query.website_id)
+    if (!draftDirty.value && Number.isSafeInteger(articleId) && articleId > 0
+      && (!routeSite || routeSite === siteId)) {
+      await selectArticle(articleId)
+    }
+  }
+  catch (error) {
+    if (version === loadVersion) errorMessage.value = extractErrorMessage(error, 'Could not load articles.')
+  }
+  finally {
+    if (version === loadVersion) loading.value = false
+  }
+}
+
+async function createArticle() {
+  if (!websiteId.value || !selectedTopicId.value || !confirmArticleChange()) return
+  saving.value = true
+  try {
+    const created = await request<Article>(
+      `/api/v1/editorial/websites/${websiteId.value}/topics/${selectedTopicId.value}/article`,
+      { method: 'POST' },
+    )
+    if (!articles.value.some(article => article.id === created.id)) {
+      articles.value.unshift(created)
+    }
+    await selectArticle(created.id)
+  }
+  catch (error) {
+    toast.add({
+      title: 'Article workspace not created',
+      description: extractErrorMessage(error, 'Could not create an article workspace.'),
+      color: 'error',
+    })
+  }
+  finally {
+    saving.value = false
+  }
+}
+
+async function openArticle(articleId: number) {
+  if (articleId === selectedArticle.value?.id || !confirmArticleChange()) return
+  clearAutosave()
+  try {
+    await selectArticle(articleId)
+  }
+  catch (error) {
+    toast.add({
+      title: 'Could not open article',
+      description: extractErrorMessage(error, 'The article could not be loaded.'),
+      color: 'error',
+    })
+  }
+}
+
+async function selectArticle(articleId: number) {
+  const siteId = websiteId.value
+  if (!siteId) return
+  const version = ++articleVersion
+  const articleRoot = `/api/v1/editorial/websites/${siteId}/articles/${articleId}`
+  articleLoading.value = true
+  let article: Article
+  try {
+    article = await request<Article>(articleRoot)
+  }
+  finally {
+    if (version === articleVersion) articleLoading.value = false
+  }
+  if (version !== articleVersion || siteId !== websiteId.value) return
+  stopGenerationPolling()
+  stopPublicationPolling()
+  generationJob.value = null
+  publicationJob.value = null
+  setArticle(article)
+  if (route.query.id !== String(article.id) || route.query.website_id !== String(siteId)) {
+    void router.replace({ query: { ...route.query, id: String(article.id), website_id: String(siteId) } })
+  }
+  validation.value = null
+  revisions.value = []
+  publications.value = []
+  sources.value = []
+  links.value = []
+  const loads = await Promise.allSettled([
+    request<typeof revisions.value>(`${articleRoot}/revisions`),
+    request<typeof publications.value>(`${articleRoot}/publications`),
+    request<ArticleSource[]>(`${articleRoot}/sources`),
+    request<ArticleLink[]>(`${articleRoot}/links`),
+    loadArticleGenerationJob(article.id),
+    loadArticlePublicationJob(article.id),
+  ] as const)
+  if (version !== articleVersion) return
+  const [loadedRevisions, loadedPublications, loadedSources, loadedLinks] = loads
+  if (loadedRevisions.status === 'fulfilled') revisions.value = loadedRevisions.value
+  if (loadedPublications.status === 'fulfilled') publications.value = loadedPublications.value
+  if (loadedSources.status === 'fulfilled') sources.value = loadedSources.value
+  if (loadedLinks.status === 'fulfilled') links.value = loadedLinks.value
+  const failure = loads.find(result => result.status === 'rejected')
+  if (failure?.status === 'rejected') {
+    toast.add({
+      title: 'Some article details could not be loaded',
+      description: extractErrorMessage(failure.reason, 'Refresh to try again.'),
+      color: 'error',
+    })
+  }
+}
+
+function stopGenerationPolling() {
+  if (generationPoll) clearInterval(generationPoll)
+  generationPoll = null
+}
+
+function stopPublicationPolling() {
+  if (publicationPoll) clearInterval(publicationPoll)
+  publicationPoll = null
+}
+
+async function loadArticleGenerationJob(articleId: number) {
+  if (!websiteId.value) return
+  const version = articleVersion
+  const job = await request<ArticleGenerationJob | null>(
+    `/api/v1/editorial/websites/${websiteId.value}/articles/${articleId}/generation`,
+  )
+  if (version !== articleVersion) return
+  generationJob.value = job
+  if (job && generationActive.value) startGenerationPolling(job.id)
+  else stopGenerationPolling()
+}
+
+function startGenerationPolling(jobId: number) {
+  stopGenerationPolling()
+  void pollGenerationJob(jobId)
+  generationPoll = setInterval(() => void pollGenerationJob(jobId), 3000)
+}
+
+async function pollGenerationJob(jobId: number) {
+  if (generationPollBusy) return
+  generationPollBusy = true
+  const version = articleVersion
+  try {
+    const job = await request<ArticleGenerationJob>(`/api/v1/ai/jobs/${jobId}`)
+    if (version !== articleVersion || generationJob.value?.id !== jobId) return
+    generationJob.value = job
+    if (['completed', 'partially_completed', 'failed', 'cancelled'].includes(job.status)) {
+      stopGenerationPolling()
+      if (job.status === 'completed') {
+        const article = selectedArticle.value
+        if (article && !draftDirty.value) await selectArticle(article.id)
+        toast.add({ title: 'Article draft generated', color: 'success' })
+      }
+      else if (job.status !== 'cancelled') {
+        toast.add({
+          title: 'Article generation did not complete',
+          description: job.error_message || `Job status: ${job.status}`,
+          color: 'error',
+        })
+      }
+    }
+  }
+  catch (error) {
+    if (version !== articleVersion) return
+    toast.add({
+      title: 'Could not track article generation',
+      description: extractErrorMessage(error, 'The background job is still running.'),
+      color: 'error',
+    })
+  }
+  finally {
+    generationPollBusy = false
+  }
+}
+
+async function generateArticle() {
+  if (!websiteId.value || !selectedArticle.value || draftDirty.value || draftSaving.value) return
+  const version = articleVersion
+  saving.value = true
+  try {
+    const job = await request<ArticleGenerationJob>(
+      `/api/v1/editorial/websites/${websiteId.value}/articles/${selectedArticle.value.id}/generate`,
+      { method: 'POST', body: {} },
+    )
+    if (version !== articleVersion) return
+    generationJob.value = job
+    startGenerationPolling(job.id)
+    toast.add({
+      title: 'Article generation queued',
+      description: 'The draft will be generated in the background and will remain unapproved.',
+      color: 'success',
+    })
+  }
+  catch (error) {
+    toast.add({
+      title: 'Article generation not started',
+      description: extractErrorMessage(error, 'Could not queue article generation.'),
+      color: 'error',
+    })
+  }
+  finally {
+    saving.value = false
+  }
+}
+
+async function cancelArticleGeneration() {
+  if (!generationJob.value) return
+  try {
+    generationJob.value = await request<ArticleGenerationJob>(
+      `/api/v1/ai/jobs/${generationJob.value.id}/cancel`,
+      { method: 'POST' },
+    )
+    stopGenerationPolling()
+    toast.add({ title: 'Cancellation requested', color: 'neutral' })
+  }
+  catch (error) {
+    toast.add({
+      title: 'Could not cancel generation',
+      description: extractErrorMessage(error, 'The job may already be complete.'),
+      color: 'error',
+    })
+  }
+}
+
+async function retryArticleGeneration() {
+  if (!generationJob.value) return
+  try {
+    const job = await request<ArticleGenerationJob>(
+      `/api/v1/ai/jobs/${generationJob.value.id}/retry`,
+      { method: 'POST' },
+    )
+    generationJob.value = job
+    startGenerationPolling(job.id)
+    toast.add({ title: 'Article generation retried', color: 'success' })
+  }
+  catch (error) {
+    toast.add({
+      title: 'Could not retry generation',
+      description: extractErrorMessage(error, 'Could not queue a retry.'),
+      color: 'error',
+    })
+  }
+}
+
+async function loadArticlePublicationJob(articleId: number) {
+  if (!websiteId.value) return
+  const version = articleVersion
+  const jobs = await request<ArticlePublicationJob[]>(
+    `/api/v1/editorial/websites/${websiteId.value}/articles/${articleId}/publication-jobs`,
+  )
+  if (version !== articleVersion) return
+  const activeJob = jobs.find(job => ['queued', 'processing'].includes(job.status))
+  publicationJob.value = activeJob || jobs[0] || null
+  if (activeJob) startPublicationPolling(activeJob.id)
+  else stopPublicationPolling()
+}
+
+function startPublicationPolling(jobId: number) {
+  stopPublicationPolling()
+  void pollPublicationJob(jobId)
+  publicationPoll = setInterval(() => void pollPublicationJob(jobId), 3000)
+}
+
+async function pollPublicationJob(jobId: number) {
+  if (publicationPollBusy) return
+  publicationPollBusy = true
+  const version = articleVersion
+  try {
+    const job = await request<ArticlePublicationJob>(
+      `/api/v1/editorial/publication-jobs/${jobId}`,
+    )
+    if (version !== articleVersion) return
+    publicationJob.value = job
+    if (['completed', 'failed', 'verification_required'].includes(job.status)) {
+      stopPublicationPolling()
+      if (job.status === 'completed') {
+        const article = selectedArticle.value
+        if (article && !draftDirty.value) await selectArticle(article.id)
+        toast.add({ title: 'Article sent to the CMS', color: 'success' })
+      }
+      else if (job.status === 'failed') {
+        toast.add({
+          title: 'Article publication failed',
+          description: job.error_message || 'The CMS did not accept the article.',
+          color: 'error',
+        })
+      }
+    }
+  }
+  catch (error) {
+    stopPublicationPolling()
+    toast.add({
+      title: 'Could not track publication',
+      description: extractErrorMessage(error, 'The CMS job may still be running.'),
+      color: 'error',
+    })
+  }
+  finally {
+    publicationPollBusy = false
+  }
+}
+
+function selectProfileForEditing(profile: ArticlePublishingProfile) {
+  editingProfileId.value = profile.id
+  profileMediumId.value = profile.medium_id ?? 0
+  profilePlatform.value = profile.platform
+  profileName.value = profile.name
+  profileDestinationUrl.value = profile.destination_url || ''
+  profileApiUrl.value = profile.api_url || ''
+  profileAccountId.value = profile.account_id || ''
+  wordpressAuthor.value = String(profile.settings_json?.author ?? '')
+  wordpressCategories.value = profile.settings_json?.categories?.join(', ') ?? ''
+  wordpressTags.value = profile.settings_json?.tags?.join(', ') ?? ''
+  bloggerLabels.value = profile.settings_json?.labels?.join(', ') ?? ''
+  telegraphShortName.value = profile.settings_json?.short_name ?? ''
+  telegraphAuthor.value = profile.settings_json?.author_name ?? ''
+  telegraphAuthorUrl.value = profile.settings_json?.author_url ?? ''
+  telegraphAccessToken.value = ''
+  blogOptions.value = []
+  bloggerBlog.value = ''
+  wordpressUsername.value = ''
+  wordpressApplicationPassword.value = ''
+  bloggerClientId.value = ''
+  bloggerClientSecret.value = ''
+  bloggerRefreshToken.value = ''
+}
+
+function clearProfileForm() {
+  editingProfileId.value = undefined
+  profileMediumId.value = 0
+  profilePlatform.value = 'wordpress'
+  wordpressAuthor.value = ''
+  wordpressCategories.value = ''
+  wordpressTags.value = ''
+  bloggerLabels.value = ''
+  telegraphShortName.value = ''
+  telegraphAuthor.value = ''
+  telegraphAuthorUrl.value = ''
+  telegraphAccessToken.value = ''
+  blogOptions.value = []
+  bloggerBlog.value = ''
+  profileName.value = ''
+  profileDestinationUrl.value = ''
+  profileApiUrl.value = ''
+  profileAccountId.value = ''
+  wordpressUsername.value = ''
+  wordpressApplicationPassword.value = ''
+  bloggerClientId.value = ''
+  bloggerClientSecret.value = ''
+  bloggerRefreshToken.value = ''
+}
+
+function chooseMedium(id: number) {
+  profileMediumId.value = id
+  const medium = editorialMediums.value.find(item => item.id === id)
+  if (!medium) return
+  const existing = publishingProfiles.value.find(profile => profile.medium_id === id)
+  if (existing) {
+    selectProfileForEditing(existing)
+    return
+  }
+  const platform = cmsOptions.find(option => option.value === medium.platform_key)
+  if (platform) {
+    profilePlatform.value = platform.value
+    profileName.value = medium.account_name
+    profileDestinationUrl.value = medium.profile_url ?? ''
+  }
+}
+
+function cmsPath(profileId?: number) {
+  const path = `/api/v1/editorial/websites/${websiteId.value}/publishing-profiles`
+  return profileId ? `${path}/${profileId}` : path
+}
+
+function replaceCmsProfile(profile: ArticlePublishingProfile) {
+  publishingProfiles.value = [
+    ...publishingProfiles.value.filter(item => item.id !== profile.id), profile,
+  ]
+  selectProfileForEditing(profile)
+}
+
+function commaSeparated(input: string) {
+  return input.split(',').map(item => item.trim()).filter(Boolean)
+}
+
+async function savePublishingProfile() {
+  if (!websiteId.value || !profileName.value.trim() || saving.value) return
+  saving.value = true
+  try {
+    const platform = profilePlatform.value
+    const rawCredentials = platform === 'wordpress'
+      ? { username: wordpressUsername.value, application_password: wordpressApplicationPassword.value }
+      : platform === 'blogger'
+        ? { client_id: bloggerClientId.value, client_secret: bloggerClientSecret.value, refresh_token: bloggerRefreshToken.value }
+        : { access_token: telegraphAccessToken.value }
+    const credentials = Object.fromEntries(Object.entries(rawCredentials)
+      .flatMap(([key, value]) => value?.trim() ? [[key, value.trim()]] : []))
+    const settings = platform === 'wordpress'
+      ? {
+          author: wordpressAuthor.value.trim() ? Number(wordpressAuthor.value) : undefined,
+          categories: commaSeparated(wordpressCategories.value).map(Number),
+          tags: commaSeparated(wordpressTags.value).map(Number),
+        }
+      : platform === 'blogger'
+        ? { labels: commaSeparated(bloggerLabels.value) }
+        : { short_name: telegraphShortName.value.trim(), author_name: telegraphAuthor.value.trim(), author_url: telegraphAuthorUrl.value.trim() }
+    const existing = publishingProfiles.value.find(profile => profile.id === editingProfileId.value)
+    const destination = platform === 'telegraph' ? 'https://telegra.ph' : profileDestinationUrl.value.trim()
+    const apiUrl = profileApiUrl.value.trim() || null
+    const account = profileAccountId.value.trim() || null
+    const body = {
+      name: profileName.value.trim(),
+      ...(!existing
+        ? { platform, ...(profileMediumId.value ? { medium_id: profileMediumId.value } : {}) }
+        : {}),
+      ...(destination && existing?.destination_url !== destination ? { destination_url: destination } : {}),
+      ...(apiUrl !== (existing?.api_url ?? null) ? { api_url: apiUrl } : {}),
+      ...(account !== (existing?.account_id ?? null) ? { account_id: account } : {}),
+      ...(Object.keys(credentials).length ? { credentials } : {}),
+      settings,
+    }
+    const siteId = websiteId.value
+    const profile = await request<ArticlePublishingProfile>(cmsPath(editingProfileId.value), {
+      method: editingProfileId.value ? 'PATCH' : 'POST',
+      body,
+    })
+    if (siteId !== websiteId.value) return
+    replaceCmsProfile(profile)
+    toast.add({ title: 'Publishing profile saved', color: 'success' })
+  }
+  catch (error) {
+    toast.add({
+      title: 'Publishing profile could not be saved',
+      description: extractErrorMessage(error, 'Could not save this CMS profile.'),
+      color: 'error',
+    })
+  }
+  finally {
+    saving.value = false
+  }
+}
+
+async function loadBloggerBlogs() {
+  if (!editingProfileId.value || cmsActionBusy.value) return
+  const id = editingProfileId.value
+  const siteId = websiteId.value
+  cmsActionBusy.value = true
+  try {
+    const blogs = await request<{ id: string; name: string; url: string }[]>(`${cmsPath(id)}/blogger-blogs`)
+    if (siteId !== websiteId.value || id !== editingProfileId.value) return
+    blogOptions.value = blogs
+    if (!blogOptions.value.length) toast.add({ title: 'No Blogger blogs are available for this connection', color: 'warning' })
+  }
+  catch (error) {
+    toast.add({ title: 'Could not load Blogger blogs', description: extractErrorMessage(error), color: 'error' })
+  }
+  finally {
+    cmsActionBusy.value = false
+  }
+}
+
+function chooseBloggerBlog(id: string) {
+  bloggerBlog.value = id
+  const blog = blogOptions.value.find(item => item.id === id)
+  if (!blog) return
+  profileAccountId.value = blog.id
+  profileDestinationUrl.value = blog.url
+}
+
+async function createTelegraphAccount() {
+  const profile = telegraphTarget.value
+  const siteId = websiteId.value
+  if (!profile || !siteId || cmsActionBusy.value) return
+  cmsActionBusy.value = true
+  try {
+    const updated = await request<ArticlePublishingProfile>(`${cmsPath(profile.id)}/telegraph-account`, { method: 'POST', body: { confirmed: true } })
+    if (siteId === websiteId.value) replaceCmsProfile(updated)
+    toast.add({ title: 'Telegraph account created', color: 'success' })
+  }
+  catch (error) {
+    toast.add({ title: 'Telegraph account creation could not be confirmed', description: extractErrorMessage(error), color: 'error' })
+  }
+  finally {
+    cmsActionBusy.value = false
+    telegraphConfirm.value = false
+    telegraphTarget.value = null
+  }
+}
+
+async function loadEditorialMediums(siteId: number) {
+  try {
+    const data = await mediumApi.list({ category: 'editorial', website_id: siteId, is_active: true })
+    if (websiteId.value !== siteId) return
+    editorialMediums.value = data.items
+    const routeMedium = Number(route.query.medium_id)
+    if (routeMedium && data.items.some(item => item.id === routeMedium) && !editingProfileId.value) {
+      chooseMedium(routeMedium)
+      mediumSettingsOpen.value = true
+    }
+  }
+  catch (error) {
+    if (websiteId.value === siteId) toast.add({ title: 'Could not list Editorial Mediums', description: extractErrorMessage(error), color: 'error' })
+  }
+}
+
+async function testPublishingProfile(profile: ArticlePublishingProfile) {
+  if (!websiteId.value) return
+  try {
+    const updated = await request<ArticlePublishingProfile>(
+      `/api/v1/editorial/websites/${websiteId.value}/publishing-profiles/${profile.id}/test`,
+      { method: 'POST' },
+    )
+    publishingProfiles.value = publishingProfiles.value.map(item =>
+      item.id === updated.id ? updated : item,
+    )
+    selectProfileForEditing(updated)
+    toast.add({ title: 'CMS connection verified', color: 'success' })
+  }
+  catch (error) {
+    toast.add({
+      title: 'CMS connection failed',
+      description: extractErrorMessage(error, 'Check the destination and credentials.'),
+      color: 'error',
+    })
+  }
+}
+
+async function togglePublishingProfile(profile: ArticlePublishingProfile) {
+  if (!websiteId.value) return
+  try {
+    const updated = await request<ArticlePublishingProfile>(
+      `/api/v1/editorial/websites/${websiteId.value}/publishing-profiles/${profile.id}`,
+      { method: 'PATCH', body: { enabled: !profile.enabled } },
+    )
+    publishingProfiles.value = publishingProfiles.value.map(item =>
+      item.id === updated.id ? updated : item,
+    )
+    if (updated.enabled) publishProfileId.value = updated.id
+    toast.add({
+      title: updated.enabled ? 'CMS profile enabled' : 'CMS profile disabled',
+      color: 'success',
+    })
+  }
+  catch (error) {
+    toast.add({
+      title: 'Could not update CMS profile',
+      description: extractErrorMessage(error, 'Test the connection before enabling it.'),
+      color: 'error',
+    })
+  }
+}
+
+async function publishArticle() {
+  if (!websiteId.value || !selectedArticle.value || !publishProfileId.value) return
+  saving.value = true
+  try {
+    const result = await request<{ job: ArticlePublicationJob }>(
+      `/api/v1/editorial/websites/${websiteId.value}/articles/${selectedArticle.value.id}/publish/${publishProfileId.value}`,
+      { method: 'POST', body: { requested_status: requestedPublishStatus.value } },
+    )
+    publicationJob.value = result.job
+    startPublicationPolling(result.job.id)
+    toast.add({
+      title: 'Article publication queued',
+      description: 'The background worker will publish through the selected CMS API.',
+      color: 'success',
+    })
+  }
+  catch (error) {
+    toast.add({
+      title: 'Article not queued',
+      description: extractErrorMessage(error, 'Approve the article and check the CMS profile.'),
+      color: 'error',
+    })
+  }
+  finally {
+    saving.value = false
+  }
+}
+
+async function retryArticlePublication() {
+  if (!publicationJob.value) return
+  try {
+    const job = await request<ArticlePublicationJob>(
+      `/api/v1/editorial/publication-jobs/${publicationJob.value.id}/retry`,
+      { method: 'POST' },
+    )
+    publicationJob.value = job
+    startPublicationPolling(job.id)
+  }
+  catch (error) {
+    toast.add({
+      title: 'Could not retry publication',
+      description: extractErrorMessage(error, 'The publication cannot be retried.'),
+      color: 'error',
+    })
+  }
+}
+
+async function saveArticle(showToast = true): Promise<boolean> {
+  const article = selectedArticle.value
+  if (!article || !draftDirty.value) return true
+  if (draftSaving.value || editorLocked.value) return false
+  clearAutosave()
+  draftSaving.value = true
+  saveError.value = ''
+  const snapshot = draftSnapshot.value
+  const root = `/api/v1/editorial/websites/${article.website_id}/articles/${article.id}`
+  try {
+    const saved = await request<Article>(root, {
+      method: 'PUT',
+      body: {
+        title: article.title,
+        slug: article.slug,
+        focus_keyphrase: article.focus_keyphrase,
+        secondary_keywords: article.secondary_keywords_json,
+        seo_title: article.seo_title,
+        meta_description: article.meta_description,
+        body_html: article.body_html,
+        body_markdown: article.body_markdown,
+        status: article.status === 'pending_review' || article.status === 'archived'
+          ? article.status
+          : 'draft',
+        featured_media_id: article.featured_media_id,
+        change_note: showToast ? 'Saved from article editor' : 'Autosaved from article editor',
+      },
+    })
+    if (selectedArticle.value !== article) return true
+    if (draftSnapshot.value === snapshot) setArticle(saved)
+    else {
+      savedSnapshot.value = JSON.stringify(saved)
+      article.status = saved.status
+    }
+    articles.value = articles.value.map(item => item.id === saved.id ? saved : item)
+    try {
+      const loaded = await request<typeof revisions.value>(`${root}/revisions`)
+      if (selectedArticle.value?.id === saved.id) revisions.value = loaded
+    }
+    catch {
+      toast.add({ title: 'Draft saved. Refresh to load its revision history.', color: 'neutral' })
+    }
+    if (showToast) toast.add({ title: 'Draft saved', color: 'success' })
+    return true
+  }
+  catch (error) {
+    saveError.value = extractErrorMessage(error, 'Could not save this article.')
+    return false
+  }
+  finally {
+    draftSaving.value = false
+    if (!saveError.value) scheduleAutosave()
+  }
+}
+
+async function approveArticle() {
+  if (!await saveArticle(false) || !selectedArticle.value) return
+  const article = selectedArticle.value
+  saving.value = true
+  try {
+    const approved = await request<Article>(
+      `/api/v1/editorial/websites/${article.website_id}/articles/${article.id}/approve`,
+      { method: 'POST' },
+    )
+    setArticle(approved)
+    articles.value = articles.value.map(item => item.id === approved.id ? approved : item)
+    await selectArticle(approved.id)
+    toast.add({ title: 'Article approved', color: 'success' })
+  }
+  catch (error) {
+    toast.add({
+      title: 'Could not approve article',
+      description: extractErrorMessage(error, 'Save an article body before approving.'),
+      color: 'error',
+    })
+  }
+  finally {
+    saving.value = false
+  }
+}
+
+async function validateArticle() {
+  if (!await saveArticle(false) || !websiteId.value || !selectedArticle.value) return
+  try {
+    validation.value = await request(
+      `/api/v1/editorial/websites/${websiteId.value}/articles/${selectedArticle.value.id}/validation`,
+    )
+  }
+  catch (error) {
+    toast.add({
+      title: 'Validation failed',
+      description: extractErrorMessage(error, 'Could not validate this article.'),
+      color: 'error',
+    })
+  }
+}
+
+async function recordManualPublication() {
+  if (!websiteId.value || !selectedArticle.value || !publishedUrl.value.trim()) return
+  saving.value = true
+  try {
+    await request(
+      `/api/v1/editorial/websites/${websiteId.value}/articles/${selectedArticle.value.id}/manual-publication`,
+      { method: 'POST', body: { published_url: publishedUrl.value.trim() } },
+    )
+    publishedUrl.value = ''
+    await load()
+    toast.add({
+      title: 'Publication URL recorded',
+      description: 'This is marked as administrator-reported and is not API-verified.',
+      color: 'success',
+    })
+  }
+  catch (error) {
+    toast.add({
+      title: 'Publication not recorded',
+      description: extractErrorMessage(error, 'Could not record this URL.'),
+      color: 'error',
+    })
+  }
+  finally {
+    saving.value = false
+  }
+}
+
+async function addSource() {
+  if (!websiteId.value || !selectedArticle.value || (!sourceUrl.value.trim() && !sourceNotes.value.trim())) return
+  saving.value = true
+  try {
+    await request(
+      `/api/v1/editorial/websites/${websiteId.value}/articles/${selectedArticle.value.id}/sources`,
+      {
+        method: 'POST',
+        body: {
+          source_url: sourceUrl.value.trim() || undefined,
+          reference_notes: sourceNotes.value.trim() || undefined,
+        },
+      },
+    )
+    sourceUrl.value = ''
+    sourceNotes.value = ''
+    sources.value = await request<ArticleSource[]>(
+      `/api/v1/editorial/websites/${websiteId.value}/articles/${selectedArticle.value.id}/sources`,
+    )
+  }
+  catch (error) {
+    toast.add({
+      title: 'Source not added',
+      description: extractErrorMessage(error, 'Could not save this research reference.'),
+      color: 'error',
+    })
+  }
+  finally {
+    saving.value = false
+  }
+}
+
+async function recommendLinks() {
+  if (!websiteId.value || !selectedArticle.value) return
+  saving.value = true
+  try {
+    links.value = await request<ArticleLink[]>(
+      `/api/v1/editorial/websites/${websiteId.value}/articles/${selectedArticle.value.id}/links/recommend`,
+      { method: 'POST' },
+    )
+  }
+  catch (error) {
+    toast.add({
+      title: 'Link recommendations unavailable',
+      description: extractErrorMessage(error, 'Could not recommend internal links.'),
+      color: 'error',
+    })
+  }
+  finally {
+    saving.value = false
+  }
+}
+
+async function downloadExport(format: 'html' | 'markdown' | 'json') {
+  if (!await saveArticle(false) || !selectedArticle.value) return
+  const article = selectedArticle.value
+  const value = format === 'html'
+    ? article.body_html
+    : format === 'markdown'
+      ? article.body_markdown
+      : JSON.stringify(article, null, 2)
+  const mime = { html: 'text/html', markdown: 'text/markdown', json: 'application/json' }[format]
+  const blobUrl = URL.createObjectURL(new Blob([value], { type: `${mime};charset=utf-8` }))
+  const anchor = document.createElement('a')
+  anchor.href = blobUrl
+  anchor.download = `${article.slug || 'article'}.${format === 'markdown' ? 'md' : format}`
+  anchor.click()
+  URL.revokeObjectURL(blobUrl)
+}
+
+function insertLink(link?: ArticleLink) {
+  if (!editor.value) return
+  if (link) {
+    editor.value.chain().focus().insertContent({
+      type: 'text',
+      text: link.anchor_text,
+      marks: [{ type: 'link', attrs: { href: link.target_url } }],
+    }).run()
+    return
+  }
+  const url = window.prompt('Link URL', editor.value.getAttributes('link').href || 'https://')
+  if (!url || !/^https?:\/\//i.test(url)) return
+  if (editor.value.state.selection.empty) {
+    editor.value.chain().focus().insertContent({
+      type: 'text', text: url, marks: [{ type: 'link', attrs: { href: url } }],
+    }).run()
+  }
+  else {
+    editor.value.chain().focus().setLink({ href: url }).run()
+  }
+}
+
+function insertImage() {
+  const url = window.prompt('Image URL', 'https://')
+  if (!url || !/^https?:\/\//i.test(url)) return
+  const alt = window.prompt('Image alternative text') ?? ''
+  editor.value?.chain().focus().setImage({ src: url, alt }).run()
+}
+
+async function refreshArticles() {
+  if (!confirmArticleChange()) return
+  if (draftDirty.value && selectedArticle.value) {
+    clearAutosave()
+    try {
+      await selectArticle(selectedArticle.value.id)
+    }
+    catch (error) {
+      toast.add({
+        title: 'Could not refresh article',
+        description: extractErrorMessage(error, 'The article could not be loaded.'),
+        color: 'error',
+      })
+    }
+  }
+  else await load()
+}
+
+watch(websiteId, (siteId, previousId) => {
+  if (siteId !== previousId && previousId && !confirmArticleChange()) {
+    uiStore.setWebsiteFilter(previousId)
+    return
+  }
+  if (selectedArticle.value?.website_id !== siteId) clearArticle()
+  selectedTopicId.value = undefined
+  editorialMediums.value = []
+  publishingProfiles.value = []
+  clearProfileForm()
+  void load().then(() => {
+    if (siteId && websiteId.value === siteId) void loadEditorialMediums(siteId)
+  })
+}, { immediate: true })
+watch(publishPlatform, (platform, previous) => {
+  if (platform === 'telegraph') requestedPublishStatus.value = 'publish'
+  else if (previous === 'telegraph') requestedPublishStatus.value = 'draft'
+})
+onBeforeUnmount(() => {
+  clearAutosave()
+  stopGenerationPolling()
+  stopPublicationPolling()
+  window.removeEventListener('beforeunload', warnBeforeUnload)
+})
+onMounted(async () => {
+  syncEditorContent()
+  window.addEventListener('beforeunload', warnBeforeUnload)
+  if (!uiStore.filtersLoaded) await uiStore.refreshGlobalSelectors()
+  const routeSite = Number(route.query.website_id)
+  if (route.query.medium_id && uiStore.websitesCatalog.some(site => site.id === routeSite)) uiStore.setWebsiteFilter(routeSite)
+})
+
+</script>
+
 <template>
-  <PhasePlaceholderPage module-id="articles" />
+  <div class="space-y-6">
+    <div class="flex flex-wrap items-start justify-between gap-4">
+      <div>
+        <h1 class="text-2xl font-semibold text-slate-900 dark:text-slate-100">Articles</h1>
+        <p class="mt-1 text-sm text-slate-600 dark:text-slate-400">
+          Write, revise, and check SEO guidance for approved editorial topics.
+        </p>
+      </div>
+      <UButton color="neutral" variant="outline" :disabled="loading || draftSaving" @click="refreshArticles">
+        <RefreshCw class="mr-1 h-4 w-4" /> Refresh
+      </UButton>
+    </div>
+    <UAlert
+      v-if="!websiteId"
+      color="warning"
+      title="Select a website"
+      description="Choose a website in the global website selector to view its articles."
+    />
+    <UAlert v-else-if="errorMessage" color="error" title="Articles unavailable" :description="errorMessage" />
+    <template v-else-if="websiteId">
+    <details :open="mediumSettingsOpen" class="rounded-lg border border-default bg-default p-4" @toggle="mediumSettingsOpen = ($event.target as HTMLDetailsElement).open">
+      <summary class="cursor-pointer text-sm font-semibold">CMS Profiles</summary>
+      <div class="mt-4 space-y-4">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 class="text-sm font-medium">Website publishing profiles</h3>
+              <p class="mt-1 text-xs text-slate-500">
+                Create or connect a profile for WordPress, Blogger, or Telegraph.
+              </p>
+            </div>
+            <UButton size="xs" color="neutral" variant="outline" @click="clearProfileForm">
+              New profile
+            </UButton>
+          </div>
+          <ul v-if="publishingProfiles.length" class="space-y-2">
+            <li
+              v-for="profile in publishingProfiles"
+              :key="profile.id"
+              class="flex flex-wrap items-center justify-between gap-2 rounded border border-slate-200 p-2 text-xs dark:border-slate-800"
+            >
+              <button class="text-left" @click="selectProfileForEditing(profile)">
+                <strong>{{ profile.name }}</strong>
+                <span class="ml-2 text-slate-500">{{ profile.platform }} · {{ profile.connection_status }}</span>
+                <span v-if="profile.enabled" class="ml-2 text-green-700 dark:text-green-400">enabled</span>
+              </button>
+              <div class="flex gap-2">
+                <UButton v-if="profile.platform === 'telegraph' && !profile.has_credentials" size="xs" color="neutral" variant="outline" @click="telegraphTarget = profile; telegraphConfirm = true">
+                  Create Telegraph account
+                </UButton>
+                <UButton size="xs" color="neutral" variant="outline" @click="testPublishingProfile(profile)">
+                  Test connection
+                </UButton>
+                <UButton
+                  size="xs"
+                  color="neutral"
+                  variant="outline"
+                  :disabled="!profile.enabled && profile.connection_status !== 'connected'"
+                  @click="togglePublishingProfile(profile)"
+                >
+                  {{ profile.enabled ? 'Disable' : 'Enable' }}
+                </UButton>
+              </div>
+            </li>
+          </ul>
+          <form class="grid gap-3 md:grid-cols-2" @submit.prevent="savePublishingProfile">
+            <label class="space-y-1 text-sm">
+              <span>Editorial Medium</span>
+              <USelect :model-value="profileMediumId" class="block" :disabled="!!editingProfileId" :items="[
+                { label: 'Independent website profile', value: 0 },
+                ...editorialMediums.map(item => ({ label: `${item.account_name} · ${item.platform_name}`, value: item.id })),
+              ]" @update:model-value="chooseMedium" />
+            </label>
+            <label class="space-y-1 text-sm">
+              <span>Platform</span>
+              <USelect
+                v-model="profilePlatform"
+                :items="cmsPlatformChoices"
+                :disabled="!!editingProfileId"
+              />
+            </label>
+            <label class="space-y-1 text-sm">
+              <span>Profile name</span>
+              <UInput v-model="profileName" required maxlength="150" placeholder="Main blog" />
+            </label>
+            <label v-if="profilePlatform !== 'telegraph'" class="space-y-1 text-sm">
+              <span>{{ profilePlatform === 'wordpress' ? 'WordPress website URL' : 'Blogger URL' }}</span>
+              <UInput v-model="profileDestinationUrl" type="url" required placeholder="https://example.com" />
+            </label>
+            <label v-if="profilePlatform === 'wordpress'" class="space-y-1 text-sm">
+              <span>WordPress REST API URL (optional)</span>
+              <UInput v-model="profileApiUrl" type="url" placeholder="https://example.com/wp-json" />
+            </label>
+            <label v-if="profilePlatform === 'blogger'" class="space-y-1 text-sm">
+              <span>Blogger blog ID</span>
+              <UInput v-model="profileAccountId" inputmode="numeric" placeholder="Numeric blog ID" />
+            </label>
+            <div v-if="profilePlatform === 'blogger' && editingProfileId" class="space-y-2 md:col-span-2">
+              <UButton size="xs" color="neutral" variant="outline" :loading="cmsActionBusy" @click="loadBloggerBlogs">List blogs from saved connection</UButton>
+              <USelect v-if="blogOptions.length" :model-value="bloggerBlog" class="ml-2" :items="blogOptions.map(blog => ({ label: blog.name, value: blog.id }))" placeholder="Choose a blog" @update:model-value="chooseBloggerBlog" />
+            </div>
+            <template v-if="profilePlatform === 'wordpress'">
+              <label class="space-y-1 text-sm">
+                <span>WordPress username</span>
+                <UInput v-model="wordpressUsername" autocomplete="username" />
+              </label>
+              <label class="space-y-1 text-sm">
+                <span>Application Password</span>
+                <UInput v-model="wordpressApplicationPassword" type="password" autocomplete="new-password" />
+              </label>
+              <label class="space-y-1 text-sm">
+                <span>Default WordPress author ID</span>
+                <UInput v-model="wordpressAuthor" type="number" min="1" step="1" />
+              </label>
+              <label class="space-y-1 text-sm">
+                <span>Category IDs (comma-separated)</span>
+                <UInput v-model="wordpressCategories" placeholder="1, 14" />
+              </label>
+              <label class="space-y-1 text-sm">
+                <span>Tag IDs (comma-separated)</span>
+                <UInput v-model="wordpressTags" placeholder="4, 17" />
+              </label>
+            </template>
+            <template v-else-if="profilePlatform === 'blogger'">
+              <label class="space-y-1 text-sm">
+                <span>Google OAuth client ID</span>
+                <UInput v-model="bloggerClientId" autocomplete="off" />
+              </label>
+              <label class="space-y-1 text-sm">
+                <span>Google OAuth client secret</span>
+                <UInput v-model="bloggerClientSecret" type="password" autocomplete="new-password" />
+              </label>
+              <label class="space-y-1 text-sm md:col-span-2">
+                <span>User-authorized Blogger refresh token</span>
+                <UInput v-model="bloggerRefreshToken" type="password" autocomplete="new-password" />
+              </label>
+              <label class="space-y-1 text-sm">
+                <span>Blogger labels (comma-separated)</span>
+                <UInput v-model="bloggerLabels" placeholder="News, Updates" />
+              </label>
+            </template>
+            <template v-else>
+              <label class="space-y-1 text-sm"><span>Account short name</span><UInput v-model="telegraphShortName" maxlength="32" /></label>
+              <label class="space-y-1 text-sm"><span>Author name</span><UInput v-model="telegraphAuthor" maxlength="128" /></label>
+              <label class="space-y-1 text-sm"><span>Author URL</span><UInput v-model="telegraphAuthorUrl" type="url" maxlength="512" /></label>
+              <label class="space-y-1 text-sm"><span>Existing access token</span><UInput v-model="telegraphAccessToken" type="password" autocomplete="new-password" /></label>
+            </template>
+            <div class="flex flex-wrap items-center gap-2 md:col-span-2">
+              <UButton type="submit" color="neutral" variant="outline" :disabled="saving || !cmsPlatformChoices.length">
+                {{ editingProfileId ? 'Save profile' : 'Add profile' }}
+              </UButton>
+              <span v-if="!cmsPlatformChoices.length" class="text-xs text-muted">Use the article export for this destination.</span>
+              <span v-else-if="profilePlatform === 'blogger'" class="text-xs text-muted">Use a refresh token authorized with the Blogger OAuth scope.</span>
+              <span v-else-if="profilePlatform === 'telegraph'" class="text-xs text-muted">Drafts stay in ContentHub AI. Test the connection before enabling publication.</span>
+            </div>
+          </form>
+      </div>
+    </details>
+    <UModal v-model:open="telegraphConfirm" title="Create a Telegraph account" :dismissible="!cmsActionBusy">
+      <template #body>
+        <p class="text-sm text-muted">Create a Telegraph account with the saved profile settings for {{ telegraphTarget?.name }}?</p>
+      </template>
+      <template #footer>
+        <UButton color="neutral" variant="outline" :disabled="cmsActionBusy" @click="telegraphConfirm = false">Cancel</UButton>
+        <UButton :loading="cmsActionBusy" @click="createTelegraphAccount">Create account</UButton>
+      </template>
+    </UModal>
+    <div class="grid gap-5 xl:grid-cols-[320px_1fr]">
+      <aside class="space-y-4 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+        <h2 class="font-semibold">Article workspaces</h2>
+        <div class="flex gap-2">
+          <USelect
+            v-model="selectedTopicId"
+            :items="topics.filter(topic => topic.status === 'approved').map(topic => ({ label: topic.title, value: topic.id }))"
+            placeholder="Choose a topic"
+            class="min-w-0 flex-1"
+          />
+          <UButton :disabled="!selectedTopicId || saving" aria-label="Create article" @click="createArticle">
+            <Plus class="h-4 w-4" />
+          </UButton>
+        </div>
+        <p v-if="!articles.length" class="py-4 text-sm text-slate-500">No article drafts yet.</p>
+        <button
+          v-for="article in articles"
+          :key="article.id"
+          class="block w-full rounded-md border p-3 text-left"
+          :class="selectedArticle?.id === article.id ? 'border-primary-500 bg-primary-50 dark:bg-primary-950/30' : 'border-slate-200 dark:border-slate-800'"
+          @click="openArticle(article.id)"
+        >
+          <span class="block truncate text-sm font-medium">{{ article.title }}</span>
+          <span class="text-xs text-slate-500">{{ article.status }} · {{ article.focus_keyphrase }}</span>
+        </button>
+      </aside>
+
+      <section v-if="selectedArticle" class="space-y-4 rounded-lg border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+        <div class="flex flex-wrap justify-between gap-2">
+          <h2 class="font-semibold">Draft editor</h2>
+          <div class="flex gap-2">
+            <UButton
+              v-if="!hasArticleBody(selectedArticle) && selectedArticle.status === 'draft'"
+              color="neutral"
+              variant="outline"
+              :disabled="saving || generationActive || draftDirty || draftSaving"
+              @click="generateArticle"
+            >
+              <Sparkles class="mr-1 h-4 w-4" /> Generate with Gemini
+            </UButton>
+            <UButton
+              v-if="generationJob && ['queued', 'processing', 'deferred'].includes(generationJob.status)"
+              color="neutral"
+              variant="outline"
+              @click="cancelArticleGeneration"
+            >
+              <Ban class="mr-1 h-4 w-4" /> Cancel
+            </UButton>
+            <UButton
+              v-if="generationJob && ['failed', 'partially_completed', 'cancelled', 'deferred'].includes(generationJob.status)"
+              color="neutral"
+              variant="outline"
+              @click="retryArticleGeneration"
+            >
+              <RotateCcw class="mr-1 h-4 w-4" /> Retry
+            </UButton>
+            <UButton color="neutral" variant="outline" @click="validateArticle">SEO checks</UButton>
+            <UButton color="neutral" variant="outline" @click="downloadExport('markdown')">Markdown</UButton>
+            <UButton color="neutral" variant="outline" @click="downloadExport('html')">HTML</UButton>
+            <UButton color="neutral" variant="outline" @click="downloadExport('json')">JSON</UButton>
+            <UButton :loading="draftSaving" :disabled="editorLocked" @click="saveArticle()"><Save class="mr-1 h-4 w-4" /> Save draft</UButton>
+            <UButton
+              v-if="['draft', 'pending_review'].includes(selectedArticle.status)"
+              color="neutral"
+              variant="outline"
+              :disabled="saving || draftSaving || generationActive"
+              @click="approveArticle"
+            >
+              Approve article
+            </UButton>
+          </div>
+        </div>
+        <UAlert
+          v-if="generationJob"
+          :color="generationStatusLabel === 'Failed' ? 'error' : generationJob.status === 'deferred' ? 'warning' : generationJob.status === 'completed' ? 'success' : 'neutral'"
+          :title="`Article generation · ${generationStatusLabel}`"
+          :description="generationStatusMessage"
+        />
+        <UAlert v-if="saveError" color="error" title="Draft not saved" :description="saveError" />
+        <p v-else class="text-xs text-slate-500" aria-live="polite">
+          {{ draftSaving ? 'Saving draft…' : draftDirty ? 'Unsaved changes' : 'All changes saved' }}
+        </p>
+        <label class="block space-y-1 text-sm">
+          <span>Title</span>
+          <UInput v-model="selectedArticle.title" maxlength="500" :disabled="editorLocked" />
+        </label>
+        <div class="grid gap-3 md:grid-cols-2">
+          <label class="block space-y-1 text-sm">
+            <span>Focus keyphrase</span>
+            <UInput v-model="selectedArticle.focus_keyphrase" maxlength="255" :disabled="editorLocked" />
+          </label>
+          <label class="block space-y-1 text-sm">
+            <span>SEO title</span>
+            <UInput v-model="selectedArticle.seo_title" maxlength="255" :disabled="editorLocked" />
+          </label>
+        </div>
+        <label class="block space-y-1 text-sm">
+          <span>Meta description</span>
+          <UTextarea v-model="selectedArticle.meta_description" :rows="2" maxlength="500" :disabled="editorLocked" />
+        </label>
+        <div class="space-y-2">
+          <span class="text-sm">Article body</span>
+          <div class="flex flex-wrap gap-1 rounded-t-md border border-slate-200 p-2 dark:border-slate-800">
+            <UButton size="xs" color="neutral" variant="ghost" :disabled="editorLocked" @click="editor?.chain().focus().toggleBold().run()">Bold</UButton>
+            <UButton size="xs" color="neutral" variant="ghost" :disabled="editorLocked" @click="editor?.chain().focus().toggleItalic().run()">Italic</UButton>
+            <UButton size="xs" color="neutral" variant="ghost" :disabled="editorLocked" @click="editor?.chain().focus().toggleHeading({ level: 2 }).run()">Heading</UButton>
+            <UButton size="xs" color="neutral" variant="ghost" :disabled="editorLocked" @click="editor?.chain().focus().toggleBulletList().run()">Bullet list</UButton>
+            <UButton size="xs" color="neutral" variant="ghost" :disabled="editorLocked" @click="insertLink()">Link</UButton>
+            <UButton size="xs" color="neutral" variant="ghost" :disabled="editorLocked" @click="insertImage">Image</UButton>
+            <UButton size="xs" color="neutral" variant="ghost" :disabled="editorLocked" @click="editor?.chain().focus().undo().run()">Undo</UButton>
+            <UButton size="xs" color="neutral" variant="ghost" :disabled="editorLocked" @click="editor?.chain().focus().redo().run()">Redo</UButton>
+          </div>
+          <EditorContent
+            :editor="editor"
+            class="min-h-80 rounded-b-md border border-t-0 border-slate-200 p-4 text-sm dark:border-slate-800"
+          />
+        </div>
+        <div v-if="validation" class="rounded-md border border-slate-200 p-4 dark:border-slate-800">
+          <div class="mb-2 flex items-center justify-between">
+            <h3 class="font-medium">SEO checklist</h3>
+            <UBadge color="neutral">{{ validation.score }} · {{ validation.word_count }} words</UBadge>
+          </div>
+          <p class="mb-3 text-xs text-slate-500">{{ validation.score_disclaimer }}</p>
+          <ul class="space-y-2 text-sm">
+            <li v-for="check in validation.checks" :key="check.name" class="flex gap-2">
+              <Check class="mt-0.5 h-4 w-4 shrink-0" />
+              <span><strong>{{ check.name }}</strong> — {{ check.message }}</span>
+            </li>
+          </ul>
+        </div>
+        <details v-if="revisions.length" class="rounded-md border border-slate-200 p-4 dark:border-slate-800">
+          <summary class="cursor-pointer text-sm font-medium">Revision history ({{ revisions.length }})</summary>
+          <ul class="mt-2 space-y-1 text-xs text-slate-500">
+            <li v-for="revision in revisions" :key="revision.id">
+              Revision {{ revision.revision_number }} · {{ revision.change_note || 'Saved revision' }}
+            </li>
+          </ul>
+        </details>
+        <section class="space-y-3 rounded-md border border-slate-200 p-4 dark:border-slate-800">
+          <div class="flex items-center justify-between gap-3">
+            <h3 class="text-sm font-medium">Internal links</h3>
+            <UButton size="xs" color="neutral" variant="outline" :disabled="saving" @click="recommendLinks">
+              Recommend from approved keywords
+            </UButton>
+          </div>
+          <ul v-if="links.length" class="space-y-1 text-xs">
+            <li v-for="link in links" :key="link.id">
+              <a :href="link.target_url" target="_blank" rel="noopener noreferrer" class="underline">{{ link.anchor_text }}</a>
+              <span class="ml-1 text-slate-500">· {{ link.status }} · {{ link.target_url }}</span>
+              <UButton size="xs" color="neutral" variant="ghost" :disabled="editorLocked" @click="insertLink(link)">
+                Insert link
+              </UButton>
+            </li>
+          </ul>
+          <p v-else class="text-xs text-slate-500">No internal-link recommendations yet.</p>
+        </section>
+        <section class="space-y-3 rounded-md border border-slate-200 p-4 dark:border-slate-800">
+          <h3 class="text-sm font-medium">Research sources</h3>
+          <form class="grid gap-2 md:grid-cols-[1fr_1fr_auto]" @submit.prevent="addSource">
+            <UInput v-model="sourceUrl" type="url" placeholder="Reference URL (optional)" />
+            <UInput v-model="sourceNotes" placeholder="Reference notes (optional)" />
+            <UButton type="submit" color="neutral" variant="outline" :disabled="saving">Add source</UButton>
+          </form>
+          <ul v-if="sources.length" class="space-y-2 text-xs">
+            <li v-for="source in sources" :key="source.id">
+              <a v-if="source.source_url" :href="source.source_url" target="_blank" rel="noopener noreferrer" class="underline">
+                {{ source.title || source.source_url }}
+              </a>
+              <span v-else>{{ source.title || 'Editorial notes' }}</span>
+              <span v-if="source.publisher" class="ml-1 text-slate-500">· {{ source.publisher }}</span>
+            </li>
+          </ul>
+        </section>
+        <section class="space-y-4 rounded-md border border-slate-200 p-4 dark:border-slate-800">
+          <div>
+            <h3 class="text-sm font-medium">CMS publishing</h3>
+            <button type="button" class="text-xs text-primary underline" @click="mediumSettingsOpen = true">Manage CMS profiles above</button>
+          </div>
+          <div class="flex flex-wrap items-end gap-2 border-t border-slate-200 pt-3 dark:border-slate-800">
+            <label class="min-w-56 flex-1 space-y-1 text-sm">
+              <span>Publish to</span>
+              <USelect
+                v-model="publishProfileId"
+                :items="publishingProfiles.filter(profile => profile.enabled).map(profile => ({ label: `${profile.name} (${profile.platform})`, value: profile.id }))"
+                placeholder="Choose an enabled profile"
+              />
+            </label>
+            <label v-if="publishPlatform !== 'telegraph'" class="space-y-1 text-sm">
+              <span>CMS status</span>
+              <USelect
+                v-model="requestedPublishStatus"
+                :items="[{ label: 'Draft', value: 'draft' }, { label: 'Publish', value: 'publish' }]"
+              />
+            </label>
+            <UButton
+              :disabled="saving || selectedArticle.status !== 'approved' || !publishProfileId"
+              @click="publishArticle"
+            >
+              <Send class="mr-1 h-4 w-4" /> {{ publishPlatform === 'telegraph' ? 'Queue public Telegraph page' : 'Queue publish' }}
+            </UButton>
+          </div>
+          <UAlert
+            v-if="publicationJob && ['queued', 'processing', 'verification_required'].includes(publicationJob.status)"
+            :color="publicationJob.status === 'verification_required' ? 'warning' : 'info'"
+            :title="publicationJob.status === 'verification_required' ? 'Verify CMS before retrying' : 'Publication job running'"
+            :description="publicationJob.error_message || `Job #${publicationJob.id} · ${publicationJob.status}`"
+          />
+          <UButton
+            v-if="publicationJob?.status === 'failed'"
+            size="xs"
+            color="neutral"
+            variant="outline"
+            @click="retryArticlePublication"
+          >
+            <RotateCcw class="mr-1 h-4 w-4" /> Retry publication
+          </UButton>
+        </section>
+        <section class="space-y-3 rounded-md border border-slate-200 p-4 dark:border-slate-800">
+          <h3 class="text-sm font-medium">Publication history</h3>
+          <form class="flex flex-wrap gap-2" @submit.prevent="recordManualPublication">
+            <UInput v-model="publishedUrl" type="url" required placeholder="Actual published article URL" class="min-w-60 flex-1" />
+            <UButton type="submit" color="neutral" variant="outline" :disabled="saving">Record URL</UButton>
+          </form>
+          <p class="text-xs text-slate-500">Manual records are administrator-reported, not independently verified.</p>
+          <ul v-if="publications.length" class="space-y-1 text-xs">
+            <li v-for="publication in publications" :key="publication.id">
+              <a v-if="publication.published_url" :href="publication.published_url" target="_blank" rel="noopener noreferrer" class="underline">
+                {{ publication.published_url }}
+              </a>
+              <span class="ml-2 text-slate-500">{{ publication.api_verified ? 'API verified' : 'Admin reported' }}</span>
+            </li>
+          </ul>
+        </section>
+      </section>
+      <section v-else class="rounded-lg border border-dashed border-slate-300 p-10 text-center text-sm text-slate-500 dark:border-slate-700">
+        Select an article or choose a topic to create a draft workspace.
+      </section>
+    </div>
+    </template>
+  </div>
 </template>

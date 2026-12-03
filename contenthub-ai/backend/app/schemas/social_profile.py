@@ -118,6 +118,7 @@ class SocialProfileUpdateRequest(BaseModel):
 
 class SocialProfileResponse(BaseModel):
     id: int
+    medium_id: int | None = None
     website_id: int
     website_name: str | None = None
     platform_id: int

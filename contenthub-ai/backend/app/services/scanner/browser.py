@@ -1,12 +1,9 @@
 from __future__ import annotations
 
-import threading
-
 from app.config import Settings
+from app.services.monitoring.resource_slots import resource_slot
 from app.services.scanner.exceptions import BrowserUnavailableError
 from app.services.scanner.security import DNSResolver, validate_outbound_url
-
-_BROWSER_SEMAPHORE = threading.Semaphore(1)
 
 
 class PlaywrightFallbackAdapter:
@@ -56,11 +53,13 @@ class PlaywrightFallbackAdapter:
                 "Install the optional playwright package to use browser fallback."
             ) from exc
 
-        acquired = _BROWSER_SEMAPHORE.acquire(timeout=10)
-        if not acquired:
-            raise BrowserUnavailableError("Browser concurrency limit (1) is currently busy.")
-
-        try:
+        limit = min(
+            self.settings.resource_max_concurrent_browsers,
+            self.settings.automation_max_playwright_jobs,
+        )
+        with resource_slot(self.settings.resolved_storage_root, "playwright", limit) as acquired:
+            if not acquired:
+                raise BrowserUnavailableError("All configured Playwright browser slots are busy.")
             timeout_ms = int(self.settings.scanner_request_timeout_seconds * 1000)
             with sync_playwright() as p:
                 browser = p.chromium.launch(headless=True)
@@ -71,5 +70,3 @@ class PlaywrightFallbackAdapter:
                     return page.content()
                 finally:
                     browser.close()
-        finally:
-            _BROWSER_SEMAPHORE.release()
