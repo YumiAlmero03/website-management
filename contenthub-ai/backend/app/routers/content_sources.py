@@ -74,13 +74,17 @@ def restore_source(source_id: int, _admin: WriteAdmin, service: ServiceDep) -> S
 
 @router.post("/{source_id}/refresh", response_model=JobResponse)
 def refresh_source(
-    source_id: int, data: SourceRefreshRequest, admin: WriteAdmin, service: ServiceDep
+    source_id: int,
+    admin: WriteAdmin,
+    service: ServiceDep,
+    data: SourceRefreshRequest | None = None,
 ) -> JobResponse:
-    service.require_assignment(source_id, data.website_id)
+    website_id = service.resolve_refresh_website(data.website_id if data else None)
+    service.require_assignment(source_id, website_id)
     automation = AutomationService(service.settings, service.db)
     return JobResponse.model_validate(
         automation.run_now(
-            data.website_id, "content_source_refresh", dry_run=False, actor=f"admin:{admin.user.id}"
+            website_id, "content_source_refresh", dry_run=False, actor=f"admin:{admin.user.id}"
         )
     )
 

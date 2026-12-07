@@ -1,11 +1,18 @@
 <script setup lang="ts">
-import type { Medium, MediumLimits, MediumPostingTargets } from '~/types/mediums'
-import { formatPostingLimit, mediumPostTypes, parsePostingLimit } from '~/utils/mediums'
+import type { Medium, MediumPostingTargets, MediumPostType } from '~/types/mediums'
+import {
+  buildPostingLimitsPayload,
+  formatPostingLimit,
+  mediumPostTypes,
+  postingPeriodOptions,
+  readPostingLimitSelection,
+  type PostingLimitSelection,
+} from '~/utils/mediums'
 import { extractErrorMessage } from '~/utils/format'
 
 const props = defineProps<{
   medium: Medium | null
-  websites: { id: number; name: string }[]
+  websites: { id: number; name: string; status?: string }[]
 }>()
 const open = defineModel<boolean>('open', { required: true })
 const emit = defineEmits<{ updated: [medium: Medium] }>()
@@ -18,19 +25,17 @@ const saving = ref(false)
 const error = ref('')
 let version = 0
 
-const fields = [
-  { key: 'backlink_posts_per_day', label: 'Backlink posts per day' },
-  { key: 'backlink_posts_per_month', label: 'Backlink posts per month' },
-  { key: 'random_posts_per_day', label: 'Random posts per day' },
-  { key: 'random_posts_per_month', label: 'Random posts per month' },
-] as const
-const allocationInput = ref<Record<keyof MediumLimits, string>>({
-  backlink_posts_per_day: '',
-  backlink_posts_per_month: '',
-  random_posts_per_day: '',
-  random_posts_per_month: '',
+const postTypeRows: { key: MediumPostType; label: string }[] = [
+  { key: 'backlink_post', label: `${mediumPostTypes.backlink_post}s` },
+  { key: 'random_post', label: `${mediumPostTypes.random_post}s` },
+]
+const allocationInput = reactive<Record<MediumPostType, PostingLimitSelection>>({
+  backlink_post: { day: '', week: '', month: '' },
+  random_post: { day: '', week: '', month: '' },
 })
-const siteOptions = computed(() => props.websites.filter(site => props.medium?.assigned_website_ids.includes(site.id)))
+const siteOptions = computed(() =>
+  props.websites.filter(site => !site.status || site.status === 'active'),
+)
 
 async function load() {
   const medium = props.medium
@@ -61,7 +66,8 @@ watch(() => [open.value, props.medium?.id] as const, ([visible]) => {
 
 watch(() => [props.medium, websiteId.value] as const, ([medium, id]) => {
   const allocation = medium?.website_allocations?.find(site => site.website_id === id)
-  for (const { key } of fields) allocationInput.value[key] = String(allocation?.[key] ?? '')
+  allocationInput.backlink_post = readPostingLimitSelection(allocation, 'backlink_post')
+  allocationInput.random_post = readPostingLimitSelection(allocation, 'random_post')
 })
 
 async function saveAllocation() {
@@ -69,13 +75,11 @@ async function saveAllocation() {
   saving.value = true
   error.value = ''
   try {
-    const input = allocationInput.value
-    const medium = await api.saveAllocation(props.medium.id, websiteId.value, {
-      backlink_posts_per_day: parsePostingLimit(input.backlink_posts_per_day),
-      backlink_posts_per_month: parsePostingLimit(input.backlink_posts_per_month),
-      random_posts_per_day: parsePostingLimit(input.random_posts_per_day),
-      random_posts_per_month: parsePostingLimit(input.random_posts_per_month),
-    })
+    const medium = await api.saveAllocation(
+      props.medium.id,
+      websiteId.value,
+      buildPostingLimitsPayload(allocationInput.backlink_post, allocationInput.random_post),
+    )
     emit('updated', medium)
     await load()
   }
@@ -116,7 +120,7 @@ async function saveAllocation() {
               </tr>
             </thead>
             <tbody v-for="(label, kind) in mediumPostTypes" :key="kind">
-              <tr v-for="period in ['daily', 'monthly'] as const" :key="period" class="border-t border-default">
+              <tr v-for="period in ['daily', 'weekly', 'monthly'] as const" :key="period" class="border-t border-default">
                 <th scope="row" class="px-1.5 py-2 font-medium">{{ label }}</th>
                 <td class="px-1.5 py-2 capitalize">{{ period }}</td>
                 <td class="px-1.5 py-2">{{ formatPostingLimit(targets[kind][period].limit) }}</td>
@@ -136,10 +140,16 @@ async function saveAllocation() {
             <p class="text-xs text-muted">Website caps apply alongside the shared account limits.</p>
           </div>
           <div class="grid gap-3 sm:grid-cols-2">
-            <label v-for="field in fields" :key="field.key" class="space-y-1 text-xs">
-              <span>{{ field.label }}</span>
-              <UInput v-model="allocationInput[field.key]" type="number" min="0" step="1" placeholder="Unset" class="w-full" />
-            </label>
+            <div v-for="field in postTypeRows" :key="field.key" class="space-y-1 text-xs">
+              <span class="block font-medium">{{ field.label }}</span>
+              <div class="grid grid-cols-3 gap-2">
+                <label v-for="period in postingPeriodOptions" :key="period.value" class="space-y-1">
+                  <span>{{ period.label }}</span>
+                  <UInput v-model="allocationInput[field.key][period.value]" type="number" min="0" step="1"
+                    placeholder="Unset" :aria-label="`${field.label} allocation per ${period.value}`" class="w-full" />
+                </label>
+              </div>
+            </div>
           </div>
           <UButton type="submit" size="sm" :loading="saving">Save allocation</UButton>
         </form>

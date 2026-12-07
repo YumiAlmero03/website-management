@@ -6,6 +6,7 @@ import getpass
 import os
 import sys
 from collections.abc import Callable
+from typing import Any
 
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
@@ -118,6 +119,12 @@ def _build_scan_executor(db: Session, settings: Settings) -> ScanExecutorService
         fetcher=SafeHttpFetcher(settings=settings),
         ai_generation_service=ai_gen_service,
         approval_service=approval_service,
+        indexing_service=IndexingService(
+            db=db,
+            settings=settings,
+            health_service=HealthService(settings=settings),
+            fetcher=SafeHttpFetcher(settings=settings),
+        ),
     )
 
 
@@ -528,6 +535,49 @@ def run_due_publishes(
         db.close()
 
 
+def run_due_article_publishes(
+    *,
+    limit: int = 10,
+    platform: str | None = None,
+    outcome: CronOutcome | None = None,
+) -> int:
+    outcome = outcome or CronOutcome()
+    settings = get_settings()
+    db = get_session_factory()()
+    lock_name = "contenthub_article_publishing_lock"
+    lock_acquired = False
+    try:
+        got = db.execute(text("SELECT GET_LOCK(:name, 0)"), {"name": lock_name}).scalar()
+        if got is None:
+            outcome.set("failed", "MySQL could not acquire the article scheduler lock.")
+            return 1
+        if got != 1:
+            outcome.set("skipped", "Another article publisher already holds the MySQL lock.")
+            return 0
+        lock_acquired = True
+        art_service = _build_article_publishing_service(db, settings)
+        results = art_service.run_due_jobs(limit=limit, platform=platform)
+        failed = sum(
+            job.status in {"failed", "verification_required"}
+            for job in results
+        )
+        if failed:
+            outcome.set("failed", f"{failed} article publication job(s) need attention.")
+        else:
+            outcome.set("succeeded", f"{len(results)} due article publication job(s) processed.")
+        print(f"Processed {len(results)} due article publication job(s).")
+        return 0
+    except SQLAlchemyError as exc:
+        outcome.set("failed", f"MySQL operation failed ({type(exc).__name__}). Check MySQL.")
+        print(f"Article publishing DB error ({type(exc).__name__}): {exc}", file=sys.stderr)
+        return 1
+    finally:
+        if lock_acquired:
+            with contextlib.suppress(SQLAlchemyError):
+                db.execute(text("SELECT RELEASE_LOCK(:name)"), {"name": lock_name})
+        db.close()
+
+
 def run_single_article_publication_job(*, job_id: int) -> int:
     settings = get_settings()
     db = get_session_factory()()
@@ -636,6 +686,77 @@ def run_daily_indexing(
         db.close()
 
 
+def run_scheduled_google_submissions(
+    *,
+    service: IndexingService | None = None,
+    outcome: CronOutcome | None = None,
+    force: bool = False,
+    summary_out: dict[str, Any] | None = None,
+) -> int:
+    """Run per-website daily Google URL & sitemap submissions under MySQL advisory lock."""
+    outcome = outcome or CronOutcome()
+    if service is not None:
+        summary = service.run_scheduled_google_submissions(force=force)
+        if summary_out is not None:
+            summary_out.update(summary)
+        print(
+            f"Scheduled Google submissions: ran={summary['ran']}, "
+            f"urls={summary['total_urls_submitted']}, "
+            f"sitemaps={summary['total_sitemaps_submitted']}, failed={summary['failed']}"
+        )
+        return 0
+
+    settings = get_settings()
+    db = get_session_factory()()
+    lock_name = "contenthub_google_submission_lock"
+    lock_acquired = False
+    try:
+        got = db.execute(text("SELECT GET_LOCK(:name, 0)"), {"name": lock_name}).scalar()
+        if got is None:
+            outcome.set("failed", "MySQL could not acquire the submission lock. Check MySQL.")
+            return 1
+        if got != 1:
+            outcome.set("skipped", "Another Google submission run holds the advisory lock.")
+            print("Another Google submission worker holds the MySQL advisory lock; exiting.")
+            return 0
+        lock_acquired = True
+        idx_service = IndexingService(
+            db=db,
+            settings=settings,
+            health_service=HealthService(settings=settings),
+        )
+        summary = idx_service.run_scheduled_google_submissions(force=force)
+        if summary_out is not None:
+            summary_out.update(summary)
+        if summary["failed"]:
+            outcome.set(
+                "failed",
+                f"{summary['failed']} website Google submission run(s) reported errors.",
+            )
+        else:
+            outcome.set(
+                "succeeded",
+                f"Submitted {summary['total_urls_submitted']} URL(s) and "
+                f"{summary['total_sitemaps_submitted']} sitemap(s) across "
+                f"{summary['ran']} site(s).",
+            )
+        print(
+            f"Scheduled Google submissions: ran={summary['ran']}, "
+            f"urls={summary['total_urls_submitted']}, "
+            f"sitemaps={summary['total_sitemaps_submitted']}, failed={summary['failed']}"
+        )
+        return 0
+    except SQLAlchemyError as exc:
+        outcome.set("failed", f"MySQL operation failed ({type(exc).__name__}). Check MySQL.")
+        print(f"Google submission DB error ({type(exc).__name__}): {exc}", file=sys.stderr)
+        return 1
+    finally:
+        if lock_acquired:
+            with contextlib.suppress(SQLAlchemyError):
+                db.execute(text("SELECT RELEASE_LOCK(:name)"), {"name": lock_name})
+        db.close()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m app.cli",
@@ -701,6 +822,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Process due scheduled/queued publishing jobs under a MySQL advisory lock.",
     )
     run_due_pub.add_argument("--limit", type=int, default=10, help="Max jobs per pass.")
+    run_due_art = subparsers.add_parser(
+        "run-due-article-publishes",
+        help="Process due queued article/Telegraph publishing jobs under a MySQL advisory lock.",
+    )
+    run_due_art.add_argument("--limit", type=int, default=10, help="Max jobs per pass.")
+    run_due_art.add_argument("--platform", default=None, help="Optional platform filter.")
     run_indexing = subparsers.add_parser(
         "run-indexing-job",
         help="Execute a single persistent Google indexing job.",
@@ -709,6 +836,15 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser(
         "run-daily-indexing",
         help="Run daily Google indexing batch across all active websites under an advisory lock.",
+    )
+    run_google_sub = subparsers.add_parser(
+        "run-google-submissions",
+        help="Run daily Google URL + sitemap submissions per website under an advisory lock.",
+    )
+    run_google_sub.add_argument(
+        "--force",
+        action="store_true",
+        help="Submit immediately for all enabled verified websites regardless of scheduled minute.",
     )
     return parser
 
@@ -759,6 +895,8 @@ def main(argv: list[str] | None = None) -> int:
         return run_single_publish_job(job_id=args.job_id)
     if args.command == "run-article-publication-job":
         return run_single_article_publication_job(job_id=args.job_id)
+    if args.command == "run-due-article-publishes":
+        return run_due_article_publishes(limit=args.limit, platform=args.platform)
     if args.command == "run-due-publishes":
         return track_run(
             get_settings(),
@@ -772,6 +910,15 @@ def main(argv: list[str] | None = None) -> int:
             get_settings(),
             "indexing",
             lambda outcome: run_daily_indexing(outcome=outcome),
+        )
+    if args.command == "run-google-submissions":
+        return track_run(
+            get_settings(),
+            "google-submissions",
+            lambda outcome: run_scheduled_google_submissions(
+                outcome=outcome,
+                force=bool(args.force),
+            ),
         )
 
     parser.print_help()

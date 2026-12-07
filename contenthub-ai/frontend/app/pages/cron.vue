@@ -23,6 +23,9 @@ interface CronStatus {
   indexing_time: string
   scheduler_status: string
   scheduler_last_checked_at: string | null
+  google_submission_scheduler_status: string
+  google_submission_scheduler_last_checked_at: string | null
+  google_submission_poll_seconds: number
   tasks: CronTask[]
 }
 
@@ -101,19 +104,35 @@ onUnmounted(() => clearInterval(refreshTimer))
     <p v-if="pending && !status" role="status" class="text-sm text-muted">Loading cron status…</p>
 
     <template v-if="status">
-      <UCard>
-        <div class="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h2 class="text-sm font-semibold">Built-in indexing scheduler</h2>
-            <p class="mt-1 text-xs text-muted">
-              Runs daily at {{ status.indexing_time }} · Last check {{ date(status.scheduler_last_checked_at) }}
-            </p>
+      <div class="grid gap-4 md:grid-cols-2">
+        <UCard>
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 class="text-sm font-semibold">Per-website Google submission scheduler</h2>
+              <p class="mt-1 text-xs text-muted">
+                Checks website daily schedules every {{ status.google_submission_poll_seconds }}s · Last check {{ date(status.google_submission_scheduler_last_checked_at) }}
+              </p>
+            </div>
+            <UBadge :color="color(status.google_submission_scheduler_status)" variant="soft">
+              {{ labels[status.google_submission_scheduler_status] || status.google_submission_scheduler_status }}
+            </UBadge>
           </div>
-          <UBadge :color="color(status.scheduler_status)" variant="soft">
-            {{ labels[status.scheduler_status] }}
-          </UBadge>
-        </div>
-      </UCard>
+        </UCard>
+
+        <UCard>
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 class="text-sm font-semibold">Built-in indexing scheduler</h2>
+              <p class="mt-1 text-xs text-muted">
+                Runs daily at {{ status.indexing_time }} · Last check {{ date(status.scheduler_last_checked_at) }}
+              </p>
+            </div>
+            <UBadge :color="color(status.scheduler_status)" variant="soft">
+              {{ labels[status.scheduler_status] }}
+            </UBadge>
+          </div>
+        </UCard>
+      </div>
 
       <section aria-label="Scheduled tasks" class="space-y-3">
         <p class="text-xs text-muted">

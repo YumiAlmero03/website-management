@@ -128,17 +128,13 @@ class ContentSourceService:
         return self._response(source, websites[source_id], mediums[source_id])
 
     def _save(self, source: ContentSource, data: SourceValues) -> SourceResponse:
-        if not self.repo.website_ids_exist(data.website_ids):
-            raise ValidationAppError("Some assigned websites do not exist.")
-        if not self.repo.medium_ids_exist(data.medium_ids):
-            raise ValidationAppError("Some assigned medium accounts do not exist.")
         for key, value in data.model_dump(exclude={"website_ids", "medium_ids"}).items():
             setattr(source, key, value)
         if (data.source_type not in SUPPORTED_TYPES or not data.source_url) and (
             source.retrieval_status is None or source.retrieval_status == "not_checked"
         ):
             source.retrieval_status, source.retrieval_message = "manual_required", NO_ADAPTER
-        self.repo.save_assignments(source, data.website_ids, data.medium_ids)
+        self.repo.save_assignments(source, [], [])
         self.db.commit()
         return self.get_source(source.id)
 
@@ -151,7 +147,10 @@ class ContentSourceService:
             raise ConflictError("Restore the source before editing it.")
         websites, mediums = self.repo.assignments([source_id])
         data = self._values(source, websites[source_id], mediums[source_id])
-        data.update(update.model_dump(exclude_unset=True))
+        changes = update.model_dump(exclude_unset=True)
+        changes.pop("website_ids", None)
+        changes.pop("medium_ids", None)
+        data.update(changes)
         try:
             checked = SourceValues.model_validate(data)
         except ValidationError as exc:
@@ -168,7 +167,7 @@ class ContentSourceService:
             )
             source.retry_after_at = None
             self._clear_claim(source)
-        elif not checked.is_active or sorted(checked.website_ids) != websites[source_id]:
+        elif not checked.is_active:
             if source.retrieval_status == "checking":
                 self._clear_claim(source)
         return self._save(source, checked)
@@ -184,12 +183,20 @@ class ContentSourceService:
         self.db.commit()
         return self.get_source(source_id)
 
+    def resolve_refresh_website(self, website_id: int | None) -> int:
+        if website_id is not None:
+            return website_id
+        active = self.repo.active_website_ids()
+        if not active:
+            raise ValidationAppError("Activate a website before refreshing content sources.")
+        return active[0]
+
     def require_assignment(self, source_id: int, website_id: int) -> None:
         source = self._source(source_id)
         if source.archived_at or not source.is_active:
             raise ConflictError("Activate the source before refreshing it.")
         if not self.repo.assigned(source_id, website_id):
-            raise ValidationAppError("The source is not assigned to this website.")
+            raise ValidationAppError("Activate the selected website before refreshing sources.")
 
     def list_items(self, source_id: int, limit: int = 100) -> list[SourceItemResponse]:
         self._source(source_id)

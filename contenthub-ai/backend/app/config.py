@@ -143,6 +143,8 @@ class Settings(BaseSettings):
     automation_max_playwright_jobs: int = Field(default=1, ge=1, le=4)
     automation_index_monitoring_days: int = Field(default=30, ge=1, le=365)
     automation_index_daily_limit: int = Field(default=200, ge=1, le=2000)
+    telegraph_auto_publish_poll_seconds: int = Field(default=30, ge=0, le=3600)
+    google_submission_scheduler_poll_seconds: int = Field(default=60, ge=0, le=3600)
 
     @field_validator("app_timezone")
     @classmethod

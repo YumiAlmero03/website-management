@@ -16,6 +16,7 @@ HISTORY_LIMIT = 30
 LEGACY_MANAGED_TASKS = {"scans", "ai", "publishing", "indexing", "indexing-scheduler"}
 TASKS = {
     "automation": ("Automation dispatcher", 1),
+    "google-submissions": ("Website Google submission schedule", 1440),
     "scans": ("Website scans", 5),
     "ai": ("Pending AI jobs", 5),
     "publishing": ("Scheduled publishing", 1),
@@ -32,6 +33,39 @@ class CronOutcome:
     def set(self, status: str, detail: str) -> None:
         self.status = status
         self.detail = detail
+
+
+def _prune_old_runs(directory: Path) -> None:
+    try:
+        latest_work_found = False
+        for index, (old, previous) in enumerate(_read_runs(directory)):
+            keep_work = not latest_work_found and previous.status != "skipped"
+            latest_work_found |= keep_work
+            if index >= HISTORY_LIMIT and not keep_work:
+                old.unlink(missing_ok=True)
+    except (OSError, ValueError) as exc:
+        logger.warning(
+            "Could not prune cron history for %s (%s)", directory.name, type(exc).__name__
+        )
+
+
+def record_completed_run(
+    settings: Settings,
+    task: str,
+    started_at: datetime,
+    outcome: CronOutcome,
+) -> None:
+    """Persist one already-completed cron run without running a wrapper callable."""
+    directory = settings.resolved_storage_root / "logs" / "cron-runs" / task
+    path = directory / f"{started_at.strftime('%Y%m%dT%H%M%S%f')}-{uuid4().hex}.json"
+    run = CronRun(
+        started_at=started_at,
+        finished_at=datetime.now(UTC),
+        status=outcome.status,
+        detail=outcome.detail,
+    )
+    _write_run(path, run)
+    _prune_old_runs(directory)
 
 
 def track_run(
@@ -58,15 +92,7 @@ def track_run(
         run.status = outcome.status
         run.detail = outcome.detail
         _write_run(path, run)
-        try:
-            latest_work_found = False
-            for index, (old, previous) in enumerate(_read_runs(directory)):
-                keep_work = not latest_work_found and previous.status != "skipped"
-                latest_work_found |= keep_work
-                if index >= HISTORY_LIMIT and not keep_work:
-                    old.unlink(missing_ok=True)
-        except (OSError, ValueError) as exc:
-            logger.warning("Could not prune cron history for %s (%s)", task, type(exc).__name__)
+        _prune_old_runs(directory)
 
 
 def _write_run(path: Path, run: CronRun) -> None:
@@ -99,6 +125,8 @@ def get_cron_status(
     *,
     scheduler_check: datetime | None,
     scheduler_running: bool,
+    submission_scheduler_check: datetime | None = None,
+    submission_scheduler_running: bool = False,
 ) -> CronStatus:
     now = datetime.now(UTC)
     tasks = []
@@ -142,11 +170,26 @@ def get_cron_status(
         scheduler_status = "running"
     elif scheduler_check and now - scheduler_check <= timedelta(seconds=90):
         scheduler_status = "active"
+
+    sub_poll = int(settings.google_submission_scheduler_poll_seconds)
+    sub_status = "inactive"
+    if sub_poll <= 0:
+        sub_status = "disabled"
+    elif submission_scheduler_running:
+        sub_status = "running"
+    elif submission_scheduler_check and now - submission_scheduler_check <= timedelta(
+        seconds=max(90, sub_poll * 2)
+    ):
+        sub_status = "active"
+
     return CronStatus(
         timezone=settings.app_timezone,
         indexing_time=f"{settings.indexing_daily_run_hour:02d}:{settings.indexing_daily_run_minute:02d}",
         scheduler_status=scheduler_status,
         scheduler_last_checked_at=scheduler_check,
+        google_submission_scheduler_status=sub_status,
+        google_submission_scheduler_last_checked_at=submission_scheduler_check,
+        google_submission_poll_seconds=sub_poll,
         checked_at=now,
         tasks=tasks,
     )

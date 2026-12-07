@@ -89,6 +89,7 @@ class KeywordApprovalRepositoryProtocol(Protocol):
         content_type: str | None = None,
         search: str | None = None,
         approved_only: bool = True,
+        exclude_backlink_excluded: bool = False,
     ) -> tuple[list[tuple[WebsiteContent, ContentKeyword, ContentApproval | None]], int]: ...
 
 
@@ -295,6 +296,7 @@ class SQLAlchemyKeywordApprovalRepository:
                 website_id=website_id,
                 website_content_id=website_content_id,
                 status=data.get("status", "pending_review"),
+                exclude_from_backlinks=bool(data.get("exclude_from_backlinks", False)),
                 classified_content_type=data.get("classified_content_type", "page"),
                 submitted_content_hash=data.get("submitted_content_hash"),
                 review_note=data.get("review_note"),
@@ -474,6 +476,7 @@ class SQLAlchemyKeywordApprovalRepository:
         content_type: str | None = None,
         search: str | None = None,
         approved_only: bool = True,
+        exclude_backlink_excluded: bool = False,
     ) -> tuple[list[tuple[WebsiteContent, ContentKeyword, ContentApproval | None]], int]:
         base = (
             select(WebsiteContent, ContentKeyword, ContentApproval)
@@ -485,6 +488,13 @@ class SQLAlchemyKeywordApprovalRepository:
             base = base.where(
                 ContentKeyword.approval_status == "approved",
                 ContentApproval.status == "approved",
+            )
+        if exclude_backlink_excluded:
+            base = base.where(
+                or_(
+                    ContentApproval.id.is_(None),
+                    ContentApproval.exclude_from_backlinks.is_(False),
+                )
             )
         if website_id is not None:
             base = base.where(WebsiteContent.website_id == website_id)

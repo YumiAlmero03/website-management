@@ -615,6 +615,7 @@ def get_scan_executor_service(
     dispatcher: Annotated[ScanDispatcher, Depends(get_scan_dispatcher)],
     ai_generation_service: Annotated[AiGenerationService, Depends(get_ai_generation_service)],
     approval_service: Annotated[ContentApprovalService, Depends(get_content_approval_service)],
+    indexing_service: Annotated[IndexingService, Depends(get_indexing_service)],
 ) -> ScanExecutorService:
     return ScanExecutorService(
         settings=settings,
@@ -630,6 +631,7 @@ def get_scan_executor_service(
         dispatcher=dispatcher,
         ai_generation_service=ai_generation_service,
         approval_service=approval_service,
+        indexing_service=indexing_service,
     )
 
 
@@ -702,6 +704,15 @@ def get_editorial_service(
     keyword_repo: Annotated[KeywordApprovalRepositoryProtocol, Depends(get_keyword_approval_repo)],
     editorial_repo: Annotated[EditorialRepositoryProtocol, Depends(get_editorial_repo)],
     fetcher: Annotated[SafeHttpFetcher, Depends(get_http_fetcher)],
+    ai_repo: Annotated[AiRepositoryProtocol, Depends(get_ai_repo)],
+    social_post_repo: Annotated[SocialPostRepositoryProtocol, Depends(get_social_post_repo)],
+    social_profile_repo: Annotated[
+        SocialProfileRepositoryProtocol, Depends(get_social_profile_repo)
+    ],
+    ai_generation_service: Annotated[AiGenerationService, Depends(get_ai_generation_service)],
+    article_publishing_service: Annotated[
+        ArticlePublishingService, Depends(get_article_publishing_service)
+    ],
 ) -> EditorialService:
     from app.services.mediums import MediumService
 
@@ -713,6 +724,11 @@ def get_editorial_service(
         editorial_repo=editorial_repo,
         fetcher=fetcher,
         medium_service=MediumService(db),
+        ai_repo=ai_repo,
+        social_post_repo=social_post_repo,
+        social_profile_repo=social_profile_repo,
+        ai_generation_service=ai_generation_service,
+        article_publishing_service=article_publishing_service,
     )
 
 

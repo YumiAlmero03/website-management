@@ -399,6 +399,9 @@ class ArticlePublishingProfile(TimestampMixin, Base):
     enabled: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("0")
     )
+    auto_publish_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("0")
+    )
     connection_status: Mapped[str] = mapped_column(
         String(24), nullable=False, default="not_tested", server_default="not_tested"
     )

@@ -79,6 +79,62 @@ class EditorialPlanGenerateRequest(BaseModel):
         return self
 
 
+class WeeklyPlanGenerateRequest(BaseModel):
+    starts_at: datetime
+    ends_at: datetime
+    website_id: int | None = Field(default=None, gt=0)
+
+    @model_validator(mode="after")
+    def validate_range(self) -> WeeklyPlanGenerateRequest:
+        if self.starts_at.utcoffset() is None or self.ends_at.utcoffset() is None:
+            raise ValueError("Plan dates must include a timezone.")
+        if self.ends_at <= self.starts_at:
+            raise ValueError("ends_at must be later than starts_at.")
+        return self
+
+
+class WeeklyPlanGenerateResponse(BaseModel):
+    starts_at: datetime
+    ends_at: datetime
+    websites_processed: int = 0
+    editorial_backlink_created: int = 0
+    editorial_random_created: int = 0
+    social_backlink_created: int = 0
+    social_random_created: int = 0
+    manual_backlink_created: int = 0
+    manual_random_created: int = 0
+    total_created: int = 0
+    skipped_reasons: list[str] = Field(default_factory=list)
+
+
+class TopicSuggestRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    post_type: Literal["backlink_post", "random_post", "all"] = "all"
+    medium_id: int | None = Field(default=None, gt=0)
+    count: int = Field(default=5, ge=1, le=10)
+    seed_hint: str | None = Field(default=None, max_length=240)
+
+
+class TopicSuggestionItem(BaseModel):
+    title: str
+    focus_keyphrase: str = ""
+    secondary_keywords: list[str] = Field(default_factory=list)
+    content_category: str | None = None
+    article_type: Literal["article", "content_update"] = "article"
+    target_url: str | None = None
+    post_type: MediumPostType = "backlink_post"
+    angle: str = ""
+    source: str = "localai"
+
+
+class TopicSuggestResponse(BaseModel):
+    items: list[TopicSuggestionItem] = Field(default_factory=list)
+    used_localai: bool = False
+    model_name: str | None = None
+    message: str | None = None
+
+
 class EditorialPlanResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -300,6 +356,7 @@ class ArticlePublishingProfileCreateRequest(BaseModel):
     credentials: dict[str, str] = Field(default_factory=dict)
     settings: dict[str, Any] = Field(default_factory=dict)
     enabled: bool = False
+    auto_publish_enabled: bool = False
 
 
 class ArticlePublishingProfileUpdateRequest(BaseModel):
@@ -310,6 +367,7 @@ class ArticlePublishingProfileUpdateRequest(BaseModel):
     credentials: dict[str, str] | None = None
     settings: dict[str, Any] | None = None
     enabled: bool | None = None
+    auto_publish_enabled: bool | None = None
 
 
 class ArticlePublishingProfileResponse(BaseModel):
@@ -326,6 +384,7 @@ class ArticlePublishingProfileResponse(BaseModel):
     has_credentials: bool
     settings_json: dict[str, Any]
     enabled: bool
+    auto_publish_enabled: bool = False
     connection_status: str
     last_verified_at: datetime | None
     created_at: datetime

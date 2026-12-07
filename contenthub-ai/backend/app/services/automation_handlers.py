@@ -24,13 +24,14 @@ from app.repositories.social_profile_repo import SQLAlchemySocialProfileReposito
 from app.repositories.website_repo import SQLAlchemyWebsiteRepository
 from app.schemas.ai import GenerateSocialRequest
 from app.schemas.keyword_approval import AiKeywordRefineRequest
-from app.schemas.medium import ManualTaskCreate
+from app.schemas.medium import ManualTaskCreate, MediumResponse
 from app.services.ai.exceptions import AiProviderNotConfiguredError
 from app.services.content.keyword_suggester import suggest_keywords_for_content
 from app.services.content_approval_service import ContentApprovalService
 from app.services.content_source import ContentSourceService
 from app.services.editorial.editorial_service import EditorialService
 from app.services.indexing_service import IndexingService
+from app.services.medium_scheduling import MANILA, calendar_period_window, publication_slot
 from app.services.mediums import MediumService
 from app.services.monitoring.health_service import HealthService
 from app.services.scanner.security import SafeHttpFetcher
@@ -79,6 +80,10 @@ HANDLER_CATALOG = {
         "Google index rechecks",
         "Inspect previously recorded indexing requests.",
     ),
+    "google_submit": HandlerDefinition(
+        "Google URL & sitemap submission",
+        "Submit unindexed URLs and sitemaps using the website's Search Console settings.",
+    ),
     "backlink": HandlerDefinition(
         "Backlink verification",
         "Inspect the actual published links and their website targets.",
@@ -111,8 +116,7 @@ HANDLER_CATALOG = {
     ),
     "article_generate": HandlerDefinition(
         "Article generation",
-        "Generate an approved topic's draft.",
-        _EDITORIAL_PENDING,
+        "Generate drafts for approved editorial topics with Gemini or LocalAI.",
     ),
     "article_seo": HandlerDefinition(
         "Article SEO checks",
@@ -121,8 +125,7 @@ HANDLER_CATALOG = {
     ),
     "article_publish": HandlerDefinition(
         "Scheduled article publishing",
-        "Publish an approved article.",
-        _EDITORIAL_PENDING,
+        "Publish due approved articles through connected CMS/Telegraph profiles.",
     ),
     "daily_report": HandlerDefinition(
         "Daily activity report",
@@ -212,6 +215,18 @@ class HandlerRegistry:
             None,
         )
 
+    def _article_ai_ready(self) -> bool:
+        for provider in self.ai_repo.list_providers():
+            if not provider.is_active or not provider.generation_enabled:
+                continue
+            if provider.provider_type == "localai":
+                return True
+            if provider.provider_type == "gemini" and (
+                provider.encrypted_api_key or self.settings.gemini_api_key.strip()
+            ):
+                return True
+        return False
+
     def readiness(self, kind: str, website_id: int) -> dict[str, Any]:
         handler = HANDLER_CATALOG.get(kind)
         if handler is None:
@@ -221,6 +236,22 @@ class HandlerRegistry:
         site = self.website_repo.get_by_id(website_id)
         if site is None or site.status != "active":
             return {"ready": False, "reason": "Select an active website."}
+        if kind == "article_generate" and not self._article_ai_ready():
+            return {
+                "ready": False,
+                "reason": "Test and enable an active Gemini or LocalAI provider.",
+            }
+        if kind == "article_publish":
+            profiles = [
+                profile
+                for profile in SQLAlchemyEditorialRepository(self.db).list_profiles(website_id)
+                if profile.enabled and profile.connection_status == "connected"
+            ]
+            if not profiles:
+                return {
+                    "ready": False,
+                    "reason": "Connect and enable a Telegraph or CMS publishing profile first.",
+                }
         if kind == "social_drafts":
             if not site.initial_scan_completed:
                 return {"ready": False, "reason": "Complete the initial website scan first."}
@@ -237,7 +268,7 @@ class HandlerRegistry:
                     "ready": False,
                     "reason": "Enable automatic generation on a social profile.",
                 }
-        if kind == "index_recheck" and not (
+        if kind in {"index_recheck", "google_submit"} and not (
             site.gsc_property_verified_at
             and (site.gsc_property_url or "").strip()
             and (
@@ -290,6 +321,12 @@ class HandlerRegistry:
                 return self._social(site, run_id)
             if kind == "index_recheck":
                 return self._index(site, run_id)
+            if kind == "google_submit":
+                return self._google_submit(site)
+            if kind == "article_generate":
+                return self._article_generate(site, run_id)
+            if kind == "article_publish":
+                return self._article_publish(site)
             if kind == "daily_report":
                 return self._report(site)
             if kind in _SOURCE_JOBS:
@@ -311,7 +348,7 @@ class HandlerRegistry:
             raise HandlerError("The service rejected an invalid or ineligible target.") from exc
         raise HandlerError("This handler is unavailable.")
 
-    def _medium_accounts(self, kind: str, website_id: int) -> list[Any]:
+    def _medium_accounts(self, kind: str, website_id: int) -> list[MediumResponse]:
         category = {
             "backlink_prepare": "editorial",
             "random_prepare": "editorial",
@@ -335,12 +372,13 @@ class HandlerRegistry:
                     mediums.posting_targets(account.id, website_id=site.id).model_dump(
                         mode="json",
                     )
-                    for account in accounts[:10]
+                    for account in accounts
                 ],
             )
         editorial_repo = SQLAlchemyEditorialRepository(self.db)
         succeeded = 0
         skipped = 0
+        prepared_total = 0
         now = datetime.now(UTC)
         fetcher = SafeHttpFetcher(settings=self.settings)
         try:
@@ -353,78 +391,138 @@ class HandlerRegistry:
                 fetcher=fetcher,
                 medium_service=mediums,
             )
-            for account in accounts[:10]:
+            for account in accounts:
+                post_type = "backlink_post" if kind == "backlink_prepare" else "random_post"
+                frequency = getattr(account, f"{post_type}_frequency")
+                if getattr(account, f"{post_type}_count") == 0:
+                    skipped += 1
+                    continue
+                start, following = calendar_period_window(
+                    now.astimezone(MANILA).date(),
+                    frequency or "weekly",
+                )
+                end = following - timedelta(seconds=1)
                 try:
                     if kind == "manual_task_creation":
-                        if not self._prepare_manual_task(
-                            account.id, site.id, now, editorial_repo, mediums
-                        ):
-                            skipped += 1
-                            continue
-                    else:
-                        post_type = "backlink_post" if kind == "backlink_prepare" else "random_post"
-                        editorial.generate_plan(
+                        prepared = self._prepare_manual_tasks(
+                            account,
                             site.id,
-                            plan_type="weekly",
-                            starts_at=now + timedelta(minutes=5),
-                            ends_at=now + timedelta(days=7),
-                            article_count=1,
+                            start,
+                            end,
+                            editorial,
+                            editorial_repo,
+                            mediums,
+                        )
+                    else:
+                        plan = editorial.generate_plan(
+                            site.id,
+                            plan_type=frequency if frequency in {"weekly", "monthly"} else "custom",
+                            starts_at=start.replace(tzinfo=UTC),
+                            ends_at=end.replace(tzinfo=UTC),
+                            article_count=None if frequency else 1,
                             user_id=None,
                             medium_id=account.id,
                             post_type=post_type,
                         )
+                        prepared = len(plan["topics"])
                 except (ConflictError, ValidationAppError):
                     self.db.rollback()
                     skipped += 1
                 else:
-                    succeeded += 1
+                    prepared_total += prepared
+                    succeeded += int(prepared > 0)
+                    skipped += int(prepared == 0)
         finally:
             fetcher.close()
         return _result(
-            f"Prepared {succeeded} items for administrator review or manual action.",
+            f"Prepared {prepared_total} items for administrator review or manual action.",
             processed=succeeded + skipped,
             succeeded=succeeded,
             skipped=skipped,
+            prepared=prepared_total,
         )
 
-    def _prepare_manual_task(
+    def _prepare_manual_tasks(
         self,
-        medium_id: int,
+        medium: MediumResponse,
         website_id: int,
-        now: datetime,
+        start: datetime,
+        end: datetime,
+        planner: EditorialService,
         editorial: SQLAlchemyEditorialRepository,
         mediums: MediumService,
-    ) -> bool:
-        sources = editorial.medium_sources(website_id, medium_id)
+    ) -> int:
+        slots = planner.medium_plan_slots(
+            medium,
+            "random_post",
+            start,
+            end,
+            limit=100 if medium.random_post_frequency else 1,
+        )
+        if not slots:
+            return 0
+        sources = {source.id: source for source in editorial.medium_sources(website_id, medium.id)}
         candidates = editorial.available_source_items(
-            [source.id for source in sources],
-            medium_id,
+            list(sources),
+            medium.id,
             utc_now_naive() - timedelta(days=7),
         )
-        for item in candidates[:10]:
-            key = f"manual:reference:{item.id}"
-            if mediums.repo.reservation_by_key(medium_id, key):
+        pending = iter(
+            item
+            for item in candidates
+            if not mediums.repo.reservation_by_key(medium.id, f"manual:reference:{item.id}")
+        )
+        occupied = set(planner.planned_medium_times(medium.id, "random_post", start, end))
+        preferred = planner.get_settings(website_id)["publication_times"]
+        prepared = 0
+        item = next(pending, None)
+        for day, offset in slots:
+            if item is None:
+                break
+            scheduled = publication_slot(
+                day,
+                offset,
+                max(start, utc_now_naive()),
+                end,
+                preferred,
+                allow_later_same_day=True,
+                occupied=occupied,
+            )
+            if scheduled is None:
                 continue
-            source = next(source for source in sources if source.id == item.source_id)
+            source = sources[item.source_id]
             instructions = [source.instructions or "Review the original source before posting."]
+            if medium.ai_instructions:
+                instructions.append(f"AI instructions: {medium.ai_instructions}")
             if account_instructions := (source.platform_instructions or {}).get(
-                mediums.get_medium(medium_id).platform_key,
+                medium.platform_key,
             ):
                 instructions.append(account_instructions)
-            mediums.create_manual_task(
-                medium_id,
-                ManualTaskCreate(
-                    website_id=website_id,
-                    post_type="random_post",
-                    scheduled_at=now + timedelta(minutes=15),
-                    idempotency_key=key,
-                    caption=f"Discussion: {item.title}\n\nSource: {item.source_url}",
-                    target_url=item.source_url,
-                    instructions="\n".join(instructions)[:8000],
-                ),
-            )
-            return True
-        return False
+            try:
+                mediums.create_manual_task(
+                    medium.id,
+                    ManualTaskCreate(
+                        website_id=website_id,
+                        post_type="random_post",
+                        scheduled_at=scheduled.replace(tzinfo=UTC),
+                        idempotency_key=f"manual:reference:{item.id}",
+                        caption=f"Discussion: {item.title}\n\nSource: {item.source_url}",
+                        target_url=item.source_url,
+                        instructions="\n".join(instructions)[:8000],
+                    ),
+                    allow_existing=False,
+                    planned_slot_offset=offset,
+                )
+            except ConflictError as exc:
+                if exc.code not in {"MEDIUM_POSTING_LIMIT", "MEDIUM_POSTING_SLOT_EXISTS"}:
+                    raise
+                if mediums.repo.reservation_by_key(medium.id, f"manual:reference:{item.id}"):
+                    item = next(pending, None)
+                continue
+            occupied.add(scheduled)
+            prepared += 1
+            item = next(pending, None)
+        return prepared
 
     def _approval_service(self) -> ContentApprovalService:
         return ContentApprovalService(
@@ -709,6 +807,176 @@ class HandlerRegistry:
             return result
         finally:
             service.fetcher.close()
+
+    def _google_submit(self, site: Website) -> dict[str, Any]:
+        service = IndexingService(
+            db=self.db,
+            settings=self.settings,
+            health_service=HealthService(settings=self.settings),
+        )
+        try:
+            result = service.submit_website_to_google(site.id, trigger="automation")
+            if result["status"] == "quota_exceeded":
+                raise HandlerError(
+                    result["message"],
+                    retryable=True,
+                    retry_after_seconds=3600,
+                )
+            if result["status"] == "failed":
+                raise HandlerError(result["message"])
+            return _result(
+                result["message"],
+                processed=result["urls_targeted"] + len(result["sitemap_urls"]),
+                succeeded=result["urls_submitted"] + result["sitemaps_submitted"],
+                skipped=result["urls_skipped"],
+                failed=result["urls_failed"] + result["sitemaps_failed"],
+                api_calls=None,
+            )
+        finally:
+            service.fetcher.close()
+
+    def _article_generate(self, site: Website, run_id: int) -> dict[str, Any]:
+        from app.cli import _build_ai_generation_service, _build_article_publishing_service
+        from app.services.ai.generation_service import AiGenerationService
+
+        editorial_repo = SQLAlchemyEditorialRepository(self.db)
+        fetcher = SafeHttpFetcher(settings=self.settings)
+        mediums = MediumService(self.db)
+        try:
+            ai_service = _build_ai_generation_service(self.db, self.settings)
+            pub_service = _build_article_publishing_service(self.db, self.settings)
+            editorial = EditorialService(
+                settings=self.settings,
+                website_repo=self.website_repo,
+                content_repo=SQLAlchemyContentRepository(self.db),
+                keyword_repo=self.review_repo,
+                editorial_repo=editorial_repo,
+                fetcher=fetcher,
+                medium_service=mediums,
+                ai_repo=self.ai_repo,
+                ai_generation_service=ai_service,
+                article_publishing_service=pub_service,
+            )
+            topics = editorial_repo.list_topics(site.id, status="approved", limit=20)
+            processed = 0
+            succeeded = 0
+            skipped = 0
+            failed = 0
+            for topic in topics:
+                article = editorial.create_article(site.id, topic.id, user_id=None)
+                if AiGenerationService._article_has_body(article):
+                    continue
+                processed += 1
+                profile = (
+                    editorial_repo.get_profile_for_medium(topic.medium_id)
+                    if getattr(topic, "medium_id", None)
+                    else None
+                )
+                auto_pub = bool(
+                    profile is not None
+                    and profile.platform == "telegraph"
+                    and profile.enabled
+                    and profile.connection_status == "connected"
+                    and getattr(profile, "auto_publish_enabled", False)
+                )
+                try:
+                    queued = ai_service.enqueue_article_generation(
+                        site.id,
+                        article.id,
+                        provider_id=None,
+                        user_id=None,
+                        ip_address=None,
+                        dispatch=False,
+                        trigger_type="automation",
+                        auto_approve=auto_pub,
+                        auto_publish_profile_id=profile.id if auto_pub and profile else None,
+                        scheduled_publish_at=topic.target_publish_at,
+                        allow_localai_fallback=True,
+                        automation_run_id=run_id,
+                    )
+                    done = ai_service.execute_job(
+                        queued.id,
+                        worker_id=f"automation:{run_id}",
+                        automation_run_id=run_id,
+                    )
+                except (ConflictError, ValidationAppError, AiProviderNotConfiguredError):
+                    skipped += 1
+                    continue
+                if done.status == "completed":
+                    succeeded += 1
+                elif done.status == "deferred":
+                    skipped += 1
+                else:
+                    failed += 1
+            return _result(
+                f"Generated {succeeded} editorial draft(s) for {site.name}.",
+                processed=processed,
+                succeeded=succeeded,
+                skipped=skipped,
+                failed=failed,
+                api_calls=succeeded,
+            )
+        finally:
+            fetcher.close()
+
+    def _article_publish(self, site: Website) -> dict[str, Any]:
+        from app.cli import _build_article_publishing_service
+
+        editorial_repo = SQLAlchemyEditorialRepository(self.db)
+        pub_service = _build_article_publishing_service(self.db, self.settings)
+        articles = editorial_repo.list_articles(site.id, limit=50)
+        queued_now = 0
+        for article in articles:
+            if article.status != "approved" or not (article.body_html or "").strip():
+                continue
+            topic = (
+                editorial_repo.get_topic(site.id, article.topic_id)
+                if getattr(article, "topic_id", None)
+                else None
+            )
+            medium_id = getattr(topic, "medium_id", None) if topic else None
+            if not medium_id:
+                continue
+            profile = editorial_repo.get_profile_for_medium(medium_id)
+            if (
+                profile is None
+                or profile.platform != "telegraph"
+                or not profile.enabled
+                or profile.connection_status != "connected"
+                or not bool(getattr(profile, "auto_publish_enabled", False))
+            ):
+                continue
+            if editorial_repo.has_active_publication_job(article.id, profile.id):
+                continue
+            if any(
+                row.profile_id == profile.id and row.status == "published"
+                for row in editorial_repo.list_publication_records(article.id)
+            ):
+                continue
+            scheduled_at = topic.target_publish_at or utc_now_naive()
+            with contextlib.suppress(ConflictError, ValidationAppError):
+                pub_service.enqueue_publication(
+                    site.id,
+                    article.id,
+                    profile.id,
+                    requested_status="publish",
+                    available_at=scheduled_at,
+                    dispatch=False,
+                )
+                queued_now += 1
+        jobs = pub_service.run_due_jobs(limit=10)
+        succeeded = sum(1 for job in jobs if job.status == "completed")
+        failed = sum(
+            1 for job in jobs if job.status in {"failed", "verification_required"}
+        )
+        return _result(
+            f"Published {succeeded} due article(s) for {site.name} ({queued_now} newly queued).",
+            processed=len(jobs),
+            succeeded=succeeded,
+            skipped=0,
+            failed=failed,
+            api_calls=len(jobs),
+        )
 
     def _report(self, site: Website) -> dict[str, Any]:
         from app.services.daily_activity import build_daily_activity

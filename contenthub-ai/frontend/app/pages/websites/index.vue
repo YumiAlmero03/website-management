@@ -261,7 +261,7 @@ async function triggerQuickScan(site: Website) {
     })
     toast.add({
       title: `Full Scan #${scan.id} queued`,
-      description: `Discovering & extracting URLs for ${site.name}.`,
+      description: `Discovering URLs, extracting content, and generating LocalAI keywords (excluding game pages) for ${site.name}.`,
       color: 'success',
     })
   }

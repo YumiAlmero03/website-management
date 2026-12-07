@@ -14,12 +14,14 @@ export interface ContentSourceInput {
   platform_instructions: Record<string, string>
   refresh_interval_minutes: number
   is_active: boolean
-  website_ids: number[]
-  medium_ids: number[]
+  website_ids?: number[]
+  medium_ids?: number[]
 }
 
 export interface ContentSource extends ContentSourceInput {
   id: number
+  website_ids: number[]
+  medium_ids: number[]
   archived_at: string | null
   last_checked_at: string | null
   last_success_at: string | null

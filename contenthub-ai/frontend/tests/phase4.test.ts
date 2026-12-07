@@ -15,7 +15,8 @@ describe('Phase 4 publishing navigation & utilities', () => {
     const byId = Object.fromEntries(SIDEBAR_MODULES.map((m) => [m.id, m]))
     expect(byId['connected-accounts']?.implemented).toBe(true)
     expect(byId['publishing-calendar']?.implemented).toBe(true)
-    expect(byId['editorial-planner']?.implemented).toBeFalsy()
+    expect(byId['keyword-research']?.implemented).toBe(true)
+    expect(byId['editorial-planner']?.implemented).toBe(true)
     expect(byId['seo-analytics']?.implemented).toBeFalsy()
   })
 

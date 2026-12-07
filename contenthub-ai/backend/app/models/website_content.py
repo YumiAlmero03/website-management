@@ -148,6 +148,9 @@ class WebsiteContent(TimestampMixin, Base):
     )
     google_index_verified_at: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)
     google_index_last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)
+    google_index_last_submitted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(), nullable=True
+    )
     google_index_coverage_state: Mapped[str | None] = mapped_column(String(100), nullable=True)
     google_index_verdict: Mapped[str | None] = mapped_column(String(100), nullable=True)
     google_index_inspection_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)

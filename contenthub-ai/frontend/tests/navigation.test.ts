@@ -11,6 +11,7 @@ describe('sidebar navigation catalog', () => {
       'Content Sources',
       'Content Approval',
       'Social Media',
+      'Keyword Research',
       'Editorial Planner',
       'Articles',
       'Publishing Calendar',

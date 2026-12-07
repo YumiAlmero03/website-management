@@ -1,25 +1,42 @@
+import hashlib
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import delete, select
+from sqlalchemy import delete, or_, select
 from sqlalchemy.orm import Session
 
+from app.core.exceptions import ConflictError
 from app.database import create_mysql_engine
+from app.models.ai_provider import AiProvider
 from app.models.base import utc_now_naive
-from app.models.content_source import ContentSource, ContentSourceItem, ContentSourceWebsite
+from app.models.content_approval import ContentApproval
+from app.models.content_keyword import ContentKeyword
+from app.models.content_source import ContentSource, ContentSourceItem
 from app.models.editorial import EditorialArticle, EditorialPlan, EditorialTopic
-from app.models.medium import Medium, MediumPlatform, MediumReservation
+from app.models.medium import Medium, MediumManualTask, MediumPlatform, MediumReservation
+from app.models.platform import Platform
+from app.models.publishing import PublishingLog, PublishingSchedule
+from app.models.social_post import SocialPost, SocialPostRevision
+from app.models.social_profile import SocialProfile
 from app.models.website import Website
+from app.models.website_content import WebsiteContent
 from app.repositories.content_repo import SQLAlchemyContentRepository
 from app.repositories.editorial_repo import SQLAlchemyEditorialRepository
 from app.repositories.keyword_approval_repo import SQLAlchemyKeywordApprovalRepository
 from app.repositories.website_repo import SQLAlchemyWebsiteRepository
 from app.schemas.medium import MediumCreate
+from app.services.ai.localai import (
+    LocalAiProvider,
+    LocalAiRandomTopicItem,
+    LocalAiTopicSuggestion,
+)
 from app.services.automation_handlers import HandlerRegistry
 from app.services.editorial.editorial_service import EditorialService
+from app.services.medium_scheduling import MANILA, calendar_period_window
 from app.services.mediums import MediumService
 from app.services.scanner.security import SafeHttpFetcher
+from app.services.seo.analysis import normalize_keyword
 from tests.test_mysql_live import _get_isolated_test_url
 
 
@@ -37,7 +54,6 @@ def test_random_automation_creates_a_source_topic_and_respects_medium_capacity()
         site = Website(name=label, brand_name=label, domain=f"{label}.example.test")
         db.add_all([site, source])
         db.flush()
-        db.add(ContentSourceWebsite(website_id=site.id, source_id=source.id))
         for index in range(2):
             db.add(
                 ContentSourceItem(
@@ -64,6 +80,7 @@ def test_random_automation_creates_a_source_topic_and_respects_medium_capacity()
             MediumCreate(
                 account_name=label,
                 platform_id=platform_id,
+                ai_instructions="Make it technical",
                 assigned_website_ids=[site.id],
                 random_posts_per_day=1,
                 random_posts_per_month=1,
@@ -81,6 +98,8 @@ def test_random_automation_creates_a_source_topic_and_respects_medium_capacity()
 
             repo = SQLAlchemyEditorialRepository(db)
             assert repo.topic_reference_is_current(topic)
+            dest = repo.destination_instructions(topic)
+            assert dest is not None and dest["medium_ai_instructions"] == "Make it technical"
             now = datetime.now(UTC)
             service = EditorialService(
                 settings=settings,
@@ -120,5 +139,378 @@ def test_random_automation_creates_a_source_topic_and_respects_medium_capacity()
             db.execute(delete(ContentSource).where(ContentSource.id == source.id))
             db.execute(delete(Medium).where(Medium.id == medium.id))
             db.execute(delete(Website).where(Website.id == site.id))
+            db.commit()
+    engine.dispose()
+
+
+@pytest.mark.mysql
+def test_unified_weekly_plan_generates_random_and_backlink_across_mediums(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings, url = _get_isolated_test_url()
+    engine = create_mysql_engine(settings=settings, url_override=url)
+    label = f"phase61-weekly-{uuid4().hex[:10]}"
+    website_id: int | None = None
+    medium_ids: list[int] = []
+    platform_ids: list[int] = []
+    ai_provider_id: int | None = None
+
+    def _fake_localai(self, **_kwargs):
+        return [
+            LocalAiRandomTopicItem(
+                title=f"AI Tip: Mastering {label}",
+                caption=f"Practical weekly insights for {label}.",
+                angle="Educational spotlight",
+            )
+        ]
+
+    def _fake_localai_topics(self, **_kwargs):
+        return [
+            LocalAiTopicSuggestion(
+                title=f"LocalAI Topic: Deep Dive {label}",
+                focus_keyphrase=f"deep dive {label}",
+                secondary_keywords=["architecture", "scaling"],
+                content_category="Engineering",
+                caption=f"LocalAI tailored summary for {label}.",
+                angle="Practical technical walkthrough",
+            )
+        ]
+
+    monkeypatch.setattr(LocalAiProvider, "generate_random_topics", _fake_localai)
+    monkeypatch.setattr(LocalAiProvider, "generate_topics", _fake_localai_topics)
+
+    with Session(engine, expire_on_commit=False) as db:
+        site = Website(
+            name=label,
+            brand_name=label,
+            domain=f"{label}.example.test",
+            status="active",
+            target_keywords=["cloud architecture", "fastapi guide"],
+        )
+        db.add(site)
+        db.flush()
+        website_id = site.id
+
+        page_url = f"https://{label}.example.test/guides/cloud"
+        page_text = "Cloud architecture guide for engineering teams " * 20
+        page_hash = hashlib.sha256(page_text.encode("utf-8")).hexdigest()[:64]
+        content = WebsiteContent(
+            website_id=site.id,
+            url=page_url,
+            canonical_url=page_url,
+            url_hash=hashlib.sha256(page_url.encode("utf-8")).hexdigest()[:64],
+            title="Cloud Architecture Guide",
+            content_type="article",
+            word_count=140,
+            extracted_content=page_text,
+            content_hash=page_hash,
+            extraction_status="extracted",
+        )
+        db.add(content)
+        db.flush()
+        db.add(
+            ContentApproval(
+                website_id=site.id,
+                website_content_id=content.id,
+                submitted_content_hash=page_hash,
+                status="approved",
+            )
+        )
+        db.add(
+            ContentKeyword(
+                website_id=site.id,
+                website_content_id=content.id,
+                focus_keyphrase="cloud architecture guide",
+                focus_keyphrase_norm=normalize_keyword("cloud architecture guide"),
+                secondary_keywords_json=["api design"],
+                anchor_text_variations_json=["cloud architecture guide"],
+                approval_status="approved",
+            )
+        )
+
+        provider = AiProvider(
+            name=f"localai-{label}",
+            provider_type="localai",
+            base_url="http://127.0.0.1:8081/v1",
+            selected_model="test-localai",
+            is_active=True,
+            generation_enabled=True,
+        )
+        db.add(provider)
+        db.flush()
+        ai_provider_id = provider.id
+
+        wp_plat = db.scalar(
+            select(MediumPlatform).where(
+                MediumPlatform.category == "editorial", MediumPlatform.key == "wordpress"
+            )
+        )
+        fb_plat = db.scalar(
+            select(MediumPlatform).where(
+                MediumPlatform.category == "social", MediumPlatform.key == "facebook"
+            )
+        )
+        quora_plat = db.scalar(
+            select(MediumPlatform).where(
+                MediumPlatform.category == "manual", MediumPlatform.key == "quora"
+            )
+        )
+        if wp_plat is None:
+            wp_plat = MediumPlatform(category="editorial", key="wordpress", name="WordPress")
+            db.add(wp_plat)
+            db.flush()
+            platform_ids.append(wp_plat.id)
+        if fb_plat is None:
+            fb_plat = MediumPlatform(category="social", key="facebook", name="Facebook")
+            db.add(fb_plat)
+            db.flush()
+            platform_ids.append(fb_plat.id)
+        if quora_plat is None:
+            quora_plat = MediumPlatform(category="manual", key="quora", name="Quora")
+            db.add(quora_plat)
+            db.flush()
+            platform_ids.append(quora_plat.id)
+
+        social_fb_plat = db.scalar(select(Platform).where(Platform.platform_key == "facebook"))
+        if social_fb_plat is not None:
+            db.add(
+                SocialProfile(
+                    website_id=site.id,
+                    platform_id=social_fb_plat.id,
+                    profile_name=f"FB {label}",
+                    publishing_method="manual",
+                    is_active=True,
+                    generation_enabled=True,
+                )
+            )
+        db.commit()
+
+        medium_service = MediumService(db)
+        ed_medium = medium_service.create_medium(
+            MediumCreate(
+                platform_id=wp_plat.id,
+                account_name=f"WP {label}",
+                ai_instructions="Technical breakdown",
+                backlink_post_count=1,
+                backlink_post_frequency="weekly",
+                random_post_count=2,
+                random_post_frequency="weekly",
+            )
+        )
+        soc_medium = medium_service.create_medium(
+            MediumCreate(
+                platform_id=fb_plat.id,
+                account_name=f"FB {label}",
+                ai_instructions="Short engaging post",
+                backlink_post_count=2,
+                backlink_post_frequency="weekly",
+                random_post_count=3,
+                random_post_frequency="weekly",
+            )
+        )
+        man_medium = medium_service.create_medium(
+            MediumCreate(
+                platform_id=quora_plat.id,
+                account_name=f"Quora {label}",
+                ai_instructions="Direct helpful answer",
+                backlink_post_count=0,
+                backlink_post_frequency="daily",
+                random_post_count=2,
+                random_post_frequency="weekly",
+            )
+        )
+        medium_ids.extend([ed_medium.id, soc_medium.id, man_medium.id])
+
+        fetcher = SafeHttpFetcher(settings=settings)
+        try:
+            service = EditorialService(
+                settings=settings,
+                website_repo=SQLAlchemyWebsiteRepository(db),
+                content_repo=SQLAlchemyContentRepository(db),
+                keyword_repo=SQLAlchemyKeywordApprovalRepository(db),
+                editorial_repo=SQLAlchemyEditorialRepository(db),
+                fetcher=fetcher,
+                medium_service=medium_service,
+            )
+            start, following = calendar_period_window(
+                datetime.now(MANILA).date() + timedelta(days=7),
+                "weekly",
+            )
+            starts_at = start.replace(tzinfo=UTC)
+            ends_at = following.replace(tzinfo=UTC) - timedelta(seconds=1)
+            result = service.generate_weekly_plan(
+                starts_at=starts_at,
+                ends_at=ends_at,
+                website_id=site.id,
+                user_id=None,
+            )
+            assert result["editorial_backlink_created"] >= 1
+            assert result["editorial_random_created"] >= 2
+            assert result["social_backlink_created"] >= 2
+            assert result["social_random_created"] >= 3
+            assert result["manual_backlink_created"] == 0
+            assert result["manual_random_created"] >= 2
+
+            topics = list(
+                db.scalars(
+                    select(EditorialTopic).where(
+                        EditorialTopic.website_id == site.id,
+                        EditorialTopic.medium_id == ed_medium.id,
+                    )
+                )
+            )
+            random_topics = [t for t in topics if t.post_type == "random_post"]
+            assert len(random_topics) == 2
+            assert any(f"AI Tip: Mastering {label}" in t.title for t in random_topics)
+            repo = SQLAlchemyEditorialRepository(db)
+            assert repo.topic_reference_is_current(random_topics[0])
+            approved_random = service.update_topic(
+                site.id, random_topics[0].id, {"status": "approved"}
+            )
+            article = service.create_article(site.id, approved_random.id, user_id=None)
+            assert article.id is not None
+
+            social_posts = list(
+                db.scalars(select(SocialPost).where(SocialPost.website_id == site.id))
+            )
+            social_random = [p for p in social_posts if p.website_content_id is None]
+            social_backlink = [p for p in social_posts if p.website_content_id == content.id]
+            assert len(social_random) >= 3
+            assert all(p.source_url is None for p in social_random)
+            assert sorted(
+                {
+                    post.scheduled_for.replace(tzinfo=UTC).astimezone(MANILA).weekday()
+                    for post in social_random
+                }
+            ) == [1, 3, 5]
+            assert len(social_backlink) >= 2
+            assert all(p.source_url == page_url for p in social_backlink)
+
+            manual_tasks = medium_service.list_manual_tasks(
+                medium_id=man_medium.id, website_id=site.id
+            )
+            assert len(manual_tasks) == 2
+            assert all(t.post_type == "random_post" and t.target_url is None for t in manual_tasks)
+
+            # Re-running the same week for only this site creates 0 duplicates across mediums
+            ed_res_before = len(medium_service.list_reservations(ed_medium.id, website_id=site.id))
+            soc_res_before = len(
+                medium_service.list_reservations(soc_medium.id, website_id=site.id)
+            )
+            man_res_before = len(
+                medium_service.list_reservations(man_medium.id, website_id=site.id)
+            )
+            service.generate_weekly_plan(
+                starts_at=starts_at,
+                ends_at=ends_at,
+                website_id=site.id,
+                user_id=None,
+            )
+            assert (
+                len(medium_service.list_reservations(ed_medium.id, website_id=site.id))
+                == ed_res_before
+            )
+            assert (
+                len(medium_service.list_reservations(soc_medium.id, website_id=site.id))
+                == soc_res_before
+            )
+            assert (
+                len(medium_service.list_reservations(man_medium.id, website_id=site.id))
+                == man_res_before
+            )
+
+            assert (
+                f"LocalAI Topic: Deep Dive {label}"
+                in {t.title for t in topics if t.post_type == "backlink_post"}
+            )
+            assert any(p.generation_model == "localai" for p in social_backlink)
+
+            suggested = service.suggest_topics(site.id, count=3, seed_hint="fastapi")
+            assert suggested["used_localai"] is True
+            assert suggested["model_name"] == "test-localai"
+            assert any("LocalAI Topic" in item["title"] for item in suggested["items"])
+
+            monkeypatch.setattr(LocalAiProvider, "generate_topics", lambda self, **_kw: [])
+            fallback_suggested = service.suggest_topics(site.id, count=3, seed_hint="fastapi")
+            assert fallback_suggested["used_localai"] is False
+            assert fallback_suggested["items"]
+            assert fallback_suggested["items"][0]["source"] == "context_fallback"
+
+            # Removing an unpublished topic deletes it (and its draft workspace) and frees its slot
+            deleted_topic_id = approved_random.id
+            service.delete_topic(site.id, deleted_topic_id)
+            assert repo.get_topic(site.id, deleted_topic_id) is None
+            assert (
+                len(medium_service.list_reservations(ed_medium.id, website_id=site.id))
+                == ed_res_before - 1
+            )
+            replanned = service.generate_weekly_plan(
+                starts_at=starts_at,
+                ends_at=ends_at,
+                website_id=site.id,
+                user_id=None,
+            )
+            assert replanned["editorial_random_created"] >= 1
+
+            # Published topics cannot be deleted
+            remaining_ed = db.scalar(
+                select(EditorialTopic).where(
+                    EditorialTopic.website_id == site.id,
+                    EditorialTopic.medium_id == ed_medium.id,
+                )
+            )
+            assert remaining_ed is not None
+            remaining_ed.status = "published"
+            db.commit()
+            with pytest.raises(ConflictError, match="Published editorial topics cannot be deleted"):
+                service.delete_topic(site.id, remaining_ed.id)
+        finally:
+            fetcher.close()
+            db.rollback()
+            if website_id is not None:
+                post_ids = list(
+                    db.scalars(select(SocialPost.id).where(SocialPost.website_id == website_id))
+                )
+                if post_ids:
+                    db.execute(
+                        delete(PublishingLog).where(PublishingLog.social_post_id.in_(post_ids))
+                    )
+                    db.execute(
+                        delete(PublishingSchedule).where(
+                            PublishingSchedule.social_post_id.in_(post_ids)
+                        )
+                    )
+                    db.execute(
+                        delete(SocialPostRevision).where(
+                            SocialPostRevision.social_post_id.in_(post_ids)
+                        )
+                    )
+                    db.execute(delete(SocialPost).where(SocialPost.id.in_(post_ids)))
+                db.execute(delete(SocialProfile).where(SocialProfile.website_id == website_id))
+                for model in (EditorialArticle, EditorialTopic, EditorialPlan):
+                    db.execute(delete(model).where(model.website_id == website_id))
+                db.execute(delete(ContentKeyword).where(ContentKeyword.website_id == website_id))
+                db.execute(delete(ContentApproval).where(ContentApproval.website_id == website_id))
+                db.execute(delete(WebsiteContent).where(WebsiteContent.website_id == website_id))
+            if website_id is not None or medium_ids:
+                cond = []
+                if website_id is not None:
+                    cond.append(MediumReservation.website_id == website_id)
+                if medium_ids:
+                    cond.append(MediumReservation.medium_id.in_(medium_ids))
+                res_ids = list(db.scalars(select(MediumReservation.id).where(or_(*cond))))
+                if res_ids:
+                    db.execute(
+                        delete(MediumManualTask).where(MediumManualTask.reservation_id.in_(res_ids))
+                    )
+                    db.execute(delete(MediumReservation).where(MediumReservation.id.in_(res_ids)))
+            if medium_ids:
+                db.execute(delete(Medium).where(Medium.id.in_(medium_ids)))
+            if ai_provider_id is not None:
+                db.execute(delete(AiProvider).where(AiProvider.id == ai_provider_id))
+            if platform_ids:
+                db.execute(delete(MediumPlatform).where(MediumPlatform.id.in_(platform_ids)))
+            if website_id is not None:
+                db.execute(delete(Website).where(Website.id == website_id))
             db.commit()
     engine.dispose()

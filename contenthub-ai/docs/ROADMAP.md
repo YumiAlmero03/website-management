@@ -83,6 +83,18 @@ separately from individual integration readiness.
 - Automated daily database backups with retention policy
 - Analytics module (distinguishing measured data from estimates/unavailable metrics) and Chart.js visualizations
 
+## Phase 6.1 — Medium Management and Content Sources
+
+- Centralized Editorial, Social, and Manual accounts with website assignments,
+  website-level allocations, and shared daily and monthly posting limits.
+- Editorial Planner destinations, approved backlink targets, random topics
+  based on cached source items, and manual posting tasks.
+- WordPress, Blogger, and Telegraph integration options using existing
+  credential storage and article approval. Existing Social integrations keep
+  their capabilities and account history.
+- Public source retrieval, sports schedule verification, and new disabled
+  Automation rules. Phase 5 dependencies remain deferred.
+
 ## Phase 7 — QA, Security and Deployment
 - Expanded automated, security, SSRF, and resource-pressure test suites
 - Production `deploy/` configs (`nginx.conf`, `supervisor.conf`, `ecosystem.config.cjs`)

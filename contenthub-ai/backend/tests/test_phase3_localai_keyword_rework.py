@@ -194,3 +194,368 @@ def test_localai_select_keywords_supports_reasoning_and_fenced_json(monkeypatch:
     assert "Fixed Odds vs Dynamic Odds" in result.raw_text
     assert out.focus_keyphrase == "Fixed Odds vs Dynamic Odds"
     assert out.secondary_keywords == ["Fixed odds explained"]
+
+
+def test_full_scan_generates_localai_keywords_one_by_one_excluding_game_pages(
+    auth_client: tuple[object, str],
+    app: object,
+    test_settings: object,
+    memory_repos: dict,
+    db_diagnostic_ok: object,
+    monkeypatch: object,
+) -> None:
+    import json
+
+    import httpx
+
+    from app.services.ai.localai import LocalAiProvider
+    from tests.test_phase3_keywords_approvals import _build_services_for_scan, _create_website
+
+    client, csrf = auth_client
+    headers = {"X-CSRF-Token": csrf}
+    site = _create_website(client, csrf, name="LocalAI Scan", domain="localaiscan.ph")
+
+    prov = client.post(
+        "/api/v1/ai/providers",
+        headers=headers,
+        json={
+            "name": "LocalAI Keyword Node",
+            "provider_type": "localai",
+            "base_url": "http://127.0.0.1:8081/v1",
+            "selected_model": "qwen3.8-9b-q4",
+            "is_active": True,
+            "generation_enabled": True,
+        },
+    )
+    assert prov.status_code == 201, prov.text
+
+    content_repo = memory_repos["contents"]
+    kw_repo = memory_repos["keyword_approvals"]
+
+    # Seed pre-existing approved, rejected, admin-locked, unapproved game_page, and unapproved blog
+    approved_post = content_repo.create(
+        {
+            "website_id": site["id"],
+            "content_type": "blog_post",
+            "classification_method": "path",
+            "title": "Approved Post",
+            "url": "https://localaiscan.ph/blog/approved-post",
+            "canonical_url": "https://localaiscan.ph/blog/approved-post",
+            "url_hash": "a" * 64,
+            "markdown_content": "# Approved Post\n\nAlready approved guide.",
+            "optimized_context": "Approved post text",
+            "keywords": ["approved guide"],
+            "discovery_sources": ["sitemap"],
+            "content_hash": "hash-approved",
+            "word_count": 5,
+            "extraction_status": "extracted",
+            "status": "extracted",
+        }
+    )
+    kw_repo.upsert_approval(
+        website_id=site["id"],
+        website_content_id=approved_post.id,
+        data={"status": "approved", "classified_content_type": "blog_post"},
+    )
+    kw_repo.upsert_keyword(
+        website_id=site["id"],
+        website_content_id=approved_post.id,
+        data={
+            "focus_keyphrase": "Approved Focus",
+            "secondary_keywords_json": ["Approved Alt"],
+            "anchor_text_variations_json": ["Approved Focus", "Approved Alt"],
+            "approval_status": "approved",
+            "suggestion_source": "manual",
+            "is_admin_locked": True,
+        },
+    )
+
+    locked_pending = content_repo.create(
+        {
+            "website_id": site["id"],
+            "content_type": "page",
+            "classification_method": "path",
+            "title": "Admin Locked Pending",
+            "url": "https://localaiscan.ph/locked-page",
+            "canonical_url": "https://localaiscan.ph/locked-page",
+            "url_hash": "b" * 64,
+            "markdown_content": "# Admin Locked Pending",
+            "optimized_context": "Locked page text",
+            "keywords": ["locked page"],
+            "discovery_sources": ["sitemap"],
+            "content_hash": "hash-locked",
+            "word_count": 4,
+            "extraction_status": "extracted",
+            "status": "extracted",
+        }
+    )
+    kw_repo.upsert_approval(
+        website_id=site["id"],
+        website_content_id=locked_pending.id,
+        data={"status": "pending_review", "classified_content_type": "page"},
+    )
+    kw_repo.upsert_keyword(
+        website_id=site["id"],
+        website_content_id=locked_pending.id,
+        data={
+            "focus_keyphrase": "Manual Locked Focus",
+            "secondary_keywords_json": ["Manual Locked Secondary"],
+            "anchor_text_variations_json": ["Manual Locked Focus", "Manual Locked Secondary"],
+            "approval_status": "pending_review",
+            "suggestion_source": "manual",
+            "is_admin_locked": True,
+        },
+    )
+
+    rejected_page = content_repo.create(
+        {
+            "website_id": site["id"],
+            "content_type": "page",
+            "classification_method": "path",
+            "title": "Rejected Promo",
+            "url": "https://localaiscan.ph/rejected-promo",
+            "canonical_url": "https://localaiscan.ph/rejected-promo",
+            "url_hash": "c" * 64,
+            "markdown_content": "# Rejected Promo",
+            "optimized_context": "Rejected text",
+            "keywords": ["rejected promo"],
+            "discovery_sources": ["sitemap"],
+            "content_hash": "hash-rejected",
+            "word_count": 3,
+            "extraction_status": "extracted",
+            "status": "extracted",
+        }
+    )
+    kw_repo.upsert_approval(
+        website_id=site["id"],
+        website_content_id=rejected_page.id,
+        data={"status": "rejected", "classified_content_type": "page"},
+    )
+
+    game_page = content_repo.create(
+        {
+            "website_id": site["id"],
+            "content_type": "game_page",
+            "classification_method": "path",
+            "title": "Gates of Olympus",
+            "url": "https://localaiscan.ph/game/gates-of-olympus",
+            "canonical_url": "https://localaiscan.ph/game/gates-of-olympus",
+            "url_hash": "d" * 64,
+            "h1_text": "Gates of Olympus",
+            "structured_data_json": {"provider": "Pragmatic Play"},
+            "markdown_content": "# Gates of Olympus",
+            "optimized_context": "Game page overview",
+            "keywords": ["gates of olympus"],
+            "discovery_sources": ["sitemap"],
+            "content_hash": "hash-game",
+            "word_count": 4,
+            "extraction_status": "extracted",
+            "status": "extracted",
+        }
+    )
+    kw_repo.upsert_approval(
+        website_id=site["id"],
+        website_content_id=game_page.id,
+        data={"status": "pending_review", "classified_content_type": "game_page"},
+    )
+    kw_repo.upsert_keyword(
+        website_id=site["id"],
+        website_content_id=game_page.id,
+        data={
+            "focus_keyphrase": "Gates of Olympus slots",
+            "secondary_keywords_json": ["Gates of Olympus provider"],
+            "anchor_text_variations_json": [
+                "Gates of Olympus slots",
+                "Gates of Olympus provider",
+            ],
+            "approval_status": "pending_review",
+            "suggestion_source": "template_generated",
+            "keyword_generation_method": "template",
+            "is_admin_locked": False,
+        },
+    )
+
+    home_page = content_repo.create(
+        {
+            "website_id": site["id"],
+            "content_type": "homepage",
+            "classification_method": "path",
+            "title": "LocalAI Scan Hub",
+            "url": "https://localaiscan.ph/",
+            "canonical_url": "https://localaiscan.ph/",
+            "url_hash": "e" * 64,
+            "h1_text": "Trusted Sports & Odds Portal",
+            "meta_description": "Live odds analysis and beginner sports betting guides.",
+            "markdown_content": "# Trusted Sports & Odds Portal\n\nMarket analysis.",
+            "optimized_context": "Homepage market analysis and guides.",
+            "keywords": ["sports portal"],
+            "discovery_sources": ["sitemap"],
+            "content_hash": "hash-home",
+            "word_count": 8,
+            "extraction_status": "extracted",
+            "status": "extracted",
+        }
+    )
+    broken_page = content_repo.create(
+        {
+            "website_id": site["id"],
+            "content_type": "page",
+            "classification_method": "path",
+            "title": "Payment FAQ Guide",
+            "url": "https://localaiscan.ph/payment-faq",
+            "canonical_url": "https://localaiscan.ph/payment-faq",
+            "url_hash": "f" * 64,
+            "h1_text": "Payment FAQ Guide",
+            "markdown_content": "# Payment FAQ Guide\n\nFast deposit methods.",
+            "optimized_context": "Deposit and withdrawal FAQ.",
+            "keywords": ["payment faq"],
+            "discovery_sources": ["sitemap"],
+            "content_hash": "hash-faq",
+            "word_count": 6,
+            "extraction_status": "extracted",
+            "status": "extracted",
+        }
+    )
+    blog_page = content_repo.create(
+        {
+            "website_id": site["id"],
+            "content_type": "blog_post",
+            "classification_method": "path",
+            "title": "Bankroll Management Essentials",
+            "url": "https://localaiscan.ph/blog/bankroll-management",
+            "canonical_url": "https://localaiscan.ph/blog/bankroll-management",
+            "url_hash": "1" * 64,
+            "h1_text": "Bankroll Management Essentials",
+            "markdown_content": "# Bankroll Management\n\nUnit sizing and stake control.",
+            "optimized_context": "Unit sizing and stake discipline.",
+            "keywords": ["bankroll management"],
+            "discovery_sources": ["sitemap"],
+            "content_hash": "hash-blog",
+            "word_count": 7,
+            "extraction_status": "extracted",
+            "status": "extracted",
+        }
+    )
+
+    prompts_seen: list[str] = []
+
+    def _fake_localai_post(
+        _self: object, base_url: str, method: str, path: str, **kwargs: object
+    ) -> httpx.Response:
+        assert method == "POST" and path == "/chat/completions"
+        messages = kwargs["json"]["messages"]  # type: ignore[index]
+        user_msg = messages[1]["content"]
+        prompts_seen.append(user_msg)
+        if "https://localaiscan.ph/payment-faq" in user_msg:
+            return httpx.Response(
+                200,
+                json={
+                    "model": "qwen3.8-9b-q4",
+                    "choices": [{"message": {"content": "NOT JSON"}}],
+                    "usage": {"prompt_tokens": 12, "completion_tokens": 3, "total_tokens": 15},
+                },
+            )
+        if "https://localaiscan.ph/blog/bankroll-management" in user_msg:
+            body = json.dumps({
+                "focus_keyphrase": "Sports Betting Bankroll Strategy",
+                "secondary_keywords": [
+                    "Unit sizing guide",
+                    "Bankroll management tips",
+                ],
+            })
+        else:
+            body = json.dumps({
+                "focus_keyphrase": "LocalAI Scan Sports Odds Hub",
+                "secondary_keywords": [
+                    "Live odds analysis",
+                    "Beginner sports betting guides",
+                ],
+            })
+        return httpx.Response(
+            200,
+            json={
+                "model": "qwen3.8-9b-q4",
+                "choices": [{"message": {"content": body}}],
+                "usage": {"prompt_tokens": 30, "completion_tokens": 20, "total_tokens": 50},
+            },
+        )
+
+    monkeypatch.setattr(LocalAiProvider, "_request", _fake_localai_post)
+
+    executor, _ = _build_services_for_scan(
+        app, test_settings, memory_repos, db_diagnostic_ok, routes={}
+    )
+    monkeypatch.setattr(executor, "_extract_pending_in_batches", lambda *_a, **_kw: False)
+
+    # Incremental scan must NOT trigger bulk LocalAI unapproved-keyword generation.
+    inc_scan = executor.enqueue_scan(
+        site["id"], scan_mode="incremental", trigger_type="manual", dispatch=False
+    )
+    executor._finalize_scan_log(
+        scan_id=inc_scan.id,
+        site=memory_repos["websites"].get_by_id(site["id"]),
+        scan_mode="incremental",
+        started_monotonic=0.0,
+        discovery_output=None,
+        paused_mid_run=False,
+    )
+    assert prompts_seen == []
+
+    # Full scan processes ONLY unapproved non-game pages sequentially one by one.
+    full_scan = executor.enqueue_scan(
+        site["id"], scan_mode="full", trigger_type="manual", dispatch=False
+    )
+    executor._finalize_scan_log(
+        scan_id=full_scan.id,
+        site=memory_repos["websites"].get_by_id(site["id"]),
+        scan_mode="full",
+        started_monotonic=0.0,
+        discovery_output=None,
+        paused_mid_run=False,
+    )
+
+    assert len(prompts_seen) == 3
+    joined_prompts = "\n---\n".join(prompts_seen)
+    assert "gates-of-olympus" not in joined_prompts
+    assert "approved-post" not in joined_prompts
+    assert "locked-page" not in joined_prompts
+    assert "rejected-promo" not in joined_prompts
+    # Each prompt must contain only its single page URL (one by one).
+    assert "https://localaiscan.ph/\n" in prompts_seen[0]
+    assert "bankroll-management" not in prompts_seen[0]
+    assert "payment-faq" in prompts_seen[1]
+    assert "bankroll-management" in prompts_seen[2]
+
+    home_kw = kw_repo.get_keyword_by_content_id(home_page.id)
+    assert home_kw is not None
+    assert home_kw.focus_keyphrase == "LocalAI Scan Sports Odds Hub"
+    assert home_kw.secondary_keywords_json == [
+        "Live odds analysis",
+        "Beginner sports betting guides",
+    ]
+    assert home_kw.suggestion_source == "localai_assisted"
+    assert home_kw.keyword_generation_method == "localai"
+    assert home_kw.is_admin_locked is False
+
+    blog_kw = kw_repo.get_keyword_by_content_id(blog_page.id)
+    assert blog_kw is not None
+    assert blog_kw.focus_keyphrase == "Sports Betting Bankroll Strategy"
+    assert blog_kw.secondary_keywords_json == [
+        "Unit sizing guide",
+        "Bankroll management tips",
+    ]
+    assert blog_kw.suggestion_source == "localai_assisted"
+    assert blog_kw.keyword_generation_method == "localai"
+
+    # Failed page falls back safely without halting subsequent pages.
+    broken_kw = kw_repo.get_keyword_by_content_id(broken_page.id)
+    assert broken_kw is not None
+    assert broken_kw.suggestion_source == "python_auto"
+
+    # Game page, approved, and admin-locked remain untouched.
+    game_kw = kw_repo.get_keyword_by_content_id(game_page.id)
+    assert game_kw is not None and game_kw.suggestion_source == "template_generated"
+    app_kw = kw_repo.get_keyword_by_content_id(approved_post.id)
+    assert app_kw is not None and app_kw.focus_keyphrase == "Approved Focus"
+    lock_kw = kw_repo.get_keyword_by_content_id(locked_pending.id)
+    assert lock_kw is not None and lock_kw.focus_keyphrase == "Manual Locked Focus"

@@ -1254,3 +1254,43 @@ actual domain and automation records. Before destructive maintenance, export
 the dedicated database from aaPanel and verify it by restoring it into an
 isolated database. The app's encryption key and private storage should be
 backed up with the existing procedure in [Deployment](DEPLOYMENT.md).
+
+## Phase 6.1 Mediums and content sources
+
+Revision `20261203_0014` extends `20261202_0013` in place. Each existing
+Social profile and article publishing profile is linked to a new medium and
+its original website. The migration leaves provider IDs, credential fields,
+existing relationship IDs, and publication records in their original tables.
+Article publication records with a known profile get a medium reference.
+The two following additive revisions, `20261203_0015` and `20261203_0016`,
+add weekly posting limits and optional medium AI instructions.
+
+Revision `20261203_0017` adds the four count and frequency fields for
+Medium accounts. It backfills single-period limits and keeps multi-period
+legacy caps available until reviewed. Website allocation fields retain their
+individual daily, weekly, and monthly caps. A
+transaction locks the account before counting and reserving slots. Each
+reservation is unique by account and idempotency key. Content source items
+and sports fixtures are unique by source and original identity. Dates are
+stored in UTC with reporting boundaries set to Asia/Manila.
+
+```mermaid
+erDiagram
+    MEDIUM_PLATFORMS ||--o{ MEDIUMS : classifies
+    MEDIUMS ||--o{ WEBSITE_MEDIUM_ASSIGNMENTS : shares
+    WEBSITES ||--o{ WEBSITE_MEDIUM_ASSIGNMENTS : receives
+    MEDIUMS ||--o{ MEDIUM_PUBLICATION_RESERVATIONS : limits
+    MEDIUM_PUBLICATION_RESERVATIONS ||--o| MEDIUM_MANUAL_TASKS : holds
+    MEDIUMS o|--o{ SOCIAL_PROFILES : associates
+    MEDIUMS o|--o| ARTICLE_PUBLISHING_PROFILES : configures
+    MEDIUMS o|--o{ EDITORIAL_TOPICS : targets
+    MEDIUM_PUBLICATION_RESERVATIONS o|--o| EDITORIAL_TOPICS : reserves
+    CONTENT_SOURCES ||--o{ CONTENT_SOURCE_WEBSITE_ASSIGNMENTS : scopes
+    CONTENT_SOURCES ||--o{ CONTENT_SOURCE_MEDIUM_ASSIGNMENTS : scopes
+    CONTENT_SOURCES ||--o{ CONTENT_SOURCE_ITEMS : caches
+    CONTENT_SOURCES ||--o{ SPORTS_SCHEDULE_ITEMS : observes
+    CONTENT_SOURCE_ITEMS o|--o{ EDITORIAL_TOPICS : supplies
+```
+
+Downgrading removes the centralized registry and source records. Back up and
+verify a restore before doing that on an environment with Phase 6.1 data.

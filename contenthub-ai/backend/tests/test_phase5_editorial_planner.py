@@ -61,6 +61,11 @@ class PlannerRepository:
             setattr(topic, key, value)
         return topic
 
+    def delete_topic(
+        self, topic: SimpleNamespace, *, article: SimpleNamespace | None = None
+    ) -> None:
+        self.topics = [item for item in self.topics if item.id != topic.id]
+
     def create_plan_with_topics(
         self, data: dict[str, Any], topics: list[dict[str, Any]]
     ) -> tuple[SimpleNamespace, list[SimpleNamespace]]:

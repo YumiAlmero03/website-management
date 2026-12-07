@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import contextlib
 import math
 import time
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from rapidfuzz import fuzz
@@ -47,9 +50,13 @@ from app.schemas.keyword_approval import (
     ReopenReviewRequest,
 )
 from app.services.ai.exceptions import AiError, AiProviderNotConfiguredError
-from app.services.ai.localai import LocalAiKeywordResponseError, LocalAiProvider
+from app.services.ai.localai import (
+    LocalAiKeywordOutput,
+    LocalAiKeywordResponseError,
+    LocalAiProvider,
+)
 from app.services.ai.prompt_log import encrypt_prompt_exchange, redact_ai_log_text
-from app.services.ai.provider import AiProviderClientProtocol
+from app.services.ai.provider import AiProviderClientProtocol, ProviderGenerationResult
 from app.services.ai.token_tracker import estimate_tokens_from_text, resolve_usage_fields
 from app.services.content.keyword_suggester import (
     build_synced_anchor_texts,
@@ -133,6 +140,7 @@ class KeywordReuseService:
         website_id: int,
         *,
         content_type: str | None = None,
+        exclude_backlink_excluded: bool = False,
         page: int = 1,
         page_size: int = 100,
     ) -> list[ApprovedKeywordMapEntryResponse]:
@@ -145,6 +153,7 @@ class KeywordReuseService:
             website_id=website_id,
             content_type=content_type,
             approved_only=True,
+            exclude_backlink_excluded=exclude_backlink_excluded,
         )
         sibling_pairs = self._load_website_keyword_pairs(website_id)
         entries: list[ApprovedKeywordMapEntryResponse] = []
@@ -171,6 +180,9 @@ class KeywordReuseService:
                         if isinstance(item, dict) and item.get("suggested_alt")
                     ],
                     approval_status=kw.approval_status,
+                    exclude_from_backlinks=bool(getattr(_approval, "exclude_from_backlinks", False))
+                    if _approval is not None
+                    else False,
                     keyword_version=kw.version,
                     last_reviewed_at=ensure_utc(kw.last_reviewed_at),
                     cannibalization_warnings=warnings,
@@ -191,6 +203,7 @@ class KeywordReuseService:
             page_size=100,
             website_id=website_id,
             approved_only=True,
+            exclude_backlink_excluded=True,
         )
         query_blob = " ".join(p.lower() for p in query_phrases if p)
         scored: list[tuple[float, dict[str, str]]] = []
@@ -225,6 +238,28 @@ class KeywordReuseService:
         self, website_id: int
     ) -> list[tuple[ContentKeyword, WebsiteContent]]:
         return self.repo.list_website_keyword_pairs(website_id)
+
+
+@dataclass(frozen=True)
+class _ResolvedLocalAiTarget:
+    provider_id: int | None
+    provider_name: str
+    base_url: str
+    api_key: str
+    model_name: str
+    temperature: float
+    max_output_tokens: int
+    timeout_seconds: int
+    max_retries: int
+
+
+_FULL_SCAN_KEYWORD_SYSTEM_PROMPT = (
+    "You are an SEO keyword strategist. Analyze the single webpage provided and generate SEO "
+    "keywords for ONLY this page. Preserve the page language and avoid duplicates. "
+    'Return JSON only matching {"focus_keyphrase": "...", "secondary_keywords": ["..."]}. '
+    "Rules: focus_keyphrase must be 1 concise primary keyphrase (2-6 words, max 120 chars). "
+    "secondary_keywords must contain 4-8 distinct related keyphrases excluding focus_keyphrase."
+)
 
 
 class ContentApprovalService:
@@ -599,6 +634,9 @@ class ContentApprovalService:
             first_discovered_at=ensure_utc(content.first_discovered_at),
             last_discovered_at=ensure_utc(content.last_discovered_at),
             status=eff_status,
+            exclude_from_backlinks=(
+                bool(getattr(approval, "exclude_from_backlinks", False)) if approval else False
+            ),
             classified_content_type=(
                 approval.classified_content_type if approval else content.content_type
             ),
@@ -846,14 +884,17 @@ class ContentApprovalService:
             changed_by=user_id,
         )
         if approval is not None:
+            app_updates: dict[str, Any] = {
+                "classified_content_type": content.content_type,
+                "reviewed_by": user_id,
+                "reviewed_at": now,
+            }
+            if payload.exclude_from_backlinks is not None:
+                app_updates["exclude_from_backlinks"] = payload.exclude_from_backlinks
             updated_app, _ = self.repo.upsert_approval(
                 website_id=content.website_id,
                 website_content_id=content.id,
-                data={
-                    "classified_content_type": content.content_type,
-                    "reviewed_by": user_id,
-                    "reviewed_at": now,
-                },
+                data=app_updates,
             )
             self.repo.record_approval_history(
                 content_approval_id=updated_app.id,
@@ -874,6 +915,65 @@ class ContentApprovalService:
             level="info",
             message=f"Updated keyword mapping for content #{content.id}: '{focus}'.",
             metadata={"content_id": content.id, "focus_keyphrase": focus},
+            ip_address=ip_address,
+        )
+        return self.get_approval_detail(content.id)
+
+    def set_backlink_exclusion(
+        self,
+        content_id: int,
+        *,
+        exclude_from_backlinks: bool,
+        user_id: int | None,
+        ip_address: str | None,
+    ) -> ContentApprovalDetailResponse:
+        content = self.content_repo.get_by_id(content_id)
+        if content is None:
+            raise NotFoundError(f"Content #{content_id} not found.")
+        approval, kw = self._ensure_records_for_content(content)
+        now = utc_now_naive()
+        fallback_status = (
+            "pending_review"
+            if content.extraction_status == "extracted"
+            else "awaiting_extraction"
+        )
+        saved_app, _ = self.repo.upsert_approval(
+            website_id=content.website_id,
+            website_content_id=content.id,
+            data={
+                "status": approval.status if approval is not None else fallback_status,
+                "classified_content_type": content.content_type,
+                "exclude_from_backlinks": bool(exclude_from_backlinks),
+                "reviewed_by": user_id,
+                "reviewed_at": now,
+            },
+        )
+        note = (
+            "Excluded from backlink generation (Editorial & Social Media)"
+            if exclude_from_backlinks
+            else "Included in backlink generation (Editorial & Social Media)"
+        )
+        self.repo.record_approval_history(
+            content_approval_id=saved_app.id,
+            from_status=saved_app.status,
+            to_status=saved_app.status,
+            content_type=content.content_type,
+            focus_keyphrase=kw.focus_keyphrase if kw is not None else None,
+            action="backlink_excluded" if exclude_from_backlinks else "backlink_included",
+            note=note,
+            acted_by=user_id,
+        )
+        self.activity_repo.create(
+            user_id=user_id,
+            actor_type="admin",
+            category="content",
+            action="content_approval.backlink_exclusion_updated",
+            level="info",
+            message=f"{note}: '{content.title[:70]}' (#{content.id}).",
+            metadata={
+                "content_id": content.id,
+                "exclude_from_backlinks": bool(exclude_from_backlinks),
+            },
             ip_address=ip_address,
         )
         return self.get_approval_detail(content.id)
@@ -993,19 +1093,22 @@ class ContentApprovalService:
             changed_by=user_id,
         )
 
+        approval_data: dict[str, Any] = {
+            "status": "approved",
+            "classified_content_type": content.content_type,
+            "submitted_content_hash": content.content_hash,
+            "review_note": payload.review_note,
+            "rejection_reason": None,
+            "reviewed_by": user_id,
+            "reviewed_at": now,
+            "approved_at": now,
+        }
+        if payload.exclude_from_backlinks is not None:
+            approval_data["exclude_from_backlinks"] = payload.exclude_from_backlinks
         saved_app, prev_status = self.repo.upsert_approval(
             website_id=site.id,
             website_content_id=content.id,
-            data={
-                "status": "approved",
-                "classified_content_type": content.content_type,
-                "submitted_content_hash": content.content_hash,
-                "review_note": payload.review_note,
-                "rejection_reason": None,
-                "reviewed_by": user_id,
-                "reviewed_at": now,
-                "approved_at": now,
-            },
+            data=approval_data,
         )
         self.repo.record_approval_history(
             content_approval_id=saved_app.id,
@@ -1031,6 +1134,7 @@ class ContentApprovalService:
                 and site.auto_generate
                 and site.initial_scan_completed
                 and not content.is_historical_baseline
+                and not getattr(saved_app, "exclude_from_backlinks", False)
                 and content.content_type == "blog_post"
                 and saved_app.status == "approved"
                 and saved_kw.approval_status == "approved"
@@ -1051,6 +1155,10 @@ class ContentApprovalService:
                         auto_note = "Content approved; no automatic social draft job needed."
                 except Exception as exc:  # pragma: no cover - defensive guard
                     auto_note = f"Content approved; auto-generation skipped ({exc})."
+            elif getattr(saved_app, "exclude_from_backlinks", False):
+                auto_note = (
+                    "Content approved (excluded from automatic social backlink generation)."
+                )
             elif content.is_historical_baseline:
                 auto_note = (
                     "Historical baseline content approved without automatic social generation."
@@ -1107,6 +1215,7 @@ class ContentApprovalService:
                 anchor_text_variations=ov.anchor_text_variations if ov else None,
                 image_alt_suggestions=ov.image_alt_suggestions if ov else None,
                 content_type=ov.content_type if ov else None,
+                exclude_from_backlinks=ov.exclude_from_backlinks if ov else None,
                 review_note=payload.review_note,
                 trigger_auto_generation=payload.trigger_auto_generation,
             )
@@ -1260,6 +1369,7 @@ class ContentApprovalService:
         content_type: str | None = None,
         search: str | None = None,
         approved_only: bool = True,
+        exclude_backlink_excluded: bool = False,
         page: int = 1,
         page_size: int = 25,
     ) -> KeywordMapListResponse:
@@ -1270,6 +1380,7 @@ class ContentApprovalService:
             content_type=content_type,
             search=search,
             approved_only=approved_only,
+            exclude_backlink_excluded=exclude_backlink_excluded,
         )
         site_cache: dict[int, Website | None] = {}
         sibling_cache: dict[int, list[tuple[ContentKeyword, WebsiteContent]]] = {}
@@ -1307,6 +1418,11 @@ class ContentApprovalService:
                         if isinstance(item, dict) and item.get("suggested_alt")
                     ],
                     approval_status=kw.approval_status,
+                    exclude_from_backlinks=(
+                        bool(getattr(_app, "exclude_from_backlinks", False))
+                        if _app is not None
+                        else False
+                    ),
                     keyword_version=kw.version,
                     last_reviewed_at=ensure_utc(kw.last_reviewed_at),
                     cannibalization_warnings=warnings,
@@ -1323,6 +1439,465 @@ class ContentApprovalService:
             total_cannibalization_conflicts=conflicts,
         )
 
+    def _resolve_localai_keyword_target(
+        self,
+        provider_id: int | None = None,
+        *,
+        require_configured: bool = True,
+        allow_settings_fallback: bool = False,
+    ) -> _ResolvedLocalAiTarget | None:
+        if self.ai_repo is None and not allow_settings_fallback:
+            if require_configured:
+                raise AiProviderNotConfiguredError("AI provider service is unavailable.")
+            return None
+
+        provider = None
+        if self.ai_repo is not None:
+            if provider_id is not None:
+                provider = self.ai_repo.get_provider_by_id(provider_id)
+                if provider is None or provider.provider_type != "localai":
+                    if require_configured:
+                        raise AiProviderNotConfiguredError(
+                            "No active LocalAI configuration found. "
+                            "Configure LocalAI under AI Management."
+                        )
+                    return None
+                if not provider.is_active or not provider.generation_enabled:
+                    if require_configured:
+                        raise AiProviderNotConfiguredError(
+                            "The LocalAI configuration is disabled."
+                        )
+                    return None
+            else:
+                localai_rows = [
+                    item
+                    for item in self.ai_repo.list_providers()
+                    if item.provider_type == "localai" and item.is_active
+                ]
+                if require_configured:
+                    provider = next(iter(localai_rows), None)
+                    if provider is None:
+                        raise AiProviderNotConfiguredError(
+                            "No active LocalAI configuration found. "
+                            "Configure LocalAI under AI Management."
+                        )
+                    if not provider.generation_enabled:
+                        raise AiProviderNotConfiguredError(
+                            "The LocalAI configuration is disabled."
+                        )
+                else:
+                    enabled = [item for item in localai_rows if item.generation_enabled]
+                    enabled.sort(key=lambda item: (0 if item.is_default else 1, item.id))
+                    provider = next(
+                        (item for item in enabled if (item.selected_model or "").strip()),
+                        None,
+                    )
+
+        if provider is not None:
+            from app.core.security import decrypt_secret
+
+            api_key = ""
+            if provider.encrypted_api_key:
+                api_key = decrypt_secret(
+                    provider.encrypted_api_key, self.settings.app_encryption_key
+                )
+            model_name = (
+                (provider.selected_model or "").strip()
+                or (getattr(self.settings, "localai_model", "") or "").strip()
+            )
+            if not model_name and not require_configured:
+                return None
+            return _ResolvedLocalAiTarget(
+                provider_id=provider.id,
+                provider_name=provider.name,
+                base_url=provider.base_url or self.settings.localai_base_url,
+                api_key=api_key,
+                model_name=model_name,
+                temperature=provider.default_temperature,
+                max_output_tokens=provider.max_output_tokens,
+                timeout_seconds=provider.request_timeout_seconds,
+                max_retries=provider.max_retry_attempts,
+            )
+
+        settings_model = (getattr(self.settings, "localai_model", "") or "").strip()
+        if (
+            allow_settings_fallback
+            and getattr(self.settings, "localai_enabled", False)
+            and settings_model
+        ):
+            return _ResolvedLocalAiTarget(
+                provider_id=None,
+                provider_name="LocalAI",
+                base_url=getattr(self.settings, "localai_base_url", "http://127.0.0.1:8081/v1"),
+                api_key=getattr(self.settings, "localai_api_key", "") or "",
+                model_name=settings_model,
+                temperature=float(getattr(self.settings, "localai_temperature", 0.1)),
+                max_output_tokens=int(getattr(self.settings, "localai_max_output_tokens", 512)),
+                timeout_seconds=int(getattr(self.settings, "localai_timeout_seconds", 60)),
+                max_retries=1,
+            )
+
+        if require_configured:
+            raise AiProviderNotConfiguredError(
+                "No active LocalAI configuration found. Configure LocalAI under AI Management."
+            )
+        return None
+
+    def _run_localai_keyword_selection(
+        self,
+        *,
+        target: _ResolvedLocalAiTarget,
+        site_id: int,
+        content_id: int,
+        sys_inst: str,
+        user_prompt: str,
+    ) -> tuple[
+        LocalAiKeywordOutput | None,
+        ProviderGenerationResult | None,
+        str | None,
+        str | None,
+    ]:
+        parsed: LocalAiKeywordOutput | None = None
+        exchange: ProviderGenerationResult | None = None
+        error_code: str | None = None
+        error_message: str | None = None
+        log_status = "succeeded"
+        started = time.monotonic()
+        try:
+            parsed, exchange = LocalAiProvider().select_keywords(
+                base_url=target.base_url or "http://127.0.0.1:8081/v1",
+                api_key=target.api_key,
+                model_name=target.model_name,
+                system_instruction=sys_inst,
+                user_prompt=user_prompt,
+                temperature=target.temperature,
+                max_output_tokens=target.max_output_tokens,
+                timeout_seconds=target.timeout_seconds,
+                max_retries=target.max_retries,
+            )
+        except Exception as exc:
+            if isinstance(exc, LocalAiKeywordResponseError):
+                exchange = exc.result
+            error_code = exc.code if isinstance(exc, AiError) else "LOCALAI_KEYWORD_FAILED"
+            error_message = (
+                str(exc) if isinstance(exc, AiError) else "Keyword refinement failed."
+            )
+            log_status = (
+                "invalid_response" if error_code == "LOCALAI_INVALID_RESPONSE" else "failed"
+            )
+
+        if self.ai_repo is not None and target.provider_id is not None:
+            self.ai_repo.create_log({
+                "ai_provider_id": target.provider_id,
+                "website_id": site_id,
+                "website_content_id": content_id,
+                "task_type": "keyword_refinement",
+                "model_name": exchange.model_name if exchange else target.model_name,
+                "context_mode": "optimized",
+                "cache_hit": False,
+                "status": log_status,
+                "latency_ms": (
+                    exchange.latency_ms if exchange else int((time.monotonic() - started) * 1000)
+                ),
+                "error_code": error_code,
+                "error_message": (
+                    redact_ai_log_text(error_message, target.api_key)[:500]
+                    if error_message
+                    else None
+                ),
+                **resolve_usage_fields(
+                    estimated_input_tokens=estimate_tokens_from_text(sys_inst + user_prompt),
+                    provider_result=exchange,
+                ),
+                "encrypted_prompt_exchange": encrypt_prompt_exchange(
+                    self.settings.app_encryption_key,
+                    system_instruction=sys_inst,
+                    user_prompt=user_prompt,
+                    response=(exchange.raw_text or None) if exchange else None,
+                    api_key=target.api_key,
+                ),
+            })
+        return parsed, exchange, error_code, error_message
+
+    def _build_full_scan_keyword_prompt(
+        self,
+        *,
+        content: WebsiteContent,
+        website: Website,
+        knowledge: Any | None,
+    ) -> tuple[str, str]:
+        page_link = (content.canonical_url or content.url or "").strip()
+        language = (content.language or website.primary_language or "en").strip()
+        brand = (website.brand_name or website.name or "").strip()
+        excerpt_raw = (
+            content.optimized_context
+            or content.extracted_content
+            or content.markdown_content
+            or ""
+        )
+        excerpt = " ".join(excerpt_raw.split())[:1000]
+        lines = [
+            f"Page URL: {page_link}",
+            f"Content Type: {content.content_type}",
+            f"Language: {language}",
+        ]
+        if brand:
+            lines.append(f"Website Brand: {brand}")
+        if knowledge and getattr(knowledge, "industry_niche", None):
+            lines.append(f"Website Niche: {knowledge.industry_niche}")
+        if content.title:
+            lines.append(f"Title: {content.title.strip()[:250]}")
+        if content.h1_text:
+            lines.append(f"H1: {content.h1_text.strip()[:250]}")
+        if content.meta_description:
+            lines.append(f"Meta Description: {content.meta_description.strip()[:350]}")
+        if excerpt:
+            lines.append(f"Excerpt: {excerpt}")
+        return _FULL_SCAN_KEYWORD_SYSTEM_PROMPT, "\n".join(lines)
+
+    def _full_scan_keyword_candidate_state(
+        self, content: WebsiteContent
+    ) -> tuple[str, ContentApproval | None, ContentKeyword | None]:
+        if (
+            content.is_excluded
+            or content.extraction_status != "extracted"
+            or content.status in {"excluded", "archived"}
+        ):
+            return "skip_ineligible", None, None
+        if content.content_type == "game_page":
+            return "skip_game_page", None, None
+        if content.content_type not in APPROVAL_ELIGIBLE_CONTENT_TYPES:
+            return "skip_ineligible", None, None
+        approval = self.repo.get_approval_by_content_id(content.id)
+        if approval is not None and approval.status in {"approved", "rejected"}:
+            return "skip_decided", approval, None
+        existing_kw = self.repo.get_keyword_by_content_id(content.id)
+        if existing_kw is not None and (
+            existing_kw.is_admin_locked or existing_kw.approval_status in {"approved", "rejected"}
+        ):
+            return "skip_locked", approval, existing_kw
+        return "eligible", approval, existing_kw
+
+    def generate_keywords_for_unapproved_after_full_scan(
+        self,
+        website_id: int,
+        *,
+        scan_id: int | None = None,
+        candidate_content_ids: list[int] | None = None,
+        on_progress: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """Generate LocalAI keywords sequentially for each unapproved non-game page on full scan."""
+        target = self._resolve_localai_keyword_target(
+            require_configured=False,
+            allow_settings_fallback=True,
+        )
+        if target is None:
+            return {
+                "processed": 0,
+                "succeeded": 0,
+                "failed": 0,
+                "skipped_game_pages": 0,
+                "reason": "No active LocalAI configuration found.",
+            }
+
+        site = self.website_repo.get_by_id(website_id)
+        if site is None:
+            return {
+                "processed": 0,
+                "succeeded": 0,
+                "failed": 0,
+                "skipped_game_pages": 0,
+                "reason": f"Website #{website_id} not found.",
+            }
+
+        all_contents = self.content_repo.list_for_website(website_id, limit=None)
+        if not all_contents:
+            return {
+                "processed": 0,
+                "succeeded": 0,
+                "failed": 0,
+                "skipped_game_pages": 0,
+                "reason": "No website content found.",
+            }
+
+        priority_order = {cid: idx for idx, cid in enumerate(candidate_content_ids or [])}
+        all_contents.sort(
+            key=lambda row: (
+                0 if row.id in priority_order else 1,
+                priority_order.get(row.id, row.id),
+            )
+        )
+
+        knowledge = self.ai_repo.get_knowledge_profile(site.id) if self.ai_repo else None
+        processed = 0
+        succeeded = 0
+        failed = 0
+        skipped_game_pages = 0
+
+        for content in all_contents:
+            state, approval, existing_kw = self._full_scan_keyword_candidate_state(content)
+            if state == "skip_game_page":
+                skipped_game_pages += 1
+                continue
+            if state != "eligible":
+                continue
+
+            processed += 1
+            eff_feat_url: str | None = None
+            eff_feat_alt: str | None = None
+            if content.featured_media_id is not None:
+                media = self.media_repo.get_by_id(content.featured_media_id)
+                if media is not None:
+                    eff_feat_url = media.source_url
+                    eff_feat_alt = media.alt_text
+
+            python_result = suggest_keywords_for_content(
+                content=content,
+                website=site,
+                knowledge=knowledge,
+                featured_image_url=eff_feat_url,
+                featured_image_alt=eff_feat_alt,
+            )
+            sys_inst, user_prompt = self._build_full_scan_keyword_prompt(
+                content=content,
+                website=site,
+                knowledge=knowledge,
+            )
+            parsed, exchange, error_code, _error_message = self._run_localai_keyword_selection(
+                target=target,
+                site_id=site.id,
+                content_id=content.id,
+                sys_inst=sys_inst,
+                user_prompt=user_prompt,
+            )
+
+            ai_focus = (
+                " ".join(str(parsed.focus_keyphrase or "").split()).strip()[:255]
+                if parsed is not None
+                else ""
+            )
+            focus = ai_focus if len(ai_focus) >= 2 else python_result.focus_keyphrase
+            ai_secondary = (
+                _clean_string_list(
+                    parsed.secondary_keywords,
+                    exclude_norm=normalize_keyphrase(focus),
+                    limit=12,
+                )
+                if parsed is not None
+                else []
+            )
+            has_usable_ai = parsed is not None and error_code is None and (
+                len(ai_focus) >= 2 or bool(ai_secondary)
+            )
+            if has_usable_ai:
+                secondary = ai_secondary or _clean_string_list(
+                    python_result.secondary_keywords,
+                    exclude_norm=normalize_keyphrase(focus),
+                    limit=12,
+                )
+                anchors = build_synced_anchor_texts(focus, secondary)
+                existing_alts = (
+                    list(existing_kw.image_alt_suggestions_json or []) if existing_kw else []
+                )
+                image_alts = existing_alts or list(python_result.image_alt_suggestions or [])
+                next_status = approval.status if approval is not None else "pending_review"
+                used_model = exchange.model_name if exchange else target.model_name
+                self.repo.upsert_keyword(
+                    website_id=site.id,
+                    website_content_id=content.id,
+                    data={
+                        "focus_keyphrase": focus,
+                        "secondary_keywords_json": secondary,
+                        "anchor_text_variations_json": anchors,
+                        "image_alt_suggestions_json": image_alts,
+                        "approval_status": next_status,
+                        "suggestion_source": "localai_assisted",
+                        "keyword_generation_method": "localai",
+                        "keyword_generation_status": "generated",
+                        "keyword_evidence_json": [
+                            {
+                                "source": "localai_full_scan",
+                                "url": (content.canonical_url or content.url or "")[:300],
+                                "model": used_model,
+                            }
+                        ],
+                        "keyword_scores_json": dict(python_result.keyword_scores or {}),
+                        "keyword_model": used_model,
+                        "keyword_input_hash": content.content_hash,
+                        "keyword_generated_at": utc_now_naive(),
+                        "is_admin_locked": False,
+                        "bump_version": existing_kw is not None,
+                    },
+                    create_revision=True,
+                    change_note=(
+                        f"Full scan #{scan_id} generated LocalAI keywords ({used_model})"
+                        if scan_id is not None
+                        else f"Full scan generated LocalAI keywords ({used_model})"
+                    ),
+                    changed_by=None,
+                )
+                if approval is None:
+                    saved_app, _ = self.repo.upsert_approval(
+                        website_id=site.id,
+                        website_content_id=content.id,
+                        data={
+                            "status": "pending_review",
+                            "classified_content_type": content.content_type,
+                            "submitted_content_hash": content.content_hash,
+                        },
+                    )
+                    self.repo.record_approval_history(
+                        content_approval_id=saved_app.id,
+                        from_status=None,
+                        to_status="pending_review",
+                        content_type=content.content_type,
+                        focus_keyphrase=focus,
+                        action="created",
+                        note="Extracted content queued with LocalAI keyword suggestions",
+                        acted_by=None,
+                    )
+                succeeded += 1
+            else:
+                failed += 1
+                if approval is None or existing_kw is None:
+                    self.sync_extracted_content(content=content, website=site)
+
+            if on_progress is not None:
+                with contextlib.suppress(Exception):
+                    on_progress()
+
+        if processed > 0 or skipped_game_pages > 0:
+            self.activity_repo.create(
+                user_id=None,
+                actor_type="scheduler",
+                category="scans",
+                action="scan.localai_keywords_generated",
+                level="warning" if failed > 0 and succeeded == 0 else "info",
+                message=(
+                    f"Full scan LocalAI keyword generation for '{site.name}': "
+                    f"{succeeded}/{processed} unapproved page(s) updated "
+                    f"(excluded {skipped_game_pages} game page(s), {failed} failed)."
+                ),
+                metadata={
+                    "scan_id": scan_id,
+                    "website_id": site.id,
+                    "processed": processed,
+                    "succeeded": succeeded,
+                    "failed": failed,
+                    "skipped_game_pages": skipped_game_pages,
+                    "model": target.model_name,
+                },
+                ip_address=None,
+            )
+
+        return {
+            "processed": processed,
+            "succeeded": succeeded,
+            "failed": failed,
+            "skipped_game_pages": skipped_game_pages,
+            "model": target.model_name,
+        }
+
     def suggest_keywords_with_ai(
         self,
         content_id: int,
@@ -1337,36 +1912,18 @@ class ContentApprovalService:
             raise NotFoundError(f"Content #{content_id} not found.")
         if content.extraction_status != "extracted":
             raise ValidationAppError("Extract content before requesting AI keyword suggestions.")
-        if self.ai_repo is None:
-            raise AiProviderNotConfiguredError("AI provider service is unavailable.")
 
-        provider = (
-            self.ai_repo.get_provider_by_id(payload.provider_id)
-            if payload.provider_id is not None
-            else next(
-                (
-                    item for item in self.ai_repo.list_providers()
-                    if item.provider_type == "localai" and item.is_active
-                ),
-                None,
-            )
+        target = self._resolve_localai_keyword_target(
+            payload.provider_id,
+            require_configured=True,
+            allow_settings_fallback=False,
         )
-        if provider is None or provider.provider_type != "localai":
-            raise AiProviderNotConfiguredError(
-                "No active LocalAI configuration found. Configure LocalAI under AI Management."
-            )
-        if not provider.is_active or not provider.generation_enabled:
-            raise AiProviderNotConfiguredError("The LocalAI configuration is disabled.")
-        from app.core.security import decrypt_secret
-
-        api_key = ""
-        if provider.encrypted_api_key:
-            api_key = decrypt_secret(provider.encrypted_api_key, self.settings.app_encryption_key)
+        assert target is not None
 
         site = self.website_repo.get_by_id(content.website_id)
         if site is None:
             raise NotFoundError(f"Website #{content.website_id} not found.")
-        knowledge = self.ai_repo.get_knowledge_profile(site.id)
+        knowledge = self.ai_repo.get_knowledge_profile(site.id) if self.ai_repo else None
         python_result = suggest_keywords_for_content(
             content=content, website=site, knowledge=knowledge
         )
@@ -1390,68 +1947,20 @@ class ContentApprovalService:
             )
             secondary = python_result.secondary_keywords
             suggestion_source = "python_only"
-            exchange = None
-            error_code = None
-            error_message = None
-            log_status = "succeeded"
-            started = time.monotonic()
-            try:
-                parsed, exchange = LocalAiProvider().select_keywords(
-                    base_url=provider.base_url or "http://127.0.0.1:8081/v1",
-                    api_key=api_key,
-                    model_name=provider.selected_model,
-                    system_instruction=sys_inst,
-                    user_prompt=user_prompt,
-                    temperature=provider.default_temperature,
-                    max_output_tokens=provider.max_output_tokens,
-                    timeout_seconds=provider.request_timeout_seconds,
-                    max_retries=provider.max_retry_attempts,
-                )
+            parsed, _exchange, error_code, _error_message = self._run_localai_keyword_selection(
+                target=target,
+                site_id=site.id,
+                content_id=content.id,
+                sys_inst=sys_inst,
+                user_prompt=user_prompt,
+            )
+            if parsed is not None and error_code is None:
                 secondary = _clean_string_list(
                     parsed.secondary_keywords,
                     exclude_norm=normalize_keyphrase(focus),
                     limit=12,
                 )
                 suggestion_source = "localai_assisted"
-            except Exception as exc:
-                if isinstance(exc, LocalAiKeywordResponseError):
-                    exchange = exc.result
-                error_code = exc.code if isinstance(exc, AiError) else "LOCALAI_KEYWORD_FAILED"
-                error_message = (
-                    str(exc) if isinstance(exc, AiError) else "Keyword refinement failed."
-                )
-                log_status = (
-                    "invalid_response" if error_code == "LOCALAI_INVALID_RESPONSE" else "failed"
-                )
-
-            self.ai_repo.create_log({
-                "ai_provider_id": provider.id,
-                "website_id": site.id,
-                "website_content_id": content.id,
-                "task_type": "keyword_refinement",
-                "model_name": exchange.model_name if exchange else provider.selected_model,
-                "context_mode": "optimized",
-                "cache_hit": False,
-                "status": log_status,
-                "latency_ms": (
-                    exchange.latency_ms if exchange else int((time.monotonic() - started) * 1000)
-                ),
-                "error_code": error_code,
-                "error_message": (
-                    redact_ai_log_text(error_message, api_key)[:500] if error_message else None
-                ),
-                **resolve_usage_fields(
-                    estimated_input_tokens=estimate_tokens_from_text(sys_inst + user_prompt),
-                    provider_result=exchange,
-                ),
-                "encrypted_prompt_exchange": encrypt_prompt_exchange(
-                    self.settings.app_encryption_key,
-                    system_instruction=sys_inst,
-                    user_prompt=user_prompt,
-                    response=(exchange.raw_text or None) if exchange else None,
-                    api_key=api_key,
-                ),
-            })
 
         existing_kw = self.repo.get_keyword_by_content_id(content.id)
         existing_alts = list(existing_kw.image_alt_suggestions_json or []) if existing_kw else []
@@ -1483,6 +1992,6 @@ class ContentApprovalService:
             anchor_text_variations=anchors,
             image_alt_suggestions=updated_alts,
             suggestion_source=suggestion_source,
-            provider_name=provider.name,
+            provider_name=target.provider_name,
             applied=payload.apply_immediately,
         )

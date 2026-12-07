@@ -810,3 +810,77 @@ def test_historical_baseline_approval_never_triggers_auto_generation_and_bulk_ap
         "/api/v1/contents", params={"website_id": site["id"], "tab": "game_pages"}
     ).json()
     assert gp_tab["meta"]["total_items"] == 1
+
+    # 8. Backlink exclusion toggle (CSRF-protected), Keyword Map filtering, and social rejection.
+    no_csrf_excl = client.patch(
+        f"/api/v1/content-approvals/{game_content.id}/backlink-exclusion",
+        json={"exclude_from_backlinks": True},
+    )
+    assert no_csrf_excl.status_code == 403
+
+    excl_on = client.patch(
+        f"/api/v1/content-approvals/{game_content.id}/backlink-exclusion",
+        headers={"X-CSRF-Token": csrf},
+        json={"exclude_from_backlinks": True},
+    )
+    assert excl_on.status_code == 200, excl_on.text
+    assert excl_on.json()["exclude_from_backlinks"] is True
+
+    queue_after_excl = client.get(
+        "/api/v1/content-approvals",
+        params={"website_id": site["id"], "status": "approved"},
+    )
+    assert queue_after_excl.status_code == 200
+    excl_row = next(
+        row for row in queue_after_excl.json()["items"] if row["content_id"] == game_content.id
+    )
+    assert excl_row["exclude_from_backlinks"] is True
+
+    kmap_all = client.get(
+        "/api/v1/content-approvals/keyword-map",
+        params={"website_id": site["id"], "approved_only": True},
+    )
+    assert kmap_all.status_code == 200
+    kmap_row = next(
+        row for row in kmap_all.json()["items"] if row["content_id"] == game_content.id
+    )
+    assert kmap_row["exclude_from_backlinks"] is True
+
+    kmap_filtered = client.get(
+        "/api/v1/content-approvals/keyword-map",
+        params={
+            "website_id": site["id"],
+            "approved_only": True,
+            "exclude_backlink_excluded": True,
+        },
+    )
+    assert kmap_filtered.status_code == 200
+    assert all(row["content_id"] != game_content.id for row in kmap_filtered.json()["items"])
+
+    blocked_social = client.post(
+        f"/api/v1/contents/{game_content.id}/generate-social",
+        headers={"X-CSRF-Token": csrf},
+        json={"trigger_type": "manual"},
+    )
+    assert blocked_social.status_code == 422, blocked_social.text
+    assert "excluded from backlink" in blocked_social.text.lower()
+
+    excl_off = client.patch(
+        f"/api/v1/content-approvals/{game_content.id}/backlink-exclusion",
+        headers={"X-CSRF-Token": csrf},
+        json={"exclude_from_backlinks": False},
+    )
+    assert excl_off.status_code == 200, excl_off.text
+    assert excl_off.json()["exclude_from_backlinks"] is False
+
+    kmap_restored = client.get(
+        "/api/v1/content-approvals/keyword-map",
+        params={
+            "website_id": site["id"],
+            "approved_only": True,
+            "exclude_backlink_excluded": True,
+        },
+    )
+    assert kmap_restored.status_code == 200
+    assert any(row["content_id"] == game_content.id for row in kmap_restored.json()["items"])
+

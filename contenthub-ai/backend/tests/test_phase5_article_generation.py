@@ -409,3 +409,98 @@ def test_legacy_tiptap_empty_paragraph_does_not_block_generation() -> None:
     queued = _enqueue(service)
 
     assert service.execute_job(queued.id).status == "completed"
+
+
+def test_localai_article_generation_and_gemini_fallback_with_backlink_anchor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    from app.services.ai.localai import LocalAiProvider
+
+    words = " ".join(["guide"] * 170)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/chat/completions")
+        body = {
+            "id": "cmpl-localai",
+            "model": "qwen3.5",
+            "usage": {"prompt_tokens": 100, "completion_tokens": 220, "total_tokens": 320},
+            "choices": [
+                {
+                    "message": {
+                        "content": (
+                            "<think>Drafting an informative breakdown.</think>\n"
+                            "```json\n"
+                            + json.dumps(
+                                {
+                                    "title": "LocalAI Telegraph Draft",
+                                    "seo_title": "LocalAI SEO",
+                                    "meta_description": "Helpful guide draft.",
+                                    "body_html": f"<h3>Guide</h3><p>{words}</p>",
+                                }
+                            )
+                            + "\n```"
+                        )
+                    }
+                }
+            ],
+        }
+        return httpx.Response(200, json=body)
+
+    def fake_request(self, base_url, method, path, **kw):
+        kw.pop("timeout_seconds", None)
+        return httpx.Client(transport=httpx.MockTransport(handler)).request(
+            method, f"{base_url.rstrip('/')}/v1{path}", **kw
+        )
+
+    monkeypatch.setattr(LocalAiProvider, "_request", fake_request)
+
+    service, repo, editorial_repo, provider_client = _service()
+    editorial_repo.topic.post_type = "backlink_post"
+    editorial_repo.topic.target_url = "https://example.test/target-guide"
+    localai = SimpleNamespace(
+        id=9,
+        name="LocalAI",
+        provider_type="localai",
+        base_url="http://127.0.0.1:8081",
+        is_active=True,
+        generation_enabled=True,
+        is_default=False,
+        last_test_status="connected",
+        selected_model="qwen3.5",
+        default_temperature=0.5,
+        max_output_tokens=2048,
+        request_timeout_seconds=60,
+        response_caching_enabled=False,
+        encrypted_api_key=None,
+    )
+    repo.list_providers = lambda: [localai, repo.provider]
+
+    def resolve_either(provider_id: int | None):
+        if provider_id == 9:
+            return localai, ""
+        return repo.provider, "test-secret"
+
+    service._resolve_provider_and_key = resolve_either
+    service.quota_manager.ensure_available = lambda *_args, **_kwargs: (_ for _ in ()).throw(
+        AiQuotaExhaustedError("Gemini free quota exhausted.")
+    )
+
+    queued = service.enqueue_article_generation(
+        7,
+        3,
+        provider_id=None,
+        user_id=11,
+        ip_address="127.0.0.1",
+        dispatch=False,
+        auto_approve=True,
+        allow_localai_fallback=True,
+    )
+    done = service.execute_job(queued.id)
+
+    assert done.status == "completed"
+    assert provider_client.calls == 0
+    assert editorial_repo.article.status == "approved"
+    assert "https://example.test/target-guide" in editorial_repo.article.body_html
+    assert done.result_summary["provider_type"] == "localai"

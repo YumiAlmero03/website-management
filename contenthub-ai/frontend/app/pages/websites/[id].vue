@@ -17,6 +17,7 @@ import {
 import type {
   ContentListItem,
   ContentListResponse,
+  GoogleSubmissionSummary,
   IndexingAccountTestResult,
   IndexingStatus,
   ScanItem,
@@ -93,6 +94,8 @@ const indexingStatus = ref<IndexingStatus>({
 const indexingStatusError = ref<string | null>(null)
 const testingGscAccount = ref(false)
 const gscAccountTestResult = ref<IndexingAccountTestResult | null>(null)
+const submittingToGoogle = ref(false)
+const googleSubmitResult = ref<GoogleSubmissionSummary | null>(null)
 let indexingPoll: ReturnType<typeof setInterval> | null = null
 
 const connectivityResult = ref<WebsiteConnectivity | null>(null)
@@ -144,6 +147,10 @@ const settingsForm = ref({
   llms_url: '',
   api_endpoint: '',
   gsc_property_url: '',
+  google_index_auto_submit: false,
+  google_index_submit_time: '11:00',
+  google_index_daily_limit: 200,
+  google_index_submit_sitemap: true,
   excluded_url_patterns_text: '',
   scan_interval_minutes: 1440,
   crawl_batch_size: 100,
@@ -197,6 +204,22 @@ const indexingButtonLabel = computed(() => {
   return 'Run Indexing'
 })
 
+function formatScheduleTime(hour: number, minute: number): string {
+  const safeHour = Math.max(0, Math.min(23, Math.trunc(hour || 0)))
+  const safeMinute = Math.max(0, Math.min(59, Math.trunc(minute || 0)))
+  return `${String(safeHour).padStart(2, '0')}:${String(safeMinute).padStart(2, '0')}`
+}
+
+function parseScheduleTime(value: string): { hour: number; minute: number } {
+  const [rawHour, rawMinute] = String(value || '11:00').split(':')
+  const hour = Number(rawHour)
+  const minute = Number(rawMinute)
+  return {
+    hour: Number.isInteger(hour) && hour >= 0 && hour <= 23 ? hour : 11,
+    minute: Number.isInteger(minute) && minute >= 0 && minute <= 59 ? minute : 0,
+  }
+}
+
 function parseCsvOrLines(raw: string): string[] {
   return raw
     .split(/[\n,]/)
@@ -232,6 +255,13 @@ function syncSettingsForm(site: Website) {
     llms_url: site.llms_url || '',
     api_endpoint: site.api_endpoint || '',
     gsc_property_url: site.gsc_property_url || '',
+    google_index_auto_submit: Boolean(site.google_index_auto_submit),
+    google_index_submit_time: formatScheduleTime(
+      site.google_index_submit_hour ?? 11,
+      site.google_index_submit_minute ?? 0,
+    ),
+    google_index_daily_limit: site.google_index_daily_limit ?? 200,
+    google_index_submit_sitemap: site.google_index_submit_sitemap ?? true,
     excluded_url_patterns_text: site.excluded_url_patterns.join('\n'),
     scan_interval_minutes: site.scan_interval_minutes,
     crawl_batch_size: site.crawl_batch_size,
@@ -289,6 +319,37 @@ async function runIndexing() {
       description: extractErrorMessage(err, 'An indexing job could not be started.'),
       color: 'error',
     })
+  }
+}
+
+async function submitWebsiteToGoogle() {
+  submittingToGoogle.value = true
+  try {
+    const result = await request<GoogleSubmissionSummary>(
+      `/api/v1/indexing/websites/${websiteId.value}/submit`,
+      { method: 'POST' },
+    )
+    googleSubmitResult.value = result
+    if (website.value) {
+      website.value.google_index_last_submitted_at = result.ran_at
+      website.value.google_index_last_submit_summary = result
+    }
+    toast.add({
+      title: result.status === 'failed' ? 'Google submission failed' : 'Google submission complete',
+      description: result.message,
+      color: result.status === 'failed' ? 'error' : result.status === 'partial' ? 'warning' : 'success',
+    })
+    void refreshWebsiteContent()
+  }
+  catch (err) {
+    toast.add({
+      title: 'Could not submit to Google',
+      description: extractErrorMessage(err, 'Google URL and sitemap submission could not start.'),
+      color: 'error',
+    })
+  }
+  finally {
+    submittingToGoogle.value = false
   }
 }
 
@@ -374,6 +435,7 @@ function ensurePolling() {
           sectionStates.delete(section)
         }
         loadActiveSection()
+        void refreshIndexingStatus()
       }
     }
     catch {
@@ -527,7 +589,11 @@ async function triggerScan(scanMode: 'discover_only' | 'full' | 'incremental' | 
     ensurePolling()
     toast.add({
       title: `Scan #${created.id} queued (${scanMode.replace('_', ' ')})`,
-      description: 'Discovery and extraction progress updates automatically below.',
+      description: scanMode === 'full'
+        ? (indexingSetupVerified.value
+            ? 'Discovery, extraction, LocalAI keywords for unapproved pages (excluding game pages), and Google Index check run automatically.'
+            : 'Discovery, extraction, and LocalAI keywords for unapproved pages (excluding game pages) run automatically.')
+        : 'Discovery and extraction progress updates automatically below.',
       color: 'success',
     })
   }
@@ -822,6 +888,11 @@ async function saveWebsiteSettings() {
       llms_url: f.llms_url.trim() || null,
       api_endpoint: f.api_endpoint.trim() || null,
       gsc_property_url: f.gsc_property_url.trim() || null,
+      google_index_auto_submit: Boolean(f.google_index_auto_submit),
+      google_index_submit_hour: parseScheduleTime(f.google_index_submit_time).hour,
+      google_index_submit_minute: parseScheduleTime(f.google_index_submit_time).minute,
+      google_index_daily_limit: Math.max(1, Math.min(2000, Number(f.google_index_daily_limit) || 200)),
+      google_index_submit_sitemap: Boolean(f.google_index_submit_sitemap),
       excluded_url_patterns: parseCsvOrLines(f.excluded_url_patterns_text),
       scan_interval_minutes: Number(f.scan_interval_minutes) || 1440,
       crawl_batch_size: Number(f.crawl_batch_size) || 100,
@@ -883,6 +954,7 @@ watch(websiteId, () => {
     failed: 0,
   }
   website.value = null
+  googleSubmitResult.value = null
   contentTabFilter.value = 'all'
   keywordSearch.value = ''
   keywordBank.value = []
@@ -1347,6 +1419,9 @@ onUnmounted(() => {
                   </UBadge>
                   <p v-if="item.google_index_coverage_state" class="mt-1 text-[11px] text-slate-500">
                     {{ item.google_index_coverage_state }}
+                  </p>
+                  <p v-if="item.google_index_last_submitted_at" class="mt-0.5 text-[10px] text-slate-500">
+                    Submitted {{ formatDateTime(item.google_index_last_submitted_at) }}
                   </p>
                 </td>
                 <td class="px-4 py-2.5 font-mono text-[11px] text-slate-500">
@@ -1848,10 +1923,10 @@ onUnmounted(() => {
 
         <section class="space-y-4 rounded-lg border border-slate-200 p-4 dark:border-slate-700">
           <div>
-            <h3 class="text-sm font-semibold">Google Index Checker</h3>
+            <h3 class="text-sm font-semibold">Google Index Checker &amp; Daily Submission</h3>
             <p class="mt-1 text-slate-500">
-              Configure the authorized Search Console property and service account used to inspect this website's URLs.
-              The daily scheduler inspects up to 200 URLs across sites and prioritizes uninspected URLs. Credentials are encrypted before storage.
+              Configure the authorized Search Console property and service account used to inspect URLs (automatically after Full Scans and manually below) and run daily Google Indexing API + Search Console Sitemap submissions.
+              Credentials are encrypted before storage.
             </p>
           </div>
           <div class="flex flex-wrap items-center gap-3">
@@ -1865,6 +1940,17 @@ onUnmounted(() => {
               @click="runIndexing"
             >
               {{ indexingButtonLabel }}
+            </UButton>
+            <UButton
+              type="button"
+              color="neutral"
+              variant="outline"
+              size="sm"
+              :loading="submittingToGoogle"
+              :disabled="submittingToGoogle || indexingInProgress || !indexingSetupVerified"
+              @click="submitWebsiteToGoogle"
+            >
+              Submit to Google Now
             </UButton>
             <span
               v-if="indexingStatus.state === 'completed'"
@@ -1885,6 +1971,51 @@ onUnmounted(() => {
           >
             {{ indexingStatusError }}
           </p>
+          <div class="grid gap-4 rounded-md border border-slate-200/80 bg-slate-50/70 p-3 dark:border-slate-700/80 dark:bg-slate-800/40 sm:grid-cols-2 lg:grid-cols-4">
+            <label class="flex items-center gap-2 sm:col-span-2">
+              <USwitch v-model="settingsForm.google_index_auto_submit" />
+              <span class="font-medium">Enable Daily Auto-Submit Schedule</span>
+            </label>
+            <label class="flex items-center gap-2 sm:col-span-2">
+              <USwitch v-model="settingsForm.google_index_submit_sitemap" />
+              <span class="font-medium">Include Sitemap Submit (Search Console)</span>
+            </label>
+            <div>
+              <label class="mb-1 block font-medium">Daily Schedule Time (Asia/Manila)</label>
+              <UInput
+                v-model="settingsForm.google_index_submit_time"
+                type="time"
+                :disabled="!settingsForm.google_index_auto_submit"
+              />
+            </div>
+            <div>
+              <label class="mb-1 block font-medium">Daily URL Limit</label>
+              <UInput
+                v-model.number="settingsForm.google_index_daily_limit"
+                type="number"
+                :min="1"
+                :max="2000"
+                :disabled="!settingsForm.google_index_auto_submit"
+              />
+              <p class="mt-1 text-[11px] text-slate-500">
+                Max 2,000/day (Indexing API quota defaults to ~200/day).
+              </p>
+            </div>
+            <div class="sm:col-span-2 flex flex-col justify-center text-[11px] text-slate-500">
+              <p v-if="website.google_index_last_submitted_at">
+                Last daily submission: {{ formatDateTime(website.google_index_last_submitted_at) }}
+              </p>
+              <p v-else>
+                No Google submission has been recorded for this website yet.
+              </p>
+              <p
+                v-if="googleSubmitResult || website.google_index_last_submit_summary"
+                class="mt-1 text-slate-600 dark:text-slate-300"
+              >
+                {{ (googleSubmitResult || website.google_index_last_submit_summary)?.message }}
+              </p>
+            </div>
+          </div>
           <div class="max-w-2xl">
             <label class="mb-1 block font-medium">Search Console Property</label>
             <UInput

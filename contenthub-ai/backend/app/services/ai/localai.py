@@ -13,6 +13,113 @@ from app.services.ai.provider import (
     ProviderModelDescriptor,
     ProviderTestResult,
 )
+from app.services.ai.response_validator import GeneratedArticleOutput
+
+
+class LocalAiTopicSuggestion(BaseModel):
+    title: str = Field(default="", max_length=300)
+    focus_keyphrase: str = Field(default="", max_length=160)
+    secondary_keywords: list[str] = Field(default_factory=list, max_length=8)
+    content_category: str | None = Field(default=None, max_length=120)
+    caption: str = Field(default="", max_length=600)
+    angle: str = Field(default="", max_length=300)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        for key in ("title", "headline", "topic"):
+            val = out.get(key)
+            if isinstance(val, str) and val.strip():
+                out["title"] = val.strip()[:300]
+                break
+        for key in ("focus_keyphrase", "focus_keyword", "primary_keyword", "keyword"):
+            val = out.get(key)
+            if isinstance(val, str) and val.strip():
+                out["focus_keyphrase"] = val.strip()[:160]
+                break
+        if isinstance(out.get("secondary_keywords"), list):
+            out["secondary_keywords"] = [
+                str(item).strip()[:160]
+                for item in out["secondary_keywords"]
+                if str(item).strip()
+            ][:8]
+        for key in ("content_category", "category", "pillar"):
+            val = out.get(key)
+            if isinstance(val, str) and val.strip():
+                out["content_category"] = val.strip()[:120]
+                break
+        for key in ("caption", "summary", "post", "description"):
+            val = out.get(key)
+            if isinstance(val, str) and val.strip():
+                out["caption"] = val.strip()[:600]
+                break
+        for key in ("angle", "brief"):
+            val = out.get(key)
+            if isinstance(val, str) and val.strip():
+                out["angle"] = val.strip()[:300]
+                break
+        return out
+
+
+class LocalAiTopicSuggestionList(BaseModel):
+    topics: list[LocalAiTopicSuggestion] = Field(default_factory=list, max_length=30)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_items(cls, data: Any) -> Any:
+        if isinstance(data, list):
+            return {"topics": data}
+        if isinstance(data, dict):
+            for key in ("topics", "suggestions", "items", "posts", "ideas"):
+                val = data.get(key)
+                if isinstance(val, list):
+                    return {"topics": val}
+        return data
+
+
+class LocalAiRandomTopicItem(BaseModel):
+    title: str = Field(default="", max_length=240)
+    caption: str = Field(default="", max_length=600)
+    angle: str = Field(default="", max_length=240)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        for key in ("title", "headline", "topic"):
+            val = out.get(key)
+            if isinstance(val, str) and val.strip():
+                out["title"] = val.strip()[:240]
+                break
+        for key in ("caption", "summary", "post", "description"):
+            val = out.get(key)
+            if isinstance(val, str) and val.strip():
+                out["caption"] = val.strip()[:600]
+                break
+        if isinstance(out.get("angle"), str):
+            out["angle"] = out["angle"].strip()[:240]
+        return out
+
+
+class LocalAiRandomTopicList(BaseModel):
+    topics: list[LocalAiRandomTopicItem] = Field(default_factory=list, max_length=30)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_items(cls, data: Any) -> Any:
+        if isinstance(data, list):
+            return {"topics": data}
+        if isinstance(data, dict):
+            for key in ("topics", "items", "posts", "ideas"):
+                val = data.get(key)
+                if isinstance(val, list):
+                    return {"topics": val}
+        return data
 
 
 class LocalAiKeywordOutput(BaseModel):
@@ -62,20 +169,34 @@ def _extract_localai_json_text(message: dict[str, Any]) -> str:
     if not raw_text:
         return ""
     cleaned = re.sub(r"(?is)<think>.*?</think>", "", raw_text).strip()
+    cleaned = re.sub(r"(?is)<think>.*$", "", cleaned).strip()
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
         cleaned = re.sub(r"\s*```$", "", cleaned)
+    cleaned = cleaned.strip()
+    if cleaned and not cleaned.startswith(("{", "[")):
+        obj_start, obj_end = cleaned.find("{"), cleaned.rfind("}")
+        arr_start, arr_end = cleaned.find("["), cleaned.rfind("]")
+        if obj_start != -1 and obj_end > obj_start:
+            cleaned = cleaned[obj_start : obj_end + 1]
+        elif arr_start != -1 and arr_end > arr_start:
+            cleaned = cleaned[arr_start : arr_end + 1]
     return cleaned.strip()
 
 
 class LocalAiProvider:
-    """OpenAI-compatible HTTPX client restricted to LocalAI keyword assistance."""
+    """OpenAI-compatible HTTPX client restricted to LocalAI keyword and topic assistance."""
 
     def _request(self, base_url: str, method: str, path: str, **kwargs: Any) -> httpx.Response:
         root = normalize_localai_base_url(base_url)
         url = f"{root}/v1{path}"
         timeout = kwargs.pop("timeout_seconds", 60)
-        with httpx.Client(timeout=timeout, follow_redirects=False) as client:
+        client_timeout = (
+            timeout
+            if isinstance(timeout, httpx.Timeout)
+            else httpx.Timeout(timeout, connect=min(float(timeout), 3.0))
+        )
+        with httpx.Client(timeout=client_timeout, follow_redirects=False) as client:
             response = client.request(method, url, **kwargs)
             response.raise_for_status()
             return response
@@ -245,3 +366,213 @@ class LocalAiProvider:
             code="LOCALAI_UNAVAILABLE",
             status_code=503,
         ) from last_error
+
+    def _chat_json_with_result(
+        self,
+        *,
+        base_url: str,
+        api_key: str,
+        model_name: str,
+        system_instruction: str,
+        user_prompt: str,
+        temperature: float = 0.4,
+        max_output_tokens: int = 1024,
+        timeout_seconds: int = 30,
+    ) -> tuple[str, ProviderGenerationResult]:
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        payload = {
+            "model": model_name,
+            "messages": [
+                {"role": "system", "content": system_instruction},
+                {"role": "user", "content": user_prompt},
+            ],
+            "temperature": temperature,
+            "max_tokens": max_output_tokens,
+            "response_format": {"type": "json_object"},
+        }
+        started = time.monotonic()
+        try:
+            response = self._request(
+                base_url,
+                "POST",
+                "/chat/completions",
+                headers=headers,
+                json=payload,
+                timeout_seconds=timeout_seconds,
+            )
+            data = response.json()
+            message = data["choices"][0]["message"]
+            raw_json = _extract_localai_json_text(message)
+        except httpx.TimeoutException as exc:
+            raise AiTransientError(
+                "LocalAI request timed out.",
+                code="LOCALAI_UNAVAILABLE",
+                status_code=503,
+            ) from exc
+        except httpx.TransportError as exc:
+            raise AiTransientError(
+                "LocalAI is unreachable.",
+                code="LOCALAI_UNAVAILABLE",
+                status_code=503,
+            ) from exc
+        except httpx.HTTPStatusError as exc:
+            raise AiPermanentError(
+                f"LocalAI request failed with HTTP {exc.response.status_code}.",
+                code="LOCALAI_HTTP_ERROR",
+                status_code=502,
+            ) from exc
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
+            raise AiPermanentError(
+                "LocalAI returned an invalid response envelope.",
+                code="LOCALAI_INVALID_RESPONSE",
+                status_code=502,
+            ) from exc
+        usage = data.get("usage")
+        usage = usage if isinstance(usage, dict) else {}
+        input_tokens, output_tokens, total_tokens = (
+            value if type(value) is int and 0 <= value <= 2_147_483_647 else None
+            for value in (
+                usage.get(key) for key in ("prompt_tokens", "completion_tokens", "total_tokens")
+            )
+        )
+        raw_model = data.get("model")
+        used_model = raw_model.strip() if isinstance(raw_model, str) else ""
+        return raw_json, ProviderGenerationResult(
+            raw_text=raw_json,
+            model_name=(used_model or model_name)[:120],
+            latency_ms=int((time.monotonic() - started) * 1000),
+            measured_input_tokens=input_tokens,
+            measured_output_tokens=output_tokens,
+            total_measured_tokens=total_tokens,
+            raw_usage_available=any(
+                count is not None for count in (input_tokens, output_tokens, total_tokens)
+            ),
+        )
+
+    def _chat_json(
+        self,
+        *,
+        base_url: str,
+        api_key: str,
+        model_name: str,
+        system_instruction: str,
+        user_prompt: str,
+        temperature: float = 0.4,
+        max_output_tokens: int = 1024,
+        timeout_seconds: int = 30,
+    ) -> str:
+        raw, _ = self._chat_json_with_result(
+            base_url=base_url,
+            api_key=api_key,
+            model_name=model_name,
+            system_instruction=system_instruction,
+            user_prompt=user_prompt,
+            temperature=temperature,
+            max_output_tokens=max_output_tokens,
+            timeout_seconds=timeout_seconds,
+        )
+        return raw
+
+    def generate_article(
+        self,
+        *,
+        base_url: str,
+        api_key: str,
+        model_name: str,
+        system_instruction: str,
+        user_prompt: str,
+        temperature: float = 0.5,
+        max_output_tokens: int = 3072,
+        timeout_seconds: int = 120,
+    ) -> ProviderGenerationResult:
+        """Generate structured SEO/Telegraph article JSON via a LocalAI chat model."""
+        raw, result = self._chat_json_with_result(
+            base_url=base_url,
+            api_key=api_key,
+            model_name=model_name,
+            system_instruction=system_instruction,
+            user_prompt=user_prompt,
+            temperature=temperature,
+            max_output_tokens=max(2048, min(max_output_tokens, 4096)),
+            timeout_seconds=max(30, min(timeout_seconds, 180)),
+        )
+        if not raw:
+            raise AiPermanentError(
+                "LocalAI returned an empty article response.",
+                code="AI_RESPONSE_VALIDATION_ERROR",
+                status_code=502,
+            )
+        parsed = GeneratedArticleOutput.model_validate_json(raw)
+        return ProviderGenerationResult(
+            raw_text=parsed.model_dump_json(),
+            model_name=result.model_name,
+            latency_ms=result.latency_ms,
+            measured_input_tokens=result.measured_input_tokens,
+            measured_output_tokens=result.measured_output_tokens,
+            total_measured_tokens=result.total_measured_tokens,
+            raw_usage_available=result.raw_usage_available,
+        )
+
+    def generate_topics(
+        self,
+        *,
+        base_url: str,
+        api_key: str,
+        model_name: str,
+        system_instruction: str,
+        user_prompt: str,
+        temperature: float = 0.4,
+        max_output_tokens: int = 1024,
+        timeout_seconds: int = 30,
+    ) -> list[LocalAiTopicSuggestion]:
+        """Request structured editorial/social topic ideas from LocalAI cleanly."""
+        try:
+            raw = self._chat_json(
+                base_url=base_url,
+                api_key=api_key,
+                model_name=model_name,
+                system_instruction=system_instruction,
+                user_prompt=user_prompt,
+                temperature=temperature,
+                max_output_tokens=max_output_tokens,
+                timeout_seconds=timeout_seconds,
+            )
+            if not raw:
+                return []
+            parsed = LocalAiTopicSuggestionList.model_validate_json(raw)
+            return [item for item in parsed.topics if item.title or item.caption]
+        except Exception:
+            return []
+
+    def generate_random_topics(
+        self,
+        *,
+        base_url: str,
+        api_key: str,
+        model_name: str,
+        system_instruction: str,
+        user_prompt: str,
+        temperature: float = 0.4,
+        max_output_tokens: int = 768,
+        timeout_seconds: int = 30,
+    ) -> list[LocalAiRandomTopicItem]:
+        """Request non-backlink topic ideas from LocalAI; returns empty list if unreachable."""
+        try:
+            raw = self._chat_json(
+                base_url=base_url,
+                api_key=api_key,
+                model_name=model_name,
+                system_instruction=system_instruction,
+                user_prompt=user_prompt,
+                temperature=temperature,
+                max_output_tokens=max_output_tokens,
+                timeout_seconds=timeout_seconds,
+            )
+            if not raw:
+                return []
+            parsed = LocalAiRandomTopicList.model_validate_json(raw)
+            return [item for item in parsed.topics if item.title or item.caption]
+        except Exception:
+            return []

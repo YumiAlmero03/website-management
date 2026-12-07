@@ -6,8 +6,7 @@ import { sourceTypes, sourceUsageModes } from '~/utils/contentSources'
 
 const props = defineProps<{
   source: ContentSource | null
-  mediums: Medium[]
-  websites: { id: number; name: string }[]
+  mediums?: Medium[]
   saving: boolean
   error: string
 }>()
@@ -22,13 +21,11 @@ const instructions = ref('')
 const platformInstructions = ref<{ key: string; instructions: string }[]>([])
 const interval = ref('1440')
 const active = ref(true)
-const websiteIds = ref<number[]>([])
-const mediumIds = ref<number[]>([])
 const invalid = ref('')
 
 const platformOptions = computed(() => [...new Map([
   ['editorial', 'Editorial'],
-  ...props.mediums.map(medium => [medium.platform_key, medium.platform_name] as const),
+  ...(props.mediums ?? []).map(medium => [medium.platform_key, medium.platform_name] as const),
 ])])
 
 watch(() => [open.value, props.source] as const, ([visible, source]) => {
@@ -42,8 +39,6 @@ watch(() => [open.value, props.source] as const, ([visible, source]) => {
     .map(([key, instructions]) => ({ key, instructions }))
   interval.value = String(source?.refresh_interval_minutes ?? 1440)
   active.value = source?.is_active ?? true
-  websiteIds.value = [...(source?.website_ids ?? [])]
-  mediumIds.value = [...(source?.medium_ids ?? [])]
   invalid.value = ''
 })
 
@@ -90,8 +85,6 @@ function submit() {
     platform_instructions: perPlatform,
     refresh_interval_minutes: frequency,
     is_active: active.value,
-    website_ids: [...websiteIds.value],
-    medium_ids: [...mediumIds.value],
   })
 }
 
@@ -128,27 +121,6 @@ function addInstruction() {
             </label>
           </div>
         </fieldset>
-        <div class="grid gap-3 sm:grid-cols-2">
-          <fieldset class="space-y-2">
-            <legend class="text-sm font-medium">Assigned websites</legend>
-            <div class="grid max-h-32 gap-2 overflow-auto rounded-md border border-default p-2">
-              <label v-for="site in websites" :key="site.id" class="flex items-start gap-2 text-xs">
-                <input v-model="websiteIds" type="checkbox" :value="site.id" class="mt-0.5 accent-primary"> {{ site.name }}
-              </label>
-              <p v-if="!websites.length" class="text-xs text-muted">No websites registered.</p>
-            </div>
-          </fieldset>
-          <fieldset class="space-y-2">
-            <legend class="text-sm font-medium">Assigned mediums</legend>
-            <div class="grid max-h-32 gap-2 overflow-auto rounded-md border border-default p-2">
-              <label v-for="medium in mediums" :key="medium.id" class="flex items-start gap-2 text-xs">
-                <input v-model="mediumIds" type="checkbox" :value="medium.id" class="mt-0.5 accent-primary">
-                {{ medium.account_name }}
-              </label>
-              <p v-if="!mediums.length" class="text-xs text-muted">No mediums registered.</p>
-            </div>
-          </fieldset>
-        </div>
         <label class="block space-y-1 text-sm">
           <span>General instructions</span>
           <UTextarea v-model="instructions" :rows="3" maxlength="4000" placeholder="Use confirmed schedules to prepare discussion topics." class="w-full" />

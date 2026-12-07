@@ -203,6 +203,9 @@ class ContentService:
             google_index_status=row.google_index_status or "uninspected",
             google_index_verified_at=ensure_utc(row.google_index_verified_at),
             google_index_last_attempt_at=ensure_utc(row.google_index_last_attempt_at),
+            google_index_last_submitted_at=ensure_utc(
+                getattr(row, "google_index_last_submitted_at", None)
+            ),
             google_index_coverage_state=row.google_index_coverage_state,
             google_index_verdict=row.google_index_verdict,
         )

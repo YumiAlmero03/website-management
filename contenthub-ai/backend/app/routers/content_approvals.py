@@ -16,6 +16,7 @@ from app.schemas.keyword_approval import (
     ApproveContentRequest,
     ApproveContentResultResponse,
     ApprovedKeywordMapEntryResponse,
+    BacklinkExclusionRequest,
     BulkApproveRequest,
     BulkApproveResultResponse,
     ContentApprovalDetailResponse,
@@ -71,6 +72,7 @@ def list_keyword_map(
     content_type: str | None = Query(default=None, max_length=32),
     search: str | None = Query(default=None, max_length=200),
     approved_only: bool = Query(default=True),
+    exclude_backlink_excluded: bool = Query(default=False),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=25, ge=1, le=100),
 ) -> KeywordMapListResponse:
@@ -79,6 +81,7 @@ def list_keyword_map(
         content_type=content_type,
         search=search,
         approved_only=approved_only,
+        exclude_backlink_excluded=exclude_backlink_excluded,
         page=page,
         page_size=page_size,
     )
@@ -93,10 +96,12 @@ def get_website_approved_keywords(
     _admin: Annotated[AuthenticatedSession, Depends(require_admin)],
     service: Annotated[ContentApprovalService, Depends(get_content_approval_service)],
     content_type: str | None = Query(default=None, max_length=32),
+    exclude_backlink_excluded: bool = Query(default=False),
 ) -> list[ApprovedKeywordMapEntryResponse]:
     return service.reuse_service.get_approved_keyword_map(
         website_id,
         content_type=content_type,
+        exclude_backlink_excluded=exclude_backlink_excluded,
     )
 
 
@@ -134,6 +139,22 @@ def update_content_keywords(
     return service.update_keywords_inline(
         content_id,
         payload,
+        user_id=admin.user.id,
+        ip_address=extract_client_ip(request),
+    )
+
+
+@router.patch("/{content_id}/backlink-exclusion", response_model=ContentApprovalDetailResponse)
+def update_backlink_exclusion(
+    content_id: int,
+    payload: BacklinkExclusionRequest,
+    request: Request,
+    admin: Annotated[AuthenticatedSession, Depends(require_csrf)],
+    service: Annotated[ContentApprovalService, Depends(get_content_approval_service)],
+) -> ContentApprovalDetailResponse:
+    return service.set_backlink_exclusion(
+        content_id,
+        exclude_from_backlinks=payload.exclude_from_backlinks,
         user_id=admin.user.id,
         ip_address=extract_client_ip(request),
     )

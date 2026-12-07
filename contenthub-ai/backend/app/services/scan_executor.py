@@ -14,6 +14,7 @@ from urllib.parse import unquote, urlsplit
 if TYPE_CHECKING:
     from app.services.ai.generation_service import AiGenerationService
     from app.services.content_approval_service import ContentApprovalService
+    from app.services.indexing_service import IndexingService
 
 from app.config import BACKEND_ROOT, Settings
 from app.core.exceptions import ConflictError, NotFoundError, ValidationAppError
@@ -116,6 +117,7 @@ class ScanExecutorService:
         dispatcher: ScanDispatcher | None = None,
         ai_generation_service: AiGenerationService | None = None,
         approval_service: ContentApprovalService | None = None,
+        indexing_service: IndexingService | None = None,
     ) -> None:
         self.settings = settings
         self.website_repo = website_repo
@@ -130,6 +132,7 @@ class ScanExecutorService:
         self.dispatcher = dispatcher or default_subprocess_dispatcher
         self.ai_generation_service = ai_generation_service
         self.approval_service = approval_service
+        self.indexing_service = indexing_service
 
     def _to_scan_response(
         self, row: WebsiteScanLog, *, site_name: str | None = None
@@ -607,6 +610,7 @@ class ScanExecutorService:
                 started_monotonic=started_monotonic,
                 discovery_output=discovery_output,
                 paused_mid_run=paused_mid_run,
+                candidate_content_ids=sorted(new_content_ids),
             )
         finally:
             if hasattr(self.fetcher, "close"):
@@ -1380,6 +1384,7 @@ class ScanExecutorService:
         started_monotonic: float,
         discovery_output: AggregatedDiscoveryOutput | None,
         paused_mid_run: bool,
+        candidate_content_ids: list[int] | None = None,
     ) -> ScanLogResponse:
         now_naive = utc_now_naive()
         counts = self._sync_progress_counts(scan_id=scan_id, site_id=site.id)
@@ -1465,6 +1470,56 @@ class ScanExecutorService:
             },
             ip_address=None,
         )
+        if (
+            scan_mode == "full"
+            and not paused_mid_run
+            and final_status in {"completed", "partially_completed", "incomplete"}
+        ):
+            if self.approval_service is not None:
+                try:
+                    self.approval_service.generate_keywords_for_unapproved_after_full_scan(
+                        site.id,
+                        scan_id=scan_id,
+                        candidate_content_ids=candidate_content_ids,
+                        on_progress=lambda: self.scan_log_repo.update(
+                            scan_id, {"heartbeat_at": utc_now_naive()}
+                        ),
+                    )
+                except Exception as exc:  # pragma: no cover - defensive scan isolation guard
+                    self.activity_repo.create(
+                        user_id=None,
+                        actor_type="scheduler",
+                        category="scans",
+                        action="scan.localai_keywords_skipped",
+                        level="warning",
+                        message=(
+                            "Post-full-scan LocalAI keyword generation skipped for "
+                            f"'{site.name}': {str(exc)[:300]}"
+                        ),
+                        metadata={"scan_id": scan_id, "website_id": site.id},
+                        ip_address=None,
+                    )
+            if self.indexing_service is not None:
+                try:
+                    self.indexing_service.inspect_after_full_scan(
+                        site.id,
+                        scan_id=scan_id,
+                        candidate_content_ids=candidate_content_ids,
+                    )
+                except Exception as exc:  # pragma: no cover - defensive scan isolation guard
+                    self.activity_repo.create(
+                        user_id=None,
+                        actor_type="scheduler",
+                        category="indexing",
+                        action="scan.google_index_skipped",
+                        level="warning",
+                        message=(
+                            f"Post-full-scan Google Index check skipped for '{site.name}': "
+                            f"{str(exc)[:300]}"
+                        ),
+                        metadata={"scan_id": scan_id, "website_id": site.id},
+                        ip_address=None,
+                    )
         return self._to_scan_response(updated_scan, site_name=site.name)
 
     def _finalize_failed(

@@ -280,3 +280,36 @@ All routes require an administrator session. Mutations also require
 | POST | `/api/v1/indexing/websites/{id}/requests` | Record a pre-existing request using `content_id` and optional `requested_at` |
 
 See [Automation Engine](AUTOMATION_ENGINE.md) for eligibility and recovery.
+
+## Phase 6.1 medium and source endpoints
+
+All routes below use `/api/v1`, an administrator session, and the normal
+CSRF requirement for mutations.
+
+| Route | Methods and purpose |
+|---|---|
+| `/mediums` | `GET`, `POST` for filtered accounts and creation |
+| `/mediums/platforms` | `GET`, `POST` and `PATCH /{platform_id}` for categories and platform options |
+| `/mediums/{id}` | `GET`, `PATCH` and `POST /archive` for account management |
+| `/mediums/{id}/websites/{website_id}` | `PUT`, `DELETE` for assignment, `PUT /allocation` for website limits, and `POST /social-profile` for linking a legacy profile |
+| `/mediums/{id}/posting-targets` | `GET` for Philippine day and month totals, with optional `day` and `website_id` |
+| `/mediums/{id}/reservations` | `GET`, `POST` for shared posting capacity |
+| `/mediums/{id}/manual-tasks` | `GET`, `POST` for prepared posting tasks |
+| `/mediums/manual-tasks/{task_id}` | `PATCH` for editing and `POST /complete` or `/cancel` for outcomes |
+| `/content-sources` | `GET`, `POST` for registered sources |
+| `/content-sources/{id}` | `GET`, `PATCH` and `POST /archive`, `/restore`, or `/refresh` |
+| `/content-sources/{id}/items` | `GET` for cached evidence and `POST /manual` for a manual reference |
+| `/content-sources/{id}/sports` | `GET` for matches and `POST /manual` for verified fixtures |
+
+Editorial plan and topic creation accept `medium_id` and `post_type`.
+Topic creation accepts `target_content_id` for backlinks and `content_source_id`
+for random posts. Existing Editorial publishing profiles accept `medium_id`.
+Their provider-specific routes expose `GET /blogger-blogs` and
+`POST /telegraph-account` with `{"confirmed":true}`. Credentials stay encrypted.
+
+Medium account updates accept `backlink_post_count`,
+`backlink_post_frequency`, `random_post_count`, and `random_post_frequency`.
+Send both fields for each post type being changed. Counts are nonnegative
+integers, and frequencies are `daily`, `weekly`, or `monthly`. The account
+response marks ambiguous legacy settings with `backlink_post_limits_need_review`
+or `random_post_limits_need_review`. Omit the pair to preserve that type's limits.

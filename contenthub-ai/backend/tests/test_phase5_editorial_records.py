@@ -31,6 +31,11 @@ class _EditorialRepo:
         self.records: list[SimpleNamespace] = []
         self.saved_article_data: dict | None = None
 
+    def get_topic(self, website_id: int, topic_id: int) -> SimpleNamespace | None:
+        if website_id == self.article.website_id and topic_id == self.article.topic_id:
+            return SimpleNamespace(id=topic_id, medium_id=None)
+        return None
+
     def get_article(self, website_id: int, article_id: int, *, for_update: bool = False):
         return self.article if website_id == 7 and article_id == 3 else None
 

@@ -159,6 +159,7 @@ class SocialPostService:
             focus_keyphrase=kw.focus_keyphrase if kw else None,
             social_profile_id=row.social_profile_id,
             social_profile_name=profile.profile_name if profile else None,
+            medium_id=profile.medium_id if profile else None,
             publishing_method=profile.publishing_method if profile else None,
             platform_id=row.platform_id,
             platform_key=platform_key,
@@ -614,12 +615,31 @@ class SocialPostService:
         existing = self.repo.get_by_id(post_id)
         if existing is None:
             raise NotFoundError(f"Social draft #{post_id} not found.")
+        old_dedupe = existing.dedupe_key
+        profile = self.profile_repo.get_by_id(existing.social_profile_id)
         updated = self.repo.update_post(
             post_id,
             {"status": "archived", "publishing_status": "archived", "dedupe_key": None},
             create_revision=False,
         )
         assert updated is not None
+        db = getattr(self.repo, "db", None)
+        if (
+            db is not None
+            and profile is not None
+            and profile.medium_id is not None
+            and existing.publishing_status not in {"published", "manually_published"}
+        ):
+            from app.services.mediums import MediumService
+
+            medium_service = MediumService(db)
+            medium_service.cancel_reservations_for_prefix(
+                profile.medium_id, f"social:{existing.id}:"
+            )
+            if old_dedupe:
+                medium_service.cancel_reservations_for_prefix(
+                    profile.medium_id, f"weekly_social:{old_dedupe[:96]}"
+                )
         self.activity_repo.create(
             user_id=user_id,
             actor_type="admin",

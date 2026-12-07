@@ -1,5 +1,7 @@
 export type MediumCategory = 'editorial' | 'social' | 'manual'
 export type MediumPostType = 'backlink_post' | 'random_post'
+export type PostingPeriodUnit = 'day' | 'week' | 'month'
+export type PostingFrequency = 'daily' | 'weekly' | 'monthly'
 
 export interface MediumPlatform {
   id: number
@@ -11,21 +13,55 @@ export interface MediumPlatform {
 
 export interface MediumLimits {
   backlink_posts_per_day: number | null
+  backlink_posts_per_week: number | null
   backlink_posts_per_month: number | null
   random_posts_per_day: number | null
+  random_posts_per_week: number | null
   random_posts_per_month: number | null
 }
 
-export interface MediumInput extends MediumLimits {
+export interface MediumPostingLimitInput {
+  backlink_post_count?: number | null
+  backlink_post_frequency?: PostingFrequency | null
+  random_post_count?: number | null
+  random_post_frequency?: PostingFrequency | null
+}
+
+export interface MediumInput extends MediumPostingLimitInput {
   account_name: string
   platform_id: number
   profile_url: string | null
   notes: string
+  ai_instructions: string | null
   is_active: boolean
   assigned_website_ids: number[]
 }
 
-export interface Medium extends MediumInput {
+export interface TelegraphMediumConfig {
+  short_name?: string
+  author_name?: string
+  author_url?: string | null
+  access_token?: string | null
+  enabled?: boolean
+  auto_publish_enabled?: boolean
+}
+
+export interface TelegraphMediumStatus {
+  configured: boolean
+  profile_id: number | null
+  short_name: string | null
+  author_name: string | null
+  author_url: string | null
+  has_credentials: boolean
+  enabled: boolean
+  auto_publish_enabled: boolean
+  connection_status: string
+  last_verified_at: string | null
+}
+
+export interface Medium extends MediumInput, MediumLimits {
+  backlink_post_limits_need_review?: boolean
+  random_post_limits_need_review?: boolean
   id: number
   category: MediumCategory
   platform_key: string
@@ -42,6 +78,7 @@ export interface Medium extends MediumInput {
     platform: string
     is_active: boolean
   }[]
+  telegraph?: TelegraphMediumStatus | null
 }
 
 export interface MediumPostingPeriod {
@@ -58,8 +95,8 @@ export interface MediumPostingTargets {
   medium_id: number
   date: string
   timezone: string
-  backlink_post: { daily: MediumPostingPeriod; monthly: MediumPostingPeriod }
-  random_post: { daily: MediumPostingPeriod; monthly: MediumPostingPeriod }
+  backlink_post: { daily: MediumPostingPeriod; weekly: MediumPostingPeriod; monthly: MediumPostingPeriod }
+  random_post: { daily: MediumPostingPeriod; weekly: MediumPostingPeriod; monthly: MediumPostingPeriod }
 }
 
 export interface ManualPostingTaskInput {

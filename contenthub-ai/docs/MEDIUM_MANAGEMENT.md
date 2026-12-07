@@ -6,21 +6,26 @@ Facebook page, or Telegraph identity. Use **Manage platforms** to add a
 platform option. An added platform is available for organization and manual
 work. An unattended integration requires a supported adapter and verification.
 
-Assign one account to one or more websites. Use **Websites → Social Profiles**
-to select existing Social and Manual accounts. A linked legacy profile keeps
-its existing credentials and history. Manual destinations show a **Manual**
-tag and use the posting task workflow.
+Active accounts can be selected across active websites. Use **Websites →
+Social Profiles** to link a website's existing Social profile to a Medium.
+A linked legacy profile keeps its existing credentials and history. Manual
+destinations show a **Manual** tag and use the posting task workflow.
 
 ## Posting targets and limits
 
-For example, set an Editorial account to 1 backlink post per day, 20 per
-month, 1 random post per day, and 15 per month. Both the daily and monthly
-limits apply. An empty field leaves that time period unrestricted. Zero
-prevents reservations of that post type for that period. A lower website
-allocation can further constrain its share of a shared account.
+Set a count and choose **Daily**, **Weekly**, or **Monthly** for each post
+type. For example, set one backlink post daily and three random posts weekly.
+Zero disables the corresponding post type. Website allocations can further
+limit each website's share of the account.
 
-The counts use Philippine calendar days and months. Planned and reserved slots
-hold capacity. Failed and cancelled work release capacity. Published counts
+When an older account has more than one limit for a post type, **Review
+required** shows the saved limits. Those limits continue to apply until you
+choose a replacement. Editing the account's other fields keeps them in place.
+
+The planner spreads the weekly count from Monday through Sunday and the
+monthly count across the actual days of the month. Asia/Manila defines these
+boundaries. Planned and reserved slots hold capacity. Failed and cancelled
+work release capacity. Published counts
 use the recorded publication time. Manual email completion uses the slot and
 has a separate completed count when there is no public publication URL.
 

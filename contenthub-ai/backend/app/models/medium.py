@@ -49,11 +49,18 @@ class Medium(TimestampMixin, Base):
     account_name: Mapped[str] = mapped_column(String(150), nullable=False)
     profile_url: Mapped[str | None] = mapped_column(String(2048))
     notes: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    ai_instructions: Mapped[str | None] = mapped_column(Text, nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     is_archived: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    backlink_post_count: Mapped[int | None] = mapped_column(Integer)
+    backlink_post_frequency: Mapped[str | None] = mapped_column(String(8))
+    random_post_count: Mapped[int | None] = mapped_column(Integer)
+    random_post_frequency: Mapped[str | None] = mapped_column(String(8))
     backlink_posts_per_day: Mapped[int | None] = mapped_column(Integer)
+    backlink_posts_per_week: Mapped[int | None] = mapped_column(Integer)
     backlink_posts_per_month: Mapped[int | None] = mapped_column(Integer)
     random_posts_per_day: Mapped[int | None] = mapped_column(Integer)
+    random_posts_per_week: Mapped[int | None] = mapped_column(Integer)
     random_posts_per_month: Mapped[int | None] = mapped_column(Integer)
 
 
@@ -75,8 +82,10 @@ class WebsiteMediumAssignment(Base):
         primary_key=True,
     )
     backlink_posts_per_day: Mapped[int | None] = mapped_column(Integer)
+    backlink_posts_per_week: Mapped[int | None] = mapped_column(Integer)
     backlink_posts_per_month: Mapped[int | None] = mapped_column(Integer)
     random_posts_per_day: Mapped[int | None] = mapped_column(Integer)
+    random_posts_per_week: Mapped[int | None] = mapped_column(Integer)
     random_posts_per_month: Mapped[int | None] = mapped_column(Integer)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utc_now_naive)
 

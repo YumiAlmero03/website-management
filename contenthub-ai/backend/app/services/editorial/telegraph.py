@@ -37,6 +37,12 @@ _TAGS = frozenset(
     }
 )
 _HEADINGS = {"h1": "h3", "h2": "h3", "h5": "h4", "h6": "h4"}
+_INLINE_PARENT_TAGS = frozenset(
+    {
+        "p", "li", "blockquote", "aside", "figcaption",
+        "h3", "h4", "a", "b", "em", "i", "s", "strong", "u",
+    }
+)
 
 
 def page_content(html: str) -> str:
@@ -44,7 +50,18 @@ def page_content(html: str) -> str:
         if isinstance(element, Comment):
             return []
         if isinstance(element, NavigableString):
-            return [str(element)] if str(element).strip() else []
+            text = str(element)
+            if text.strip():
+                return [text]
+            if (
+                text
+                and isinstance(element.parent, Tag)
+                and element.parent.name in _INLINE_PARENT_TAGS
+                and element.previous_sibling is not None
+                and element.next_sibling is not None
+            ):
+                return [" "]
+            return []
         if not isinstance(element, Tag):
             return []
         children = [node for child in element.children for node in nodes(child)]

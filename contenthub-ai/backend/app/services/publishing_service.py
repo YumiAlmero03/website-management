@@ -14,6 +14,8 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from sqlalchemy.orm import Session
+
 from app.config import BACKEND_ROOT, Settings
 from app.core.exceptions import ConflictError, NotFoundError, ValidationAppError
 from app.core.logging import redact_text
@@ -61,6 +63,7 @@ from app.schemas.social_post import SocialPostResponse
 from app.services.ai.response_validator import measure_platform_character_count
 from app.services.content.media import MediaAssetProcessor, MediaValidationError
 from app.services.content.metadata import extract_html_metadata
+from app.services.mediums import MediumService
 from app.services.monitoring.health_service import HealthService
 from app.services.publishers.backlinks import publication_permalink
 from app.services.publishers.base import PublishMediaInput, PublishRequest
@@ -183,6 +186,109 @@ class PublishingService:
     def _compute_dedupe_key(self, post: SocialPost, revision_id: int | None) -> str:
         raw = f"{post.id}:{post.social_profile_id}:{revision_id or post.current_version}"
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def _medium_service(self) -> MediumService | None:
+        db = getattr(self.profile_repo, "db", None)
+        if not isinstance(db, Session):
+            return None
+        return MediumService(db)
+
+    @staticmethod
+    def _social_post_type(post: SocialPost) -> str:
+        if post.target_url_with_utm or post.source_url or post.website_content_id:
+            return "backlink_post"
+        return "random_post"
+
+    def _preflight_medium_reason(
+        self,
+        *,
+        post: SocialPost,
+        profile: SocialProfile | None,
+        platform: Platform | None,
+        external: bool,
+        when_utc: datetime | None = None,
+    ) -> str | None:
+        if profile is None:
+            return None
+        if reason := self.profile_repo.medium_block_reason(profile, external=external):
+            return reason
+        mediums = self._medium_service()
+        if mediums is None or platform is None:
+            return None
+        medium = mediums.resolve_social_medium(profile.medium_id)
+        if medium is None:
+            return None
+        check_at = when_utc or post.scheduled_for or utc_now_naive()
+        try:
+            mediums.check_quota(
+                medium.id,
+                post.website_id,
+                self._social_post_type(post),
+                check_at,
+                exclude_key_prefix=f"social:{post.id}:",
+            )
+        except (ConflictError, ValidationAppError) as exc:
+            return exc.message
+        return None
+
+    def _reserve_social_medium_slot(
+        self,
+        *,
+        post: SocialPost,
+        profile: SocialProfile | None,
+        platform: Platform | None,
+        scheduled_at: datetime,
+        planned: bool,
+        key_suffix: str,
+    ) -> int | None:
+        mediums = self._medium_service()
+        if mediums is None or profile is None or platform is None:
+            return None
+        medium = mediums.resolve_social_medium(profile.medium_id)
+        if medium is None:
+            return None
+        when_aware = ensure_utc(scheduled_at) or utc_now()
+        prefix = f"social:{post.id}:"
+        mediums.cancel_reservations_for_prefix(medium.id, prefix, commit=False)
+        reservation = mediums.reserve(
+            medium.id,
+            post.website_id,
+            self._social_post_type(post),
+            when_aware,
+            f"{prefix}{key_suffix}",
+            planned=planned,
+            commit=True,
+        )
+        return reservation.id
+
+    def _transition_social_medium_slot(
+        self,
+        *,
+        post: SocialPost,
+        profile: SocialProfile | None,
+        platform: Platform | None,
+        status: str,
+        published_url: str | None = None,
+        published_at: datetime | None = None,
+    ) -> None:
+        mediums = self._medium_service()
+        if mediums is None or profile is None or platform is None:
+            return
+        medium = mediums.resolve_social_medium(profile.medium_id)
+        if medium is None:
+            return
+        prefix = f"social:{post.id}:"
+        if status == "cancelled":
+            mediums.cancel_reservations_for_prefix(medium.id, prefix, commit=True)
+            return
+        mediums.transition_reservations_for_prefix(
+            medium.id,
+            prefix,
+            status,
+            published_url=published_url,
+            published_at=published_at,
+            commit=True,
+        )
 
     def _build_media_attachment_response(
         self,
@@ -546,11 +652,11 @@ class PublishingService:
             active_job=ctx["active_job"],
             daily_published_count=ctx["daily_count"],
             latest_profile_publication=ctx["latest_profile_pub"],
-            medium_block_reason=(
-                self.profile_repo.medium_block_reason(
-                    profile, external=profile.publishing_method == "api"
-                )
-                if profile else None
+            medium_block_reason=self._preflight_medium_reason(
+                post=post,
+                profile=profile,
+                platform=platform,
+                external=bool(profile and profile.publishing_method == "api"),
             ),
             confirm_paid_api=confirm_paid_api,
         )
@@ -655,8 +761,11 @@ class PublishingService:
             active_job=ctx["active_job"],
             daily_published_count=ctx["daily_count"],
             latest_profile_publication=ctx["latest_profile_pub"],
-            medium_block_reason=(
-                self.profile_repo.medium_block_reason(profile, external=True) if profile else None
+            medium_block_reason=self._preflight_medium_reason(
+                post=post,
+                profile=profile,
+                platform=platform,
+                external=True,
             ),
             target_method="api",
             confirm_paid_api=payload.confirm_paid_api,
@@ -677,6 +786,15 @@ class PublishingService:
         dedupe_key = self._compute_dedupe_key(post, approved_rev_id)
         idem_key = f"pub:{post.id}:{approved_rev_id or 0}:{uuid.uuid4().hex[:12]}"
         now = utc_now_naive()
+
+        self._reserve_social_medium_slot(
+            post=post,
+            profile=profile,
+            platform=platform,
+            scheduled_at=now,
+            planned=False,
+            key_suffix=f"now:{uuid.uuid4().hex[:8]}",
+        )
 
         job = self.pub_repo.create_job(
             {
@@ -773,7 +891,8 @@ class PublishingService:
                 self.profile_repo.medium_block_reason(
                     profile, external=profile.publishing_method == "api"
                 )
-                if profile else None
+                if profile
+                else None
             ),
             target_method=profile.publishing_method if profile else "manual",
             confirm_paid_api=payload.confirm_paid_api,
@@ -796,6 +915,15 @@ class PublishingService:
 
         if sched_utc < utc_now_naive() - timedelta(minutes=2):
             raise ValidationAppError("Scheduled time must be in the present or future.")
+
+        self._reserve_social_medium_slot(
+            post=post,
+            profile=profile,
+            platform=platform,
+            scheduled_at=sched_utc,
+            planned=True,
+            key_suffix=f"sched:{sched_utc.strftime('%Y%m%d%H%M%S')}:{uuid.uuid4().hex[:6]}",
+        )
 
         revs = self.post_repo.list_revisions(post.id)
         approved_rev_id = post.approved_revision_id or (revs[0].id if revs else None)
@@ -950,6 +1078,13 @@ class PublishingService:
         )
         assert updated is not None
         plat = self.profile_repo.get_platform_by_id(post.platform_id)
+        prof = self.profile_repo.get_by_id(post.social_profile_id)
+        self._transition_social_medium_slot(
+            post=post,
+            profile=prof,
+            platform=plat,
+            status="cancelled",
+        )
         self.pub_repo.create_log(
             {
                 "website_id": post.website_id,
@@ -1011,6 +1146,24 @@ class PublishingService:
 
         if not publication_permalink(raw_url, profile, platform.platform_key if platform else None):
             raise ValidationAppError("Enter the individual published post URL.")
+
+        reserved_manual_id = self._reserve_social_medium_slot(
+            post=post,
+            profile=profile,
+            platform=platform,
+            scheduled_at=pub_dt,
+            planned=False,
+            key_suffix=f"manual:{uuid.uuid4().hex[:8]}",
+        )
+        if reserved_manual_id is not None:
+            self._transition_social_medium_slot(
+                post=post,
+                profile=profile,
+                platform=platform,
+                status="published",
+                published_url=raw_url[:1000],
+                published_at=pub_dt,
+            )
 
         # Cancel any pending schedule/job cleanly
         for sched in self.pub_repo.list_active_schedules_for_post(post.id):
@@ -1407,6 +1560,14 @@ class PublishingService:
         )
         if claimed.publishing_schedule_id:
             self.pub_repo.update_schedule(claimed.publishing_schedule_id, {"status": "published"})
+        self._transition_social_medium_slot(
+            post=post,
+            profile=profile,
+            platform=platform,
+            status="published",
+            published_url=pub_url,
+            published_at=now,
+        )
         self.post_repo.update_post(
             post.id,
             {
@@ -1552,6 +1713,12 @@ class PublishingService:
         )
         if claimed.publishing_schedule_id:
             self.pub_repo.update_schedule(claimed.publishing_schedule_id, {"status": "failed"})
+        self._transition_social_medium_slot(
+            post=post,
+            profile=profile,
+            platform=platform,
+            status="failed",
+        )
 
         site = self.website_repo.get_by_id(post.website_id)
         if self.pub_repo.get_record_by_idempotency_key(claimed.idempotency_key) is None:

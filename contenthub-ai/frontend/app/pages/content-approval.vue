@@ -210,6 +210,7 @@ const reviewForm = ref({
   secondary_keywords: [] as string[],
   anchor_text_variations: [] as string[],
   image_alt_suggestions: [] as ImageAltSuggestionItem[],
+  exclude_from_backlinks: false,
   review_note: '',
   trigger_auto_generation: true,
 })
@@ -371,6 +372,7 @@ async function openReviewModal(contentId: number) {
         image_alt_suggestions: (detail.keyword_mapping?.image_alt_suggestions || []).map((a) => ({
           ...a,
         })),
+        exclude_from_backlinks: Boolean(detail.exclude_from_backlinks),
         review_note: detail.review_note || '',
         trigger_auto_generation: true,
       }
@@ -391,6 +393,7 @@ async function openReviewModal(contentId: number) {
         image_alt_suggestions: (detail.keyword_mapping?.image_alt_suggestions || []).map((a) => ({
           ...a,
         })),
+        exclude_from_backlinks: Boolean(detail.exclude_from_backlinks),
         review_note: detail.review_note || '',
         trigger_auto_generation: true,
       }
@@ -475,6 +478,7 @@ async function saveInlineKeywordsOnly() {
           anchor_text_variations: reviewForm.value.anchor_text_variations,
           image_alt_suggestions: reviewForm.value.image_alt_suggestions,
           content_type: reviewForm.value.content_type,
+          exclude_from_backlinks: reviewForm.value.exclude_from_backlinks,
           change_note: reviewForm.value.review_note.trim() || null,
         },
       },
@@ -523,6 +527,7 @@ async function approveFromModal() {
           anchor_text_variations: reviewForm.value.anchor_text_variations,
           image_alt_suggestions: reviewForm.value.image_alt_suggestions,
           content_type: reviewForm.value.content_type,
+          exclude_from_backlinks: reviewForm.value.exclude_from_backlinks,
           review_note: reviewForm.value.review_note.trim() || null,
           trigger_auto_generation: reviewForm.value.trigger_auto_generation,
         },
@@ -545,6 +550,56 @@ async function approveFromModal() {
   }
   finally {
     reviewSaving.value = false
+  }
+}
+
+async function toggleBacklinkExclusion(
+  item: { content_id: number; title: string; exclude_from_backlinks: boolean },
+  nextValue: boolean,
+) {
+  const previous = item.exclude_from_backlinks
+  item.exclude_from_backlinks = nextValue
+  busyId.value = item.content_id
+  try {
+    const updated = await request<ContentApprovalDetail>(
+      `/api/v1/content-approvals/${item.content_id}/backlink-exclusion`,
+      {
+        method: 'PATCH',
+        body: { exclude_from_backlinks: nextValue },
+      },
+    )
+    const queueMatch = items.value.find((row) => row.content_id === item.content_id)
+    if (queueMatch) {
+      queueMatch.exclude_from_backlinks = updated.exclude_from_backlinks
+    }
+    const mapMatch = mapEntries.value.find((row) => row.content_id === item.content_id)
+    if (mapMatch) {
+      mapMatch.exclude_from_backlinks = updated.exclude_from_backlinks
+    }
+    if (reviewDetail.value?.content_id === item.content_id) {
+      reviewDetail.value = updated
+      reviewForm.value.exclude_from_backlinks = updated.exclude_from_backlinks
+    }
+    toast.add({
+      title: updated.exclude_from_backlinks
+        ? 'Excluded from backlink generation'
+        : 'Included in backlink generation',
+      description: updated.exclude_from_backlinks
+        ? `"${item.title}" will be skipped for editorial & social backlinks.`
+        : `"${item.title}" can be used for editorial & social backlinks.`,
+      color: 'success',
+    })
+  }
+  catch (err) {
+    item.exclude_from_backlinks = previous
+    toast.add({
+      title: 'Update failed',
+      description: extractErrorMessage(err, 'Could not update backlink exclusion setting.'),
+      color: 'error',
+    })
+  }
+  finally {
+    busyId.value = null
   }
 }
 
@@ -1062,6 +1117,7 @@ onMounted(async () => {
               <th class="px-3 py-2.5 font-medium">Type & Extraction</th>
               <th class="px-3 py-2.5 font-medium">Focus & Secondary Keywords</th>
               <th class="px-3 py-2.5 font-medium">Approval</th>
+              <th class="px-3 py-2.5 font-medium whitespace-nowrap">Exclude Backlink</th>
               <th class="px-3 py-2.5 font-medium text-right">Actions</th>
             </tr>
           </thead>
@@ -1251,6 +1307,24 @@ onMounted(async () => {
                   {{ formatDateTime(item.keyword_mapping.last_reviewed_at) }}
                 </p>
               </td>
+              <td class="px-3 py-3 align-top">
+                <label class="inline-flex cursor-pointer items-center gap-2">
+                  <USwitch
+                    :model-value="item.exclude_from_backlinks"
+                    :disabled="busyId === item.content_id"
+                    :aria-label="`Exclude ${item.title} from backlink generation`"
+                    @update:model-value="(val: boolean) => toggleBacklinkExclusion(item, val)"
+                  />
+                  <span
+                    class="text-[11px] font-medium"
+                    :class="item.exclude_from_backlinks
+                      ? 'text-rose-600 dark:text-rose-400'
+                      : 'text-slate-500 dark:text-slate-400'"
+                  >
+                    {{ item.exclude_from_backlinks ? 'Excluded' : 'Off' }}
+                  </span>
+                </label>
+              </td>
               <td class="px-3 py-3 align-top text-right">
                 <div class="inline-flex flex-wrap justify-end gap-1.5">
                   <UButton
@@ -1387,6 +1461,7 @@ onMounted(async () => {
               <th class="px-3 py-2.5 font-medium">Secondary Keywords</th>
               <th class="px-3 py-2.5 font-medium">Approved Anchors</th>
               <th class="px-3 py-2.5 font-medium">Status & Cannibalization</th>
+              <th class="px-3 py-2.5 font-medium whitespace-nowrap">Exclude Backlink</th>
               <th class="px-3 py-2.5 font-medium text-right">Edit</th>
             </tr>
           </thead>
@@ -1461,6 +1536,24 @@ onMounted(async () => {
                   <AlertTriangle class="h-3.5 w-3.5 shrink-0" />
                   <span>{{ entry.cannibalization_warnings.some(w => w.severity === 'high') ? 'Exact overlap' : 'Possible cannibalization' }}</span>
                 </div>
+              </td>
+              <td class="px-3 py-3 align-top">
+                <label class="inline-flex cursor-pointer items-center gap-2">
+                  <USwitch
+                    :model-value="entry.exclude_from_backlinks"
+                    :disabled="busyId === entry.content_id"
+                    :aria-label="`Exclude ${entry.title} from backlink generation`"
+                    @update:model-value="(val: boolean) => toggleBacklinkExclusion(entry, val)"
+                  />
+                  <span
+                    class="text-[11px] font-medium"
+                    :class="entry.exclude_from_backlinks
+                      ? 'text-rose-600 dark:text-rose-400'
+                      : 'text-slate-500 dark:text-slate-400'"
+                  >
+                    {{ entry.exclude_from_backlinks ? 'Excluded' : 'Off' }}
+                  </span>
+                </label>
               </td>
               <td class="px-3 py-3 align-top text-right">
                 <UButton
@@ -1602,7 +1695,15 @@ onMounted(async () => {
                 class="mt-1 h-8 w-full rounded-md border border-slate-200 bg-white px-2.5 text-xs text-slate-800 focus:border-teal-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
               >
             </div>
-            <div class="flex items-end pb-1">
+            <div class="flex flex-col gap-2 pb-1">
+              <label class="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
+                <input
+                  v-model="reviewForm.exclude_from_backlinks"
+                  type="checkbox"
+                  class="rounded border-slate-300"
+                >
+                Exclude from backlink generation (Editorial &amp; Social Media)
+              </label>
               <label class="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
                 <input
                   v-model="reviewForm.trigger_auto_generation"

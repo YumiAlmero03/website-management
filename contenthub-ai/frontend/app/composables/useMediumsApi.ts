@@ -7,6 +7,7 @@ import type {
   MediumLimits,
   MediumPlatform,
   MediumPostingTargets,
+  TelegraphMediumConfig,
 } from '~/types/mediums'
 
 type MediumQuery = {
@@ -33,6 +34,12 @@ export function useMediumsApi() {
       request<MediumPlatform>(`${root}/platforms/${id}`, { method: 'PATCH', body }),
     save: (id: number | null, body: Partial<MediumInput>) =>
       request<Medium>(id === null ? root : path(id), { method: id === null ? 'POST' : 'PATCH', body }),
+    saveTelegraph: (id: number, body: TelegraphMediumConfig) =>
+      request<Medium>(`${path(id)}/telegraph`, { method: 'PUT', body: { ...body } }),
+    createTelegraphAccount: (id: number) =>
+      request<Medium>(`${path(id)}/telegraph/create-account`, { method: 'POST' }),
+    testTelegraph: (id: number) =>
+      request<Medium>(`${path(id)}/telegraph/test`, { method: 'POST' }),
     archive: (id: number) => request<Medium>(`${path(id)}/archive`, { method: 'POST' }),
     setAssignment: (id: number, websiteId: number, assigned: boolean) =>
       request<Medium>(`${path(id)}/websites/${websiteId}`, { method: assigned ? 'PUT' : 'DELETE' }),

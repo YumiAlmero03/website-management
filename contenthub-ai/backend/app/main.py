@@ -12,7 +12,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import SQLAlchemyError
 
-from app.cli import run_daily_indexing
+from app.cli import (
+    run_daily_indexing,
+    run_due_article_publishes,
+    run_scheduled_google_submissions,
+)
 from app.config import Settings, get_settings
 from app.core.exceptions import AppError
 from app.core.logging import configure_logging, get_logger
@@ -41,7 +45,7 @@ from app.routers import (
     websites,
 )
 from app.routers import settings as settings_router
-from app.services.monitoring.cron import track_run
+from app.services.monitoring.cron import CronOutcome, record_completed_run, track_run
 
 logger = get_logger("main")
 
@@ -82,6 +86,53 @@ async def _daily_indexing_scheduler_loop(app: FastAPI, cfg: Settings) -> None:
         await asyncio.sleep(30)
 
 
+async def _telegraph_auto_publish_loop(app: FastAPI, cfg: Settings) -> None:
+    """Publish due scheduled Telegraph article jobs automatically under MySQL lock."""
+    interval = max(5, int(cfg.telegraph_auto_publish_poll_seconds))
+    while True:
+        try:
+            app.state.telegraph_auto_publish_check = datetime.now(UTC)
+            await asyncio.to_thread(
+                run_due_article_publishes,
+                limit=10,
+                platform="telegraph",
+            )
+        except Exception as exc:  # pragma: no cover - defensive background loop guard
+            logger.warning("Telegraph auto-publish check failed: %s", type(exc).__name__)
+        await asyncio.sleep(interval)
+
+
+async def _google_submission_scheduler_loop(app: FastAPI, cfg: Settings) -> None:
+    """Evaluate per-website daily Google URL + sitemap submission schedules."""
+    interval = max(15, int(cfg.google_submission_scheduler_poll_seconds))
+    while True:
+        try:
+            app.state.google_submission_scheduler_check = datetime.now(UTC)
+            started_at = datetime.now(UTC)
+            outcome = CronOutcome()
+            summary: dict[str, int] = {}
+            app.state.google_submission_scheduler_running = True
+            try:
+                await asyncio.to_thread(
+                    run_scheduled_google_submissions,
+                    outcome=outcome,
+                    summary_out=summary,
+                )
+            finally:
+                app.state.google_submission_scheduler_running = False
+            if summary.get("ran") or summary.get("failed") or outcome.status == "failed":
+                await asyncio.to_thread(
+                    record_completed_run,
+                    cfg,
+                    "google-submissions",
+                    started_at,
+                    outcome,
+                )
+        except Exception as exc:  # pragma: no cover - defensive background loop guard
+            logger.warning("Google submission scheduler check failed: %s", type(exc).__name__)
+        await asyncio.sleep(interval)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
     cfg = _app.state.settings
@@ -92,14 +143,23 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
     scheduler_task: asyncio.Task[None] | None = None
     if cfg.indexing_daily_schedule_enabled and not cfg.automation_managed_schedules:
         scheduler_task = asyncio.create_task(_daily_indexing_scheduler_loop(_app, cfg))
+    telegraph_task: asyncio.Task[None] | None = None
+    if cfg.app_env != "test" and cfg.telegraph_auto_publish_poll_seconds > 0:
+        telegraph_task = asyncio.create_task(_telegraph_auto_publish_loop(_app, cfg))
+    google_sub_task: asyncio.Task[None] | None = None
+    if cfg.app_env != "test" and cfg.google_submission_scheduler_poll_seconds > 0:
+        google_sub_task = asyncio.create_task(_google_submission_scheduler_loop(_app, cfg))
     _app.state.indexing_scheduler_task = scheduler_task
+    _app.state.telegraph_auto_publish_task = telegraph_task
+    _app.state.google_submission_scheduler_task = google_sub_task
     try:
         yield
     finally:
-        if scheduler_task is not None:
-            scheduler_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await scheduler_task
+        for task in (scheduler_task, telegraph_task, google_sub_task):
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
         reset_engine()
         logger.info("ContentHub AI backend shut down cleanly.")
 

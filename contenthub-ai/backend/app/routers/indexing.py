@@ -8,6 +8,7 @@ from app.core.dependencies import (
     require_csrf,
 )
 from app.schemas.indexing import (
+    GoogleSubmissionResponse,
     IndexingAccountTestResponse,
     IndexingStatusResponse,
     RecordedIndexingRequest,
@@ -57,6 +58,24 @@ def indexing_status(
     service: Annotated[IndexingService, Depends(get_indexing_service)],
 ) -> IndexingStatusResponse:
     return IndexingStatusResponse(**service.get_status(website_id))
+
+
+@router.post("/websites/{website_id}/submit", response_model=GoogleSubmissionResponse)
+def submit_website_to_google(
+    website_id: int,
+    admin: Annotated[AuthenticatedSession, Depends(require_csrf)],
+    service: Annotated[IndexingService, Depends(get_indexing_service)],
+) -> GoogleSubmissionResponse:
+    return GoogleSubmissionResponse(**service.submit_website_to_google(website_id))
+
+
+@router.post("/submit-scheduled")
+def run_scheduled_google_submissions(
+    admin: Annotated[AuthenticatedSession, Depends(require_csrf)],
+    service: Annotated[IndexingService, Depends(get_indexing_service)],
+    force: bool = False,
+) -> dict[str, object]:
+    return service.run_scheduled_google_submissions(force=force)
 
 
 @router.post(

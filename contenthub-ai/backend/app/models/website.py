@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Any
 
 from sqlalchemy import (
     JSON,
@@ -93,6 +94,27 @@ class Website(TimestampMixin, Base):
     gsc_property_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
     gsc_property_verified_at: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)
     encrypted_gsc_service_account_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    google_index_auto_submit: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("0")
+    )
+    google_index_submit_hour: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=11, server_default=text("11")
+    )
+    google_index_submit_minute: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    google_index_daily_limit: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=200, server_default=text("200")
+    )
+    google_index_submit_sitemap: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("1")
+    )
+    google_index_last_submitted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(), nullable=True
+    )
+    google_index_last_submit_summary_json: Mapped[dict[str, Any] | None] = mapped_column(
+        JSON, nullable=True
+    )
     article_url_patterns: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
     excluded_url_patterns: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
 

@@ -44,6 +44,7 @@ class SocialPostResponse(BaseModel):
     focus_keyphrase: str | None = None
     social_profile_id: int
     social_profile_name: str | None = None
+    medium_id: int | None = None
     publishing_method: str | None = None
     platform_id: int
     platform_key: str | None = None

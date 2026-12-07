@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import Counter
 from datetime import UTC, date, datetime, time, timedelta
+from typing import Any
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
@@ -19,6 +20,7 @@ from app.models.medium import (
 )
 from app.repositories.medium_repo import MediumRepository
 from app.schemas.medium import (
+    POSTING_FREQUENCY_SUFFIXES,
     Counts,
     LegacyProfileLink,
     ManualTaskCreate,
@@ -30,10 +32,12 @@ from app.schemas.medium import (
     MediumPlatformUpdate,
     MediumResponse,
     MediumUpdate,
+    PostingFrequency,
     PostingLimits,
     PostingPeriods,
     PostingTargetsResponse,
     ReservationResponse,
+    TelegraphMediumStatus,
     WebsiteAllocation,
 )
 
@@ -54,15 +58,24 @@ def _midnight(day: date) -> datetime:
     return _utc_naive(datetime.combine(day, time.min, tzinfo=MANILA))
 
 
-def _bounds(day: date) -> tuple[datetime, datetime, datetime, datetime]:
+def _bounds(day: date) -> tuple[datetime, datetime, datetime, datetime, datetime, datetime]:
     first = day.replace(day=1)
     month_end = (first.replace(day=28) + timedelta(days=4)).replace(day=1)
+    week_start = day - timedelta(days=day.weekday())
     return (
         _midnight(day),
         _midnight(day + timedelta(days=1)),
+        _midnight(week_start),
+        _midnight(week_start + timedelta(days=7)),
         _midnight(first),
         _midnight(month_end),
     )
+
+
+def _reservation_window(
+    bounds: tuple[datetime, datetime, datetime, datetime, datetime, datetime],
+) -> tuple[datetime, datetime]:
+    return min(bounds[2], bounds[4]), max(bounds[3], bounds[5])
 
 
 def _url(value: object | None) -> str | None:
@@ -83,14 +96,69 @@ def _url(value: object | None) -> str | None:
     return url
 
 
+def _account_limit_fields(post: str) -> dict[PostingFrequency, str]:
+    return {
+        frequency: f"{post}_posts_per_{suffix}"
+        for frequency, suffix in POSTING_FREQUENCY_SUFFIXES.items()
+    }
+
+
+def _single_account_limit(
+    limits: dict[PostingFrequency, int | None],
+) -> tuple[int | None, PostingFrequency | None, bool]:
+    configured = [
+        (frequency, limit) for frequency, limit in limits.items() if limit is not None
+    ]
+    if len(configured) == 1:
+        frequency, limit = configured[0]
+        return limit, frequency, False
+    return None, None, len(configured) > 1
+
+
+def _synchronize_account_limits(changes: dict[str, Any], current: Medium | None = None) -> None:
+    # Keep compatibility cap columns synchronized for reservations and existing clients.
+    for post in ("backlink", "random"):
+        count_key = f"{post}_post_count"
+        frequency_key = f"{post}_post_frequency"
+        fields = _account_limit_fields(post)
+        if count_key in changes:
+            for frequency, field in fields.items():
+                changes[field] = changes[count_key] if changes[frequency_key] == frequency else None
+            continue
+        if any(field in changes for field in fields.values()):
+            count, frequency, _needs_review = _single_account_limit({
+                period: changes.get(field, getattr(current, field, None))
+                for period, field in fields.items()
+            })
+            changes[count_key] = count
+            changes[frequency_key] = frequency
+        elif current is None:
+            changes[count_key] = 0
+            changes[frequency_key] = "daily"
+            changes[fields["daily"]] = 0
+
+
+def _account_limit_response(medium: Medium) -> dict[str, Any]:
+    values: dict[str, Any] = {}
+    for post in ("backlink", "random"):
+        fields = _account_limit_fields(post)
+        count, frequency, needs_review = _single_account_limit({
+            period: getattr(medium, field) for period, field in fields.items()
+        })
+        values[f"{post}_post_count"] = count
+        values[f"{post}_post_frequency"] = frequency
+        values[f"{post}_post_limits_need_review"] = needs_review
+    return values
+
+
 def _period_counts(
     rows: list[tuple[str, str, datetime, int]],
     caps: Medium | WebsiteMediumAssignment,
     post_type: str,
-    bounds: tuple[datetime, datetime, datetime, datetime],
+    bounds: tuple[datetime, datetime, datetime, datetime, datetime, datetime],
     website_id: int | None = None,
 ) -> PostingPeriods:
-    day_start, day_end, month_start, month_end = bounds
+    day_start, day_end, week_start, week_end, month_start, month_end = bounds
     prefix = post_type.removesuffix("_post")
 
     def count(start: datetime, end: datetime, limit: int | None) -> Counts:
@@ -114,6 +182,7 @@ def _period_counts(
 
     return PostingPeriods(
         daily=count(day_start, day_end, getattr(caps, f"{prefix}_posts_per_day")),
+        weekly=count(week_start, week_end, getattr(caps, f"{prefix}_posts_per_week")),
         monthly=count(month_start, month_end, getattr(caps, f"{prefix}_posts_per_month")),
     )
 
@@ -139,8 +208,43 @@ class MediumService:
         if self.repo.website_ids(website_ids) != website_ids:
             raise NotFoundError("One or more assigned websites do not exist.")
 
-    def _response(self, medium: Medium, platform: MediumPlatform) -> MediumResponse:
+    def _validate_active_site(self, website_id: int) -> None:
+        status = self.repo.website_status(website_id)
+        if status is None:
+            raise NotFoundError("Website not found.")
+        if status != "active":
+            raise ConflictError("Activate this website before using it with mediums.")
+
+    @staticmethod
+    def _telegraph_status(editorial: list[Any]) -> TelegraphMediumStatus:
+        profile = next((item for item in editorial if item.platform == "telegraph"), None)
+        if profile is None:
+            return TelegraphMediumStatus()
+        cfg = profile.settings_json or {}
+        return TelegraphMediumStatus(
+            configured=True,
+            profile_id=profile.id,
+            short_name=cfg.get("short_name"),
+            author_name=cfg.get("author_name"),
+            author_url=cfg.get("author_url"),
+            has_credentials=bool(profile.encrypted_credentials),
+            enabled=bool(profile.enabled),
+            auto_publish_enabled=bool(getattr(profile, "auto_publish_enabled", False)),
+            connection_status=profile.connection_status,
+            last_verified_at=ensure_utc(profile.last_verified_at),
+        )
+
+    def _response(
+        self,
+        medium: Medium,
+        platform: MediumPlatform,
+        *,
+        active_site_ids: list[int] | None = None,
+    ) -> MediumResponse:
         assigned = self.repo.assignments(medium.id)
+        site_ids = (
+            active_site_ids if active_site_ids is not None else self.repo.active_website_ids()
+        )
         social = (
             self.repo.social_profiles(medium.id)
             if platform.category in {"social", "manual"}
@@ -149,6 +253,7 @@ class MediumService:
         editorial = (
             self.repo.editorial_profiles(medium.id) if platform.category == "editorial" else []
         )
+        telegraph = self._telegraph_status(editorial) if platform.key == "telegraph" else None
         return MediumResponse(
             id=medium.id,
             account_name=medium.account_name,
@@ -158,9 +263,10 @@ class MediumService:
             platform_name=platform.name,
             profile_url=medium.profile_url,
             notes=medium.notes,
+            ai_instructions=medium.ai_instructions,
             is_active=medium.is_active,
             is_archived=medium.is_archived,
-            assigned_website_ids=[assignment.website_id for assignment in assigned],
+            assigned_website_ids=site_ids,
             website_allocations=[WebsiteAllocation.model_validate(item) for item in assigned],
             social_profiles=[
                 LegacyProfileLink(
@@ -182,12 +288,16 @@ class MediumService:
                 )
                 for profile in editorial
             ],
+            telegraph=telegraph,
             backlink_posts_per_day=medium.backlink_posts_per_day,
+            backlink_posts_per_week=medium.backlink_posts_per_week,
             backlink_posts_per_month=medium.backlink_posts_per_month,
             random_posts_per_day=medium.random_posts_per_day,
+            random_posts_per_week=medium.random_posts_per_week,
             random_posts_per_month=medium.random_posts_per_month,
             created_at=ensure_utc(medium.created_at),
             updated_at=ensure_utc(medium.updated_at),
+            **_account_limit_response(medium),
         )
 
     def _assign(self, medium_id: int, website_id: int) -> None:
@@ -241,8 +351,9 @@ class MediumService:
         include_archived: bool = False,
         is_active: bool | None = None,
     ) -> list[MediumResponse]:
+        active_site_ids = self.repo.active_website_ids()
         return [
-            self._response(medium, platform)
+            self._response(medium, platform, active_site_ids=active_site_ids)
             for medium, platform in self.repo.mediums(
                 category=category,
                 website_id=website_id,
@@ -255,22 +366,33 @@ class MediumService:
     def get_medium(self, medium_id: int) -> MediumResponse:
         return self._response(*self._medium(medium_id))
 
+    @staticmethod
+    def _clean_ai_instructions(value: str | None) -> str | None:
+        trimmed = (value or "").strip()
+        return trimmed or None
+
     def create_medium(self, data: MediumCreate) -> MediumResponse:
         platform = self._platform(data.platform_id)
         if not platform.is_active:
             raise ConflictError("Enable the platform before adding an account.")
-        values = data.model_dump(exclude={"assigned_website_ids", "profile_url"})
-        medium = Medium(**values, profile_url=_url(data.profile_url))
+        values = data.model_dump(
+            exclude_unset=True,
+            exclude={"assigned_website_ids", "profile_url", "ai_instructions"},
+        )
+        _synchronize_account_limits(values)
+        medium = Medium(
+            **values,
+            profile_url=_url(data.profile_url),
+            ai_instructions=self._clean_ai_instructions(data.ai_instructions),
+        )
         self.db.add(medium)
-        self.db.flush()
-        self._replace_assignments(medium.id, data.assigned_website_ids)
         self.db.commit()
         return self._response(medium, platform)
 
     def update_medium(self, medium_id: int, data: MediumUpdate) -> MediumResponse:
         medium, platform = self._medium(medium_id, lock=True)
         changes = data.model_dump(exclude_unset=True)
-        website_ids = changes.pop("assigned_website_ids", None)
+        changes.pop("assigned_website_ids", None)
         platform_id = changes.pop("platform_id", None)
         if platform_id is not None and platform_id != platform.id:
             proposed = self._platform(platform_id)
@@ -291,10 +413,11 @@ class MediumService:
                 raise ValidationAppError(f"{key.replace('_', ' ').capitalize()} cannot be null.")
         if "profile_url" in changes:
             changes["profile_url"] = _url(data.profile_url)
+        if "ai_instructions" in changes:
+            changes["ai_instructions"] = self._clean_ai_instructions(data.ai_instructions)
+        _synchronize_account_limits(changes, medium)
         for key, value in changes.items():
             setattr(medium, key, value)
-        if website_ids is not None:
-            self._replace_assignments(medium.id, website_ids)
         self.db.commit()
         return self._response(medium, platform)
 
@@ -309,7 +432,7 @@ class MediumService:
         medium, platform = self._medium(medium_id, lock=True)
         if medium.is_archived:
             raise ConflictError("An archived account cannot receive a new assignment.")
-        self._validate_sites({website_id})
+        self._validate_active_site(website_id)
         self._assign(medium_id, website_id)
         self.db.commit()
         return self._response(medium, platform)
@@ -328,9 +451,11 @@ class MediumService:
         limits: PostingLimits,
     ) -> MediumResponse:
         medium, platform = self._medium(medium_id, lock=True)
+        self._validate_active_site(website_id)
         row = self.repo.assignment(medium_id, website_id, lock=True)
         if row is None:
-            raise NotFoundError("Assign the medium to this website before setting site limits.")
+            row = WebsiteMediumAssignment(medium_id=medium_id, website_id=website_id)
+            self.db.add(row)
         for key, value in limits.model_dump().items():
             setattr(row, key, value)
         self.db.commit()
@@ -347,7 +472,7 @@ class MediumService:
             raise ValidationAppError("Choose a Social or Manual medium for a social profile.")
         if medium.is_archived:
             raise ConflictError("An archived account cannot receive a new assignment.")
-        self._validate_sites({website_id})
+        self._validate_active_site(website_id)
         if profile_id is not None:
             record = self.repo.social_profile(profile_id, lock=True)
             if record is None or record[0].website_id != website_id:
@@ -375,8 +500,7 @@ class MediumService:
             raise ValidationAppError(f"Select a {expected_category.title()} medium.")
         if medium.is_archived or not medium.is_active or not platform.is_active:
             raise ConflictError("This medium account or its platform is disabled.")
-        if self.repo.assignment(medium_id, website_id) is None:
-            raise ConflictError("Assign this medium account to the website first.")
+        self._validate_active_site(website_id)
         return medium
 
     def posting_targets(
@@ -388,7 +512,8 @@ class MediumService:
         medium, _platform = self._medium(medium_id)
         target = day or datetime.now(MANILA).date()
         bounds = _bounds(target)
-        rows = self.repo.reservations_for_window(medium_id, bounds[2], bounds[3])
+        win_start, win_end = _reservation_window(bounds)
+        rows = self.repo.reservations_for_window(medium_id, win_start, win_end)
         allocation = self.repo.assignment(medium_id, website_id) if website_id is not None else None
 
         def periods(kind: str) -> PostingPeriods:
@@ -400,7 +525,11 @@ class MediumService:
                 website_id=website_id,
             )
             local = _period_counts(rows, site_caps, kind, bounds, website_id)
-            for own, account in ((local.daily, shared.daily), (local.monthly, shared.monthly)):
+            for own, account in (
+                (local.daily, shared.daily),
+                (local.weekly, shared.weekly),
+                (local.monthly, shared.monthly),
+            ):
                 remaining = [r for r in (own.remaining, account.remaining) if r is not None]
                 own.remaining = min(remaining) if remaining else None
             return local
@@ -412,6 +541,113 @@ class MediumService:
             random_post=periods("random_post"),
         )
 
+    def _ensure_quota_available(
+        self,
+        *,
+        medium: Medium,
+        allocation: WebsiteMediumAssignment | None,
+        website_id: int,
+        post_type: str,
+        day: date,
+        rows: list[tuple[str, str, datetime, int]],
+    ) -> None:
+        bounds = _bounds(day)
+        targets: list[tuple[str, Medium | WebsiteMediumAssignment, int | None]] = [
+            ("Medium", medium, None)
+        ]
+        if allocation is not None:
+            targets.append(("Website allocation", allocation, website_id))
+        for label, caps, site in targets:
+            counts = _period_counts(rows, caps, post_type, bounds, site)
+            for period_name, period in (
+                ("daily", counts.daily),
+                ("weekly", counts.weekly),
+                ("monthly", counts.monthly),
+            ):
+                if period.remaining == 0:
+                    raise ConflictError(
+                        f"{label} {period_name} {post_type.replace('_', ' ')} limit reached.",
+                        code="MEDIUM_POSTING_LIMIT",
+                    )
+
+    def resolve_social_medium(self, medium_id: int | None) -> Medium | None:
+        if medium_id is None:
+            return None
+        return self.repo.medium(medium_id)
+
+    def check_quota(
+        self,
+        medium_id: int,
+        website_id: int,
+        post_type: str,
+        scheduled_at: datetime,
+        *,
+        exclude_key_prefix: str | None = None,
+    ) -> None:
+        if post_type not in POST_TYPES:
+            raise ValidationAppError("Choose a backlink or random posting type.")
+        instant = _utc_naive(scheduled_at)
+        medium, platform = self._medium(medium_id)
+        if not medium.is_active or medium.is_archived or not platform.is_active:
+            raise ConflictError("This medium account or its platform is disabled.")
+        self._validate_active_site(website_id)
+        allocation = self.repo.assignment(medium_id, website_id)
+        day = instant.replace(tzinfo=UTC).astimezone(MANILA).date()
+        bounds = _bounds(day)
+        win_start, win_end = _reservation_window(bounds)
+        rows = self.repo.reservations_for_window(
+            medium_id, win_start, win_end, exclude_key_prefix=exclude_key_prefix
+        )
+        self._ensure_quota_available(
+            medium=medium,
+            allocation=allocation,
+            website_id=website_id,
+            post_type=post_type,
+            day=day,
+            rows=rows,
+        )
+
+    def cancel_reservations_for_prefix(
+        self,
+        medium_id: int,
+        prefix: str,
+        *,
+        commit: bool = False,
+    ) -> int:
+        cancelled = 0
+        for row in self.repo.active_reservations_by_key_prefix(medium_id, prefix):
+            row.status = "cancelled"
+            cancelled += 1
+        if cancelled:
+            self.db.flush()
+            if commit:
+                self.db.commit()
+        return cancelled
+
+    def transition_reservations_for_prefix(
+        self,
+        medium_id: int,
+        prefix: str,
+        status: str,
+        *,
+        published_url: str | None = None,
+        published_at: datetime | None = None,
+        commit: bool = False,
+    ) -> int:
+        changed = 0
+        for row in self.repo.active_reservations_by_key_prefix(medium_id, prefix):
+            if status in LIFECYCLE.get(row.status, ()):
+                row.status = status
+                if status == "published":
+                    row.published_url = _url(published_url)
+                    row.published_at = _utc_naive(published_at or utc_now_naive())
+                changed += 1
+        if changed:
+            self.db.flush()
+            if commit:
+                self.db.commit()
+        return changed
+
     def reserve(
         self,
         medium_id: int,
@@ -422,6 +658,8 @@ class MediumService:
         *,
         planned: bool = False,
         commit: bool = False,
+        allow_existing: bool = True,
+        planned_slot_offset: int | None = None,
     ) -> MediumReservation:
         if post_type not in POST_TYPES:
             raise ValidationAppError("Choose a backlink or random posting type.")
@@ -430,8 +668,12 @@ class MediumService:
         # read itself is current under MySQL REPEATABLE READ, even when the
         # caller's planner opened an earlier consistent-read snapshot.
         medium, platform = self._medium(medium_id, lock=True)
-        existing = self.repo.reservation_by_key(medium_id, idempotency_key)
+        existing = self.repo.reservation_by_key(medium_id, idempotency_key, lock=True)
         if existing is not None:
+            if not allow_existing:
+                raise ConflictError(
+                    "This posting slot is already reserved.", code="MEDIUM_POSTING_SLOT_EXISTS"
+                )
             if (existing.website_id, existing.post_type, existing.scheduled_at) != (
                 website_id,
                 post_type,
@@ -443,30 +685,37 @@ class MediumService:
             return existing
         if not medium.is_active or medium.is_archived or not platform.is_active:
             raise ConflictError("This medium account or its platform is disabled.")
+        self._validate_active_site(website_id)
         allocation = self.repo.assignment(medium_id, website_id, lock=True)
-        if allocation is None:
-            raise ConflictError(
-                "Assign this medium account to the website before reserving a slot."
-            )
 
         day = instant.replace(tzinfo=UTC).astimezone(MANILA).date()
         bounds = _bounds(day)
-        rows = self.repo.reservations_for_window(medium_id, bounds[2], bounds[3], lock=True)
-        for label, caps, site in (
-            ("Medium", medium, None),
-            ("Website allocation", allocation, website_id),
-        ):
-            counts = _period_counts(rows, caps, post_type, bounds, site)
-            if counts.daily.remaining == 0:
+        win_start, win_end = _reservation_window(bounds)
+        rows = self.repo.reservations_for_window(medium_id, win_start, win_end, lock=True)
+        if planned_slot_offset is not None:
+            day_start, day_end = bounds[:2]
+            used_today = [
+                (status, booked_at)
+                for kind, status, booked_at, _site_id in rows
+                if kind == post_type
+                and status in {"planned", "reserved", "published"}
+                and day_start <= booked_at < day_end
+            ]
+            if len(used_today) > planned_slot_offset or any(
+                booked_at == instant and status in {"planned", "reserved"}
+                for status, booked_at in used_today
+            ):
                 raise ConflictError(
-                    f"{label} daily {post_type.replace('_', ' ')} limit reached.",
-                    code="MEDIUM_POSTING_LIMIT",
+                    "This posting slot is already reserved.", code="MEDIUM_POSTING_SLOT_EXISTS"
                 )
-            if counts.monthly.remaining == 0:
-                raise ConflictError(
-                    f"{label} monthly {post_type.replace('_', ' ')} limit reached.",
-                    code="MEDIUM_POSTING_LIMIT",
-                )
+        self._ensure_quota_available(
+            medium=medium,
+            allocation=allocation,
+            website_id=website_id,
+            post_type=post_type,
+            day=day,
+            rows=rows,
+        )
 
         row = MediumReservation(
             medium_id=medium_id,
@@ -517,9 +766,10 @@ class MediumService:
         require_due: bool = True,
     ) -> MediumReservation:
         medium, platform = self._medium(medium_id, lock=True)
+        self._validate_active_site(website_id)
         allocation = self.repo.assignment(medium_id, website_id, lock=True)
-        if medium.is_archived or not medium.is_active or not platform.is_active or not allocation:
-            raise ConflictError("Enable and assign this medium before publication.")
+        if medium.is_archived or not medium.is_active or not platform.is_active:
+            raise ConflictError("Enable this medium account and its platform before publication.")
         row = self.repo.reservation(medium_id, reservation_id, lock=True)
         if row is None or row.website_id != website_id:
             raise NotFoundError("Posting reservation not found for this website.")
@@ -527,17 +777,20 @@ class MediumService:
             raise ConflictError("This posting slot is no longer available.")
         now = _utc_naive(publish_at or utc_now_naive())
         due_day = row.scheduled_at.replace(tzinfo=UTC).astimezone(MANILA).date()
-        local_day = now.replace(tzinfo=UTC).astimezone(MANILA).date()
-        if require_due and (row.scheduled_at > now or due_day != local_day):
+        if require_due and row.scheduled_at > now:
             raise ConflictError(
-                "Publication must take place in its reserved Manila calendar day and time.",
+                "Publication cannot run before its reserved schedule time.",
                 code="MEDIUM_SLOT_NOT_DUE",
             )
         bounds = _bounds(due_day)
-        rows = self.repo.reservations_for_window(medium_id, bounds[2], bounds[3], lock=True)
-        for caps, site in ((medium, None), (allocation, website_id)):
+        win_start, win_end = _reservation_window(bounds)
+        rows = self.repo.reservations_for_window(medium_id, win_start, win_end, lock=True)
+        targets: list[tuple[Medium | WebsiteMediumAssignment, int | None]] = [(medium, None)]
+        if allocation is not None:
+            targets.append((allocation, website_id))
+        for caps, site in targets:
             counts = _period_counts(rows, caps, row.post_type, bounds, site)
-            for period in (counts.daily, counts.monthly):
+            for period in (counts.daily, counts.weekly, counts.monthly):
                 if (
                     period.limit is not None
                     and period.planned + period.reserved + period.published > period.limit
@@ -578,6 +831,20 @@ class MediumService:
         if commit:
             self.db.commit()
         return row
+
+    def release_reservation(self, medium_id: int, reservation_id: int) -> None:
+        """Delete an unpublished editorial reservation so the slot and key can be replanned."""
+        self._medium(medium_id, lock=True)
+        row = self.repo.reservation(medium_id, reservation_id, lock=True)
+        if row is None:
+            return
+        if row.status == "published":
+            raise ConflictError("Cannot remove a topic with a published medium record.")
+        if self.repo.manual_task_by_reservation(row.id) is not None:
+            self.transition_reservation(medium_id, row.id, "cancelled")
+            return
+        self.db.delete(row)
+        self.db.flush()
 
     @staticmethod
     def _manual_response(
@@ -628,7 +895,15 @@ class MediumService:
             )
         ]
 
-    def create_manual_task(self, medium_id: int, data: ManualTaskCreate) -> ManualTaskResponse:
+    def create_manual_task(
+        self,
+        medium_id: int,
+        data: ManualTaskCreate,
+        *,
+        planned: bool = False,
+        allow_existing: bool = True,
+        planned_slot_offset: int | None = None,
+    ) -> ManualTaskResponse:
         medium, platform = self._medium(medium_id, lock=True)
         if platform.category != "manual":
             raise ValidationAppError("Choose a Manual medium for a manual posting task.")
@@ -655,6 +930,9 @@ class MediumService:
             data.post_type,
             data.scheduled_at,
             data.idempotency_key,
+            planned=planned,
+            allow_existing=allow_existing,
+            planned_slot_offset=planned_slot_offset,
         )
         task = self.repo.manual_task_by_reservation(row.id)
         if task:

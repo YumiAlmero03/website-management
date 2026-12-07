@@ -132,7 +132,7 @@ class SourceResponse(SourceValues):
 
 
 class SourceRefreshRequest(BaseModel):
-    website_id: int = Field(gt=0)
+    website_id: int | None = Field(default=None, gt=0)
 
 
 class ManualSourceItem(BaseModel):

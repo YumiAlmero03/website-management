@@ -3,10 +3,24 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Annotated, Literal
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, HttpUrl, StringConstraints
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    HttpUrl,
+    StringConstraints,
+    model_validator,
+)
 
 MediumCategory = Literal["editorial", "social", "manual"]
 PostType = Literal["backlink_post", "random_post"]
+PostingFrequency = Literal["daily", "weekly", "monthly"]
+POSTING_FREQUENCY_SUFFIXES: dict[PostingFrequency, str] = {
+    "daily": "day",
+    "weekly": "week",
+    "monthly": "month",
+}
 ReservationStatus = Literal["planned", "reserved", "published", "failed", "cancelled"]
 MediumName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=150)]
 PlatformName = Annotated[
@@ -49,8 +63,10 @@ class MediumPlatformList(BaseModel):
 
 class PostingLimits(BaseModel):
     backlink_posts_per_day: PostingLimit | None = None
+    backlink_posts_per_week: PostingLimit | None = None
     backlink_posts_per_month: PostingLimit | None = None
     random_posts_per_day: PostingLimit | None = None
+    random_posts_per_week: PostingLimit | None = None
     random_posts_per_month: PostingLimit | None = None
 
 
@@ -60,20 +76,54 @@ class WebsiteAllocation(PostingLimits):
     website_id: int
 
 
-class MediumCreate(PostingLimits):
+class AccountPostingLimits(PostingLimits):
+    backlink_post_count: PostingLimit | None = None
+    backlink_post_frequency: PostingFrequency | None = None
+    random_post_count: PostingLimit | None = None
+    random_post_frequency: PostingFrequency | None = None
+
+
+class MediumPostingLimitInput(AccountPostingLimits):
+    @model_validator(mode="after")
+    def validate_posting_limits(self) -> MediumPostingLimitInput:
+        for post in ("backlink", "random"):
+            count_key = f"{post}_post_count"
+            frequency_key = f"{post}_post_frequency"
+            supplied = self.model_fields_set.intersection({count_key, frequency_key})
+            if not supplied:
+                continue
+            if len(supplied) != 2 or (
+                (getattr(self, count_key) is None) != (getattr(self, frequency_key) is None)
+            ):
+                raise ValueError(f"Set both {post} post count and frequency together.")
+            if any(
+                f"{post}_posts_per_{suffix}" in self.model_fields_set
+                for suffix in POSTING_FREQUENCY_SUFFIXES.values()
+            ):
+                raise ValueError(f"Choose either the simplified or legacy {post} posting limits.")
+        return self
+
+
+class MediumCreate(MediumPostingLimitInput):
+    backlink_post_count: PostingLimit | None = 0
+    backlink_post_frequency: PostingFrequency | None = "daily"
+    random_post_count: PostingLimit | None = 0
+    random_post_frequency: PostingFrequency | None = "daily"
     account_name: MediumName
     platform_id: int = Field(gt=0)
     profile_url: HttpUrl | None = None
     notes: str = Field(default="", max_length=8000)
+    ai_instructions: str | None = Field(default=None, max_length=8000)
     is_active: bool = True
     assigned_website_ids: WebsiteIds = Field(default_factory=list)
 
 
-class MediumUpdate(PostingLimits):
+class MediumUpdate(MediumPostingLimitInput):
     account_name: MediumName | None = None
     platform_id: int | None = Field(default=None, gt=0)
     profile_url: HttpUrl | None = None
     notes: str | None = Field(default=None, max_length=8000)
+    ai_instructions: str | None = Field(default=None, max_length=8000)
     is_active: bool | None = None
     assigned_website_ids: WebsiteIds | None = None
 
@@ -86,7 +136,31 @@ class LegacyProfileLink(BaseModel):
     is_active: bool
 
 
-class MediumResponse(PostingLimits):
+class TelegraphMediumConfig(BaseModel):
+    short_name: Annotated[str, StringConstraints(strip_whitespace=True, max_length=32)] = ""
+    author_name: Annotated[str, StringConstraints(strip_whitespace=True, max_length=128)] = ""
+    author_url: HttpUrl | None = None
+    access_token: Annotated[
+        str | None, StringConstraints(strip_whitespace=True, max_length=512)
+    ] = None
+    enabled: bool | None = None
+    auto_publish_enabled: bool | None = None
+
+
+class TelegraphMediumStatus(BaseModel):
+    configured: bool = False
+    profile_id: int | None = None
+    short_name: str | None = None
+    author_name: str | None = None
+    author_url: str | None = None
+    has_credentials: bool = False
+    enabled: bool = False
+    auto_publish_enabled: bool = False
+    connection_status: str = "not_tested"
+    last_verified_at: datetime | None = None
+
+
+class MediumResponse(AccountPostingLimits):
     id: int
     account_name: str
     category: MediumCategory
@@ -95,12 +169,16 @@ class MediumResponse(PostingLimits):
     platform_name: str
     profile_url: str | None
     notes: str
+    ai_instructions: str | None = None
     is_active: bool
     is_archived: bool
+    backlink_post_limits_need_review: bool = False
+    random_post_limits_need_review: bool = False
     assigned_website_ids: list[int]
     website_allocations: list[WebsiteAllocation]
     social_profiles: list[LegacyProfileLink]
     editorial_profiles: list[LegacyProfileLink]
+    telegraph: TelegraphMediumStatus | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -121,6 +199,7 @@ class Counts(BaseModel):
 
 class PostingPeriods(BaseModel):
     daily: Counts
+    weekly: Counts
     monthly: Counts
 
 

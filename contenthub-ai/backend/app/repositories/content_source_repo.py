@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from collections import defaultdict
-
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -32,9 +30,10 @@ class SQLAlchemyContentSourceRepository:
     ) -> list[ContentSource]:
         statement = select(ContentSource)
         if website_id is not None:
-            statement = statement.join(ContentSourceWebsite).where(
-                ContentSourceWebsite.website_id == website_id
-            )
+            site_filter = select(Website.id).where(Website.id == website_id)
+            if active_only:
+                site_filter = site_filter.where(Website.status == "active")
+            statement = statement.where(site_filter.exists())
         if source_type is not None:
             statement = statement.where(ContentSource.source_type == source_type)
         if active_only:
@@ -45,25 +44,29 @@ class SQLAlchemyContentSourceRepository:
             statement = statement.order_by(ContentSource.name, ContentSource.id)
         return list(self.db.scalars(statement))
 
+    def active_website_ids(self) -> list[int]:
+        return list(
+            self.db.scalars(
+                select(Website.id).where(Website.status == "active").order_by(Website.id)
+            )
+        )
+
+    def active_medium_ids(self) -> list[int]:
+        return list(
+            self.db.scalars(
+                select(Medium.id)
+                .where(Medium.is_archived.is_(False), Medium.is_active.is_(True))
+                .order_by(Medium.id)
+            )
+        )
+
     def assignments(
         self, source_ids: list[int]
     ) -> tuple[dict[int, list[int]], dict[int, list[int]]]:
-        websites: dict[int, list[int]] = defaultdict(list)
-        mediums: dict[int, list[int]] = defaultdict(list)
-        if not source_ids:
-            return websites, mediums
-        for source_id, website_id in self.db.execute(
-            select(ContentSourceWebsite.source_id, ContentSourceWebsite.website_id)
-            .where(ContentSourceWebsite.source_id.in_(source_ids))
-            .order_by(ContentSourceWebsite.website_id)
-        ):
-            websites[source_id].append(website_id)
-        for source_id, medium_id in self.db.execute(
-            select(ContentSourceMedium.source_id, ContentSourceMedium.medium_id)
-            .where(ContentSourceMedium.source_id.in_(source_ids))
-            .order_by(ContentSourceMedium.medium_id)
-        ):
-            mediums[source_id].append(medium_id)
+        site_ids = self.active_website_ids()
+        medium_ids = self.active_medium_ids()
+        websites = {source_id: list(site_ids) for source_id in source_ids}
+        mediums = {source_id: list(medium_ids) for source_id in source_ids}
         return websites, mediums
 
     def website_ids_exist(self, website_ids: list[int]) -> bool:
@@ -83,31 +86,16 @@ class SQLAlchemyContentSourceRepository:
     ) -> None:
         self.db.add(source)
         self.db.flush()
-        groups = (
-            (ContentSourceWebsite, ContentSourceWebsite.website_id, website_ids),
-            (ContentSourceMedium, ContentSourceMedium.medium_id, medium_ids),
-        )
-        for model, column, selected in groups:
-            current = {
-                getattr(row, column.key): row
-                for row in self.db.scalars(select(model).where(model.source_id == source.id))
-            }
-            new_ids = set(selected)
-            for removed in current.keys() - new_ids:
-                self.db.delete(current[removed])
-            for added in new_ids - current.keys():
-                self.db.add(model(source_id=source.id, **{column.key: added}))
+        for model in (ContentSourceWebsite, ContentSourceMedium):
+            for row in self.db.scalars(select(model).where(model.source_id == source.id)):
+                self.db.delete(row)
 
     def assigned(self, source_id: int, website_id: int, *, lock: bool = False) -> bool:
-        return (
-            self.db.get(
-                ContentSourceWebsite,
-                (source_id, website_id),
-                populate_existing=lock,
-                with_for_update=lock,
-            )
-            is not None
-        )
+        site_status = self.db.scalar(select(Website.status).where(Website.id == website_id))
+        if site_status != "active":
+            return False
+        source = self.get(source_id, lock=lock)
+        return source is not None and source.is_active and source.archived_at is None
 
     def list_items(self, source_id: int, limit: int) -> list[ContentSourceItem]:
         return list(

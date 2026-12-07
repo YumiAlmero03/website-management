@@ -605,6 +605,12 @@ onUnmounted(() => {
               >
                 {{ item.google_index_coverage_state }}
               </p>
+              <p
+                v-if="item.google_index_last_submitted_at"
+                class="mt-0.5 text-[10px] text-slate-500"
+              >
+                Submitted {{ formatDateTime(item.google_index_last_submitted_at) }}
+              </p>
             </td>
 
             <td class="px-4 py-3">

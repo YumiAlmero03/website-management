@@ -322,3 +322,36 @@ def test_robots_rate_limit_defers_without_fetching_source(test_settings: Setting
     assert outcome["status"] == "rate_limited"
     assert outcome["retry_after_seconds"] == 1800
     assert [call.args[0] for call in fetcher.fetch.call_args_list] == [robots_url]
+
+
+def test_content_source_applies_globally_without_website_or_medium_assignments(
+    test_settings: Settings,
+) -> None:
+    service, repo, _ = _stub_service(test_settings)
+    repo.active_website_ids.return_value = [11, 12]
+    repo.active_medium_ids.return_value = [21]
+
+    def _save(source: ContentSource, website_ids: list[int], medium_ids: list[int]) -> None:
+        source.id = 99
+        source.retrieval_status = source.retrieval_status or "not_checked"
+        source.created_at = datetime(2026, 12, 4, 8, 0)
+        source.updated_at = datetime(2026, 12, 4, 8, 0)
+        repo.get.return_value = source
+        repo.assignments.return_value = ({99: [11, 12]}, {99: [21]})
+
+    repo.save_assignments.side_effect = _save
+
+    created = service.create_source(
+        SourceValues(
+            name="Global News Feed",
+            source_type="rss_feed",
+            source_url="https://example.com/global-feed.xml",
+            usage_modes=["use_reference"],
+        )
+    )
+    assert created.id == 99
+    assert created.website_ids == [11, 12]
+    assert created.medium_ids == [21]
+    assert service.resolve_refresh_website(None) == 11
+    repo.save_assignments.assert_called_once()
+    assert repo.save_assignments.call_args.args[1:] == ([], [])

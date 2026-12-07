@@ -1,7 +1,13 @@
 <script setup lang="ts">
 import { ExternalLink, Plus, RefreshCw } from 'lucide-vue-next'
-import type { Medium, MediumCategory, MediumInput, MediumPlatform } from '~/types/mediums'
-import { formatPostingLimit, mediumCategories, publicHttpLink } from '~/utils/mediums'
+import type {
+  Medium,
+  MediumCategory,
+  MediumInput,
+  MediumPlatform,
+  TelegraphMediumConfig,
+} from '~/types/mediums'
+import { formatAccountPostingLimit, mediumCategories, publicHttpLink } from '~/utils/mediums'
 import { extractErrorMessage } from '~/utils/format'
 
 const api = useMediumsApi()
@@ -31,12 +37,11 @@ const selected = ref<Medium | null>(null)
 const archiveTarget = ref<Medium | null>(null)
 const archiveOpen = ref(false)
 const saving = ref(false)
+const telegraphBusy = ref(false)
 const saveError = ref('')
 let version = 0
 
-function websiteName(id: number) {
-  return sites.websitesCatalog.find(site => site.id === id)?.name ?? `Website #${id}`
-}
+const activeWebsites = computed(() => sites.websitesCatalog.filter(site => site.status === 'active'))
 
 async function loadMediums() {
   const current = ++version
@@ -76,20 +81,99 @@ function openEditor(medium: Medium | null = null) {
   editorOpen.value = true
 }
 
-async function saveMedium(input: MediumInput) {
+async function saveMedium(
+  input: MediumInput,
+  telegraph?: { config: TelegraphMediumConfig; createAccountIfMissing: boolean },
+) {
   saving.value = true
   saveError.value = ''
+  let savedMedium: Medium | null = null
   try {
-    await api.save(editing.value?.id ?? null, input)
+    savedMedium = await api.save(editing.value?.id ?? null, input)
+    if (telegraph) {
+      let updated = await api.saveTelegraph(savedMedium.id, {
+        ...telegraph.config,
+        ...(telegraph.createAccountIfMissing ? { auto_publish_enabled: false } : {}),
+      })
+      if (telegraph.createAccountIfMissing && !updated.telegraph?.has_credentials) {
+        updated = await api.createTelegraphAccount(savedMedium.id)
+        if (telegraph.config.auto_publish_enabled) {
+          updated = await api.saveTelegraph(savedMedium.id, {
+            enabled: true,
+            auto_publish_enabled: true,
+          })
+        }
+      }
+      savedMedium = updated
+    }
     editorOpen.value = false
     await loadMediums()
-    toast.add({ title: 'Medium saved', color: 'success' })
+    toast.add({
+      title: savedMedium?.telegraph?.auto_publish_enabled ? 'Telegraph auto-publish ready' : 'Medium saved',
+      color: 'success',
+    })
   }
   catch (err) {
+    if (savedMedium && !editing.value) {
+      editing.value = savedMedium
+      await loadMediums()
+    }
     saveError.value = extractErrorMessage(err, 'Could not save this medium.')
   }
   finally {
     saving.value = false
+  }
+}
+
+async function runTelegraphAction(action: 'create-account' | 'test', mediumId: number) {
+  if (telegraphBusy.value) return
+  telegraphBusy.value = true
+  saveError.value = ''
+  try {
+    const updated = action === 'create-account'
+      ? await api.createTelegraphAccount(mediumId)
+      : await api.testTelegraph(mediumId)
+    updateSelected(updated)
+    if (editing.value?.id === updated.id) editing.value = updated
+    toast.add({
+      title: action === 'create-account' ? 'Telegraph account created & verified' : 'Telegraph connection verified',
+      color: 'success',
+    })
+  }
+  catch (err) {
+    const msg = extractErrorMessage(err, 'Telegraph request failed.')
+    if (editorOpen.value) saveError.value = msg
+    toast.add({ title: 'Telegraph check failed', description: msg, color: 'error' })
+  }
+  finally {
+    telegraphBusy.value = false
+  }
+}
+
+async function toggleTelegraphAutoPublish(medium: Medium) {
+  if (telegraphBusy.value) return
+  const currentAuto = Boolean(medium.telegraph?.auto_publish_enabled)
+  telegraphBusy.value = true
+  try {
+    const updated = await api.saveTelegraph(medium.id, {
+      enabled: !currentAuto ? true : medium.telegraph?.enabled,
+      auto_publish_enabled: !currentAuto,
+    })
+    updateSelected(updated)
+    toast.add({
+      title: updated.telegraph?.auto_publish_enabled ? 'Telegraph auto-publish enabled' : 'Telegraph auto-publish paused',
+      color: 'success',
+    })
+  }
+  catch (err) {
+    toast.add({
+      title: 'Could not update Telegraph auto-publish',
+      description: extractErrorMessage(err, 'Create or test the Telegraph account first.'),
+      color: 'error',
+    })
+  }
+  finally {
+    telegraphBusy.value = false
   }
 }
 
@@ -128,6 +212,12 @@ async function archiveMedium() {
 function updateSelected(medium: Medium) {
   selected.value = medium
   mediums.value = mediums.value.map(item => item.id === medium.id ? medium : item)
+}
+
+function handlePlatformCreated(platform: MediumPlatform) {
+  if (!platforms.value.some(item => item.id === platform.id)) {
+    platforms.value = [...platforms.value, platform]
+  }
 }
 
 watch([category, appliedSearch, website, status], () => void loadMediums())
@@ -205,6 +295,14 @@ onMounted(() => {
               {{ medium.is_archived ? 'Archived' : medium.is_active ? 'Active' : 'Disabled' }}
             </UBadge>
             <UBadge v-if="medium.category === 'manual'" color="warning" variant="soft" size="sm">Manual</UBadge>
+            <UBadge
+              v-if="medium.platform_key === 'telegraph'"
+              :color="medium.telegraph?.auto_publish_enabled ? 'primary' : medium.telegraph?.connection_status === 'connected' ? 'success' : 'neutral'"
+              variant="soft"
+              size="sm"
+            >
+              {{ medium.telegraph?.auto_publish_enabled ? 'Auto-publish' : medium.telegraph?.connection_status === 'connected' ? 'Telegraph connected' : 'Setup Telegraph' }}
+            </UBadge>
           </div>
           <p class="mt-1 text-xs text-muted">{{ medium.platform_name }} · {{ mediumCategories[medium.category] }}</p>
           <a v-if="publicHttpLink(medium.profile_url)" :href="publicHttpLink(medium.profile_url)" target="_blank" rel="noopener noreferrer" class="mt-1 inline-flex items-center gap-1 text-xs text-primary">
@@ -212,23 +310,65 @@ onMounted(() => {
           </a>
         </div>
         <dl class="grid grid-cols-2 gap-2 rounded-md border border-default p-2.5 text-xs">
-          <div><dt class="text-muted">Backlink daily / monthly</dt><dd>{{ formatPostingLimit(medium.backlink_posts_per_day) }} / {{ formatPostingLimit(medium.backlink_posts_per_month) }}</dd></div>
-          <div><dt class="text-muted">Random daily / monthly</dt><dd>{{ formatPostingLimit(medium.random_posts_per_day) }} / {{ formatPostingLimit(medium.random_posts_per_month) }}</dd></div>
+          <div><dt class="text-muted">Backlink limit</dt><dd>{{ formatAccountPostingLimit(medium, 'backlink_post') }}</dd></div>
+          <div><dt class="text-muted">Random limit</dt><dd>{{ formatAccountPostingLimit(medium, 'random_post') }}</dd></div>
         </dl>
-        <p class="text-xs text-muted">{{ medium.assigned_website_ids.map(websiteName).join(', ') || 'No websites assigned' }}</p>
+        <p class="text-xs text-muted">Applies to all active websites</p>
+        <p v-if="medium.ai_instructions" class="line-clamp-2 whitespace-pre-wrap text-xs text-muted">
+          <span class="font-medium text-default">AI instructions:</span> {{ medium.ai_instructions }}
+        </p>
         <p v-if="medium.notes" class="line-clamp-3 whitespace-pre-wrap text-xs">{{ medium.notes }}</p>
-        <div v-if="medium.category === 'editorial' && medium.assigned_website_ids.length" class="space-y-1">
+        <div v-if="medium.platform_key === 'telegraph'" class="space-y-1.5 rounded-md border border-default bg-slate-50/50 p-2.5 text-xs dark:bg-slate-900/40">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="font-medium">telegra.ph integration</span>
+            <span class="text-muted">
+              {{ medium.telegraph?.author_name ? `Author: ${medium.telegraph.author_name}` : (medium.telegraph?.short_name || 'No author set') }}
+            </span>
+          </div>
+          <div class="flex flex-wrap gap-1.5">
+            <UButton
+              v-if="!medium.telegraph?.has_credentials"
+              size="xs"
+              color="primary"
+              variant="soft"
+              :loading="telegraphBusy"
+              @click="runTelegraphAction('create-account', medium.id)"
+            >
+              Create Telegraph account
+            </UButton>
+            <UButton
+              v-else
+              size="xs"
+              color="neutral"
+              variant="outline"
+              :loading="telegraphBusy"
+              @click="runTelegraphAction('test', medium.id)"
+            >
+              Test Telegraph
+            </UButton>
+            <UButton
+              size="xs"
+              :color="medium.telegraph?.auto_publish_enabled ? 'primary' : 'neutral'"
+              :variant="medium.telegraph?.auto_publish_enabled ? 'soft' : 'outline'"
+              :disabled="!medium.telegraph?.has_credentials || telegraphBusy"
+              @click="toggleTelegraphAutoPublish(medium)"
+            >
+              {{ medium.telegraph?.auto_publish_enabled ? 'Auto-publish: ON' : 'Auto-publish: OFF' }}
+            </UButton>
+          </div>
+        </div>
+        <div v-if="medium.category === 'editorial' && activeWebsites.length" class="space-y-1">
           <h3 class="text-xs font-medium">Editorial integration settings</h3>
           <div class="flex flex-wrap gap-2">
             <UButton
-              v-for="id in medium.assigned_website_ids"
-              :key="id"
-              :to="{ path: '/articles', query: { website_id: id, medium_id: medium.id } }"
+              v-for="site in activeWebsites"
+              :key="site.id"
+              :to="{ path: '/articles', query: { website_id: site.id, medium_id: medium.id } }"
               color="neutral"
               variant="outline"
               size="xs"
             >
-              {{ websiteName(id) }} CMS settings
+              {{ site.name }} CMS settings
             </UButton>
           </div>
         </div>
@@ -249,10 +389,12 @@ onMounted(() => {
       :medium="editing"
       :platforms="platforms"
       :category="category === 'all' ? 'editorial' : category"
-      :websites="sites.websitesCatalog"
       :saving="saving"
+      :telegraph-busy="telegraphBusy"
       :error="saveError"
       @save="saveMedium"
+      @platform-created="handlePlatformCreated"
+      @telegraph-action="runTelegraphAction"
     />
     <MediumPlatformsDialog v-model:open="platformsOpen" :platforms="platforms" @changed="loadPlatforms" />
     <MediumPostingTargetsDialog

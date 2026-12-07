@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { MediumCategory, MediumPlatform } from '~/types/mediums'
-import { mediumCategories } from '~/utils/mediums'
+import { mediumCategories, slugifyPlatformKey } from '~/utils/mediums'
 import { extractErrorMessage } from '~/utils/format'
 
 const props = defineProps<{ platforms: MediumPlatform[] }>()
@@ -12,6 +12,7 @@ const category = ref<MediumCategory>('editorial')
 const editing = ref<MediumPlatform | null>(null)
 const displayName = ref('')
 const key = ref('')
+const keyEdited = ref(false)
 const saving = ref(false)
 const error = ref('')
 const visible = computed(() => props.platforms.filter(platform => platform.category === category.value))
@@ -20,25 +21,37 @@ function reset() {
   editing.value = null
   displayName.value = ''
   key.value = ''
+  keyEdited.value = false
   error.value = ''
 }
 
 watch(category, reset)
 watch(open, reset)
+watch(displayName, (name) => {
+  if (!editing.value && !keyEdited.value) {
+    key.value = slugifyPlatformKey(name)
+  }
+})
 
 function edit(platform: MediumPlatform) {
   editing.value = platform
   displayName.value = platform.name
+  keyEdited.value = false
   error.value = ''
 }
 
 async function save() {
   if (!displayName.value.trim()) return
+  const normalizedKey = (key.value.trim() || slugifyPlatformKey(displayName.value)).trim()
+  if (!editing.value && !/^[a-z0-9_]+$/.test(normalizedKey)) {
+    error.value = 'Platform key must use lowercase letters, numbers, and underscores.'
+    return
+  }
   saving.value = true
   error.value = ''
   try {
     if (editing.value) await api.savePlatform(editing.value.id, { name: displayName.value.trim() })
-    else await api.createPlatform({ category: category.value, key: key.value.trim(), name: displayName.value.trim(), is_active: true })
+    else await api.createPlatform({ category: category.value, key: normalizedKey, name: displayName.value.trim(), is_active: true })
     reset()
     emit('changed')
   }
@@ -99,7 +112,7 @@ async function toggle(platform: MediumPlatform) {
           </label>
           <label v-if="!editing" class="block space-y-1 text-sm">
             <span>Platform key</span>
-            <UInput v-model="key" pattern="[a-z0-9_]+" maxlength="64" required placeholder="custom_community" class="w-full" />
+            <UInput v-model="key" pattern="[a-z0-9_]+" maxlength="64" required placeholder="custom_community" class="w-full" @update:model-value="keyEdited = true" />
           </label>
           <div class="flex justify-end gap-2">
             <UButton v-if="editing" type="button" size="sm" color="neutral" variant="ghost" :disabled="saving" @click="reset">Cancel edit</UButton>

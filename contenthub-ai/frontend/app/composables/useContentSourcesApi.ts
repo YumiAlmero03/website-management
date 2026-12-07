@@ -21,8 +21,8 @@ export function useContentSourcesApi() {
       request<ContentSource>(id === null ? root : path(id), { method: id === null ? 'POST' : 'PATCH', body }),
     archive: (id: number) => request<ContentSource>(`${path(id)}/archive`, { method: 'POST' }),
     restore: (id: number) => request<ContentSource>(`${path(id)}/restore`, { method: 'POST' }),
-    refresh: (id: number, websiteId: number) =>
-      request<AutomationJob>(`${path(id)}/refresh`, { method: 'POST', body: { website_id: websiteId } }),
+    refresh: (id: number, websiteId?: number) =>
+      request<AutomationJob>(`${path(id)}/refresh`, { method: 'POST', body: websiteId ? { website_id: websiteId } : {} }),
     items: (id: number) => request<ContentSourceItem[]>(`${path(id)}/items`),
     sports: (id: number) => request<SportsScheduleItem[]>(`${path(id)}/sports`),
     addMatch: (id: number, body: SportsScheduleInput) =>

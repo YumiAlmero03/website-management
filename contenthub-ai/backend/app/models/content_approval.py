@@ -4,6 +4,7 @@ from datetime import datetime
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     DateTime,
     ForeignKey,
     Index,
@@ -49,6 +50,12 @@ class ContentApproval(TimestampMixin, Base):
         nullable=False,
         default="pending_review",
         server_default="pending_review",
+    )
+    exclude_from_backlinks: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("0"),
     )
     classified_content_type: Mapped[str] = mapped_column(
         String(32), nullable=False, default="page", server_default="page"

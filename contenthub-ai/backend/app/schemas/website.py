@@ -83,6 +83,11 @@ class WebsiteCreateRequest(BaseModel):
     llms_url: str | None = Field(default=None, max_length=500)
     api_endpoint: str | None = Field(default=None, max_length=500)
     gsc_property_url: str | None = Field(default=None, max_length=500)
+    google_index_auto_submit: bool = False
+    google_index_submit_hour: int = Field(default=11, ge=0, le=23)
+    google_index_submit_minute: int = Field(default=0, ge=0, le=59)
+    google_index_daily_limit: int = Field(default=200, ge=1, le=2000)
+    google_index_submit_sitemap: bool = True
     article_url_patterns: list[str] = Field(default_factory=list)
     excluded_url_patterns: list[str] = Field(default_factory=list)
     scan_interval_minutes: int = Field(default=1440, ge=15, le=43200)
@@ -126,6 +131,11 @@ class WebsiteUpdateRequest(BaseModel):
     llms_url: str | None = Field(default=None, max_length=500)
     api_endpoint: str | None = Field(default=None, max_length=500)
     gsc_property_url: str | None = Field(default=None, max_length=500)
+    google_index_auto_submit: bool | None = None
+    google_index_submit_hour: int | None = Field(default=None, ge=0, le=23)
+    google_index_submit_minute: int | None = Field(default=None, ge=0, le=59)
+    google_index_daily_limit: int | None = Field(default=None, ge=1, le=2000)
+    google_index_submit_sitemap: bool | None = None
     article_url_patterns: list[str] | None = None
     excluded_url_patterns: list[str] | None = None
     scan_interval_minutes: int | None = Field(default=None, ge=15, le=43200)
@@ -192,6 +202,13 @@ class WebsiteResponse(BaseModel):
     gsc_property_url: str | None = None
     gsc_property_verified_at: datetime | None = None
     gsc_service_account_configured: bool = False
+    google_index_auto_submit: bool = False
+    google_index_submit_hour: int = 11
+    google_index_submit_minute: int = 0
+    google_index_daily_limit: int = 200
+    google_index_submit_sitemap: bool = True
+    google_index_last_submitted_at: datetime | None = None
+    google_index_last_submit_summary: dict[str, Any] | None = None
     article_url_patterns: list[str] = Field(default_factory=list)
     excluded_url_patterns: list[str] = Field(default_factory=list)
     scan_interval_minutes: int

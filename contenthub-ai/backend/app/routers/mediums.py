@@ -6,7 +6,12 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.orm import Session
 
-from app.core.dependencies import get_db_session, require_admin, require_csrf
+from app.core.dependencies import (
+    get_article_publishing_service,
+    get_db_session,
+    require_admin,
+    require_csrf,
+)
 from app.schemas.medium import (
     ManualTaskComplete,
     ManualTaskCreate,
@@ -28,8 +33,10 @@ from app.schemas.medium import (
     ReservationList,
     ReservationResponse,
     SocialProfileLinkRequest,
+    TelegraphMediumConfig,
 )
 from app.services.auth_service import AuthenticatedSession
+from app.services.editorial.article_publishing_service import ArticlePublishingService
 from app.services.mediums import MediumService
 
 router = APIRouter(prefix="/mediums", tags=["Mediums"])
@@ -40,6 +47,7 @@ def get_medium_service(db: Annotated[Session, Depends(get_db_session)]) -> Mediu
 
 
 Service = Annotated[MediumService, Depends(get_medium_service)]
+PubService = Annotated[ArticlePublishingService, Depends(get_article_publishing_service)]
 ReadAdmin = Annotated[AuthenticatedSession, Depends(require_admin)]
 WriteAdmin = Annotated[AuthenticatedSession, Depends(require_csrf)]
 TaskStatus = Literal["pending", "completed", "cancelled"]
@@ -292,6 +300,40 @@ def medium_manual_tasks(
             limit=limit,
         )
     )
+
+
+@router.put("/{medium_id}/telegraph", response_model=MediumResponse)
+def configure_telegraph_medium(
+    medium_id: int,
+    data: TelegraphMediumConfig,
+    _admin: WriteAdmin,
+    service: Service,
+    pub_service: PubService,
+) -> MediumResponse:
+    pub_service.configure_telegraph_medium(medium_id, data.model_dump(exclude_unset=True))
+    return service.get_medium(medium_id)
+
+
+@router.post("/{medium_id}/telegraph/create-account", response_model=MediumResponse)
+def create_telegraph_medium_account(
+    medium_id: int,
+    _admin: WriteAdmin,
+    service: Service,
+    pub_service: PubService,
+) -> MediumResponse:
+    pub_service.create_telegraph_medium_account(medium_id)
+    return service.get_medium(medium_id)
+
+
+@router.post("/{medium_id}/telegraph/test", response_model=MediumResponse)
+def test_telegraph_medium(
+    medium_id: int,
+    _admin: WriteAdmin,
+    service: Service,
+    pub_service: PubService,
+) -> MediumResponse:
+    pub_service.test_telegraph_medium(medium_id)
+    return service.get_medium(medium_id)
 
 
 @router.post(

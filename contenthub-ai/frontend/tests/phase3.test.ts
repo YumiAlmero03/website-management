@@ -19,7 +19,8 @@ describe('Phase 3 navigation & AI helpers', () => {
     expect(ai?.phase).toBe(3)
     expect(SIDEBAR_MODULES.find((m) => m.id === 'connected-accounts')?.implemented).toBe(true)
     expect(SIDEBAR_MODULES.find((m) => m.id === 'publishing-calendar')?.implemented).toBe(true)
-    expect(SIDEBAR_MODULES.find((m) => m.id === 'editorial-planner')?.implemented).toBeFalsy()
+    expect(SIDEBAR_MODULES.find((m) => m.id === 'keyword-research')?.implemented).toBe(true)
+    expect(SIDEBAR_MODULES.find((m) => m.id === 'editorial-planner')?.implemented).toBe(true)
     expect(SIDEBAR_MODULES.find((m) => m.id === 'articles')?.implemented).toBeFalsy()
   })
 

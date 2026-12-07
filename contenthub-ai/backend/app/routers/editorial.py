@@ -1,6 +1,6 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Body, Depends, Query, Request, status
+from fastapi import APIRouter, Body, Depends, Query, Request, Response, status
 
 from app.core.dependencies import (
     extract_client_ip,
@@ -37,6 +37,10 @@ from app.schemas.editorial import (
     ManualArticlePublishRequest,
     SeoValidationResult,
     TelegraphAccountCreateRequest,
+    TopicSuggestRequest,
+    TopicSuggestResponse,
+    WeeklyPlanGenerateRequest,
+    WeeklyPlanGenerateResponse,
 )
 from app.services.ai.generation_service import AiGenerationService
 from app.services.auth_service import AuthenticatedSession
@@ -166,6 +170,25 @@ def list_editorial_plans(
 
 
 @router.post(
+    "/weekly-plans",
+    response_model=WeeklyPlanGenerateResponse,
+    dependencies=[Depends(require_csrf)],
+)
+def generate_weekly_plan_unified(
+    data: WeeklyPlanGenerateRequest,
+    admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    service: Annotated[EditorialService, Depends(get_editorial_service)],
+) -> WeeklyPlanGenerateResponse:
+    result = service.generate_weekly_plan(
+        starts_at=data.starts_at,
+        ends_at=data.ends_at,
+        website_id=data.website_id,
+        user_id=admin.user.id,
+    )
+    return WeeklyPlanGenerateResponse.model_validate(result)
+
+
+@router.post(
     "/websites/{website_id}/plans",
     response_model=EditorialPlanResponse,
     dependencies=[Depends(require_csrf)],
@@ -219,6 +242,28 @@ def create_editorial_topic(
     )
 
 
+@router.post(
+    "/websites/{website_id}/topics/suggest",
+    response_model=TopicSuggestResponse,
+    dependencies=[Depends(require_csrf)],
+)
+def suggest_editorial_topics(
+    website_id: int,
+    data: TopicSuggestRequest,
+    _admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    service: Annotated[EditorialService, Depends(get_editorial_service)],
+) -> TopicSuggestResponse:
+    return TopicSuggestResponse.model_validate(
+        service.suggest_topics(
+            website_id,
+            post_type=data.post_type,
+            medium_id=data.medium_id,
+            count=data.count,
+            seed_hint=data.seed_hint,
+        )
+    )
+
+
 @router.patch(
     "/websites/{website_id}/topics/{topic_id}",
     response_model=EditorialTopicResponse,
@@ -228,12 +273,32 @@ def update_editorial_topic(
     website_id: int,
     topic_id: int,
     data: EditorialTopicUpdateRequest,
-    _admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    admin: Annotated[AuthenticatedSession, Depends(require_admin)],
     service: Annotated[EditorialService, Depends(get_editorial_service)],
 ) -> EditorialTopicResponse:
     return EditorialTopicResponse.model_validate(
-        service.update_topic(website_id, topic_id, data.model_dump(exclude_unset=True))
+        service.update_topic(
+            website_id,
+            topic_id,
+            data.model_dump(exclude_unset=True),
+            user_id=admin.user.id,
+        )
     )
+
+
+@router.delete(
+    "/websites/{website_id}/topics/{topic_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_csrf)],
+)
+def delete_editorial_topic(
+    website_id: int,
+    topic_id: int,
+    _admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    service: Annotated[EditorialService, Depends(get_editorial_service)],
+) -> Response:
+    service.delete_topic(website_id, topic_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.post(

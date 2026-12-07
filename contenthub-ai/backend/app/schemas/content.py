@@ -86,6 +86,7 @@ class ContentListItemResponse(BaseModel):
     google_index_status: str = "uninspected"
     google_index_verified_at: datetime | None = None
     google_index_last_attempt_at: datetime | None = None
+    google_index_last_submitted_at: datetime | None = None
     google_index_coverage_state: str | None = None
     google_index_verdict: str | None = None
 

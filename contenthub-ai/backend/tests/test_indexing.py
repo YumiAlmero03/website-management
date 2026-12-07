@@ -557,3 +557,56 @@ def test_daily_budget_is_shared_across_websites(test_settings: Settings) -> None
 
     assert limits == [75, 125]
     assert service._verify_published_backlinks.call_count == 2
+
+
+def test_submit_routes_require_csrf_and_forward_website_schedule_flags(
+    app: Any,
+    auth_client: tuple[Any, str],
+) -> None:
+    client, csrf = auth_client
+    ran_at = datetime(2026, 12, 3, 11, 30)
+    service = Mock()
+    service.submit_website_to_google.return_value = {
+        "website_id": 1,
+        "status": "completed",
+        "urls_targeted": 3,
+        "urls_submitted": 3,
+        "urls_failed": 0,
+        "urls_skipped": 0,
+        "sitemaps_submitted": 1,
+        "sitemaps_failed": 0,
+        "sitemap_urls": ["https://example.com/sitemap_index.xml"],
+        "permission_denied": False,
+        "quota_exceeded": False,
+        "message": "Submitted 3/3 URL(s) via Google Indexing API.",
+        "ran_at": ran_at,
+    }
+    service.run_scheduled_google_submissions.return_value = {
+        "evaluated": 1,
+        "ran": 1,
+        "skipped": 0,
+        "failed": 0,
+        "total_urls_submitted": 3,
+        "total_sitemaps_submitted": 1,
+        "websites": [],
+    }
+    app.dependency_overrides[get_indexing_service] = lambda: service
+
+    missing_csrf = client.post("/api/v1/indexing/websites/1/submit")
+    sub_res = client.post(
+        "/api/v1/indexing/websites/1/submit",
+        headers={"X-CSRF-Token": csrf},
+    )
+    sched_res = client.post(
+        "/api/v1/indexing/submit-scheduled?force=true",
+        headers={"X-CSRF-Token": csrf},
+    )
+
+    assert missing_csrf.status_code == 403
+    assert sub_res.status_code == 200
+    assert sub_res.json()["urls_submitted"] == 3
+    assert sub_res.json()["sitemaps_submitted"] == 1
+    assert sched_res.status_code == 200
+    assert sched_res.json()["ran"] == 1
+    service.submit_website_to_google.assert_called_once_with(1)
+    service.run_scheduled_google_submissions.assert_called_once_with(force=True)

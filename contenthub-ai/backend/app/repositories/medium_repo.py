@@ -6,6 +6,7 @@ from urllib.parse import urlsplit
 from sqlalchemy import case, or_, select
 from sqlalchemy.orm import Session
 
+from app.core.exceptions import NotFoundError
 from app.models.content_approval import ContentApproval
 from app.models.content_keyword import ContentKeyword
 from app.models.editorial import ArticlePublishingProfile
@@ -40,6 +41,46 @@ class MediumRepository:
             )
         )
 
+    def create_for_legacy_profile(
+        self,
+        *,
+        category: str,
+        platform_key: str,
+        account_name: str,
+        profile_url: str | None,
+        website_id: int,
+        is_active: bool = True,
+    ) -> Medium:
+        """Associate a new native profile in its caller's transaction."""
+        key = platform_key.strip().lower()
+        if category == "social":
+            key = {"custom_social": "custom", "x": "twitter", "x_twitter": "twitter"}.get(key, key)
+        platform = self.platform_by_key(category, key)
+        if platform is None:
+            raise NotFoundError("Medium platform not found for the publishing profile.")
+
+        url = (profile_url or "").strip()
+        try:
+            parts = urlsplit(url)
+            valid_url = (
+                parts.scheme in {"http", "https"}
+                and bool(parts.hostname)
+                and parts.username is None
+                and parts.password is None
+            )
+        except ValueError:
+            valid_url = False
+        medium = Medium(
+            platform_id=platform.id,
+            account_name=account_name,
+            profile_url=url if valid_url else None,
+            is_active=is_active and platform.is_active,
+        )
+        self.db.add(medium)
+        self.db.flush()
+        self.db.add(WebsiteMediumAssignment(medium_id=medium.id, website_id=website_id))
+        return medium
+
     def platforms(self, category: str | None) -> list[MediumPlatform]:
         stmt = select(MediumPlatform)
         if category is not None:
@@ -48,6 +89,16 @@ class MediumRepository:
 
     def website_ids(self, website_ids: set[int]) -> set[int]:
         return set(self.db.scalars(select(Website.id).where(Website.id.in_(website_ids))))
+
+    def active_website_ids(self) -> list[int]:
+        return list(
+            self.db.scalars(
+                select(Website.id).where(Website.status == "active").order_by(Website.id)
+            )
+        )
+
+    def website_status(self, website_id: int) -> str | None:
+        return self.db.scalar(select(Website.status).where(Website.id == website_id))
 
     def mediums(
         self,
@@ -78,10 +129,10 @@ class MediumRepository:
             )
         if website_id is not None:
             stmt = stmt.where(
-                select(WebsiteMediumAssignment.medium_id)
+                select(Website.id)
                 .where(
-                    WebsiteMediumAssignment.medium_id == Medium.id,
-                    WebsiteMediumAssignment.website_id == website_id,
+                    Website.id == website_id,
+                    Website.status == "active",
                 )
                 .exists(),
             )
@@ -177,6 +228,7 @@ class MediumRepository:
                 WebsiteContent.url.in_(exact_urls),
                 WebsiteContent.content_hash == ContentApproval.submitted_content_hash,
                 ContentApproval.status == "approved",
+                ContentApproval.exclude_from_backlinks.is_(False),
                 ContentKeyword.approval_status == "approved",
                 ContentKeyword.focus_keyphrase != "",
             )
@@ -192,6 +244,7 @@ class MediumRepository:
         end: datetime,
         *,
         lock: bool = False,
+        exclude_key_prefix: str | None = None,
     ) -> list[tuple[str, str, datetime, int]]:
         # The reservation date consumes capacity until publication. A published
         # slot instead counts on the verified or administrator-reported publish date.
@@ -205,6 +258,8 @@ class MediumRepository:
             effective_at,
             MediumReservation.website_id,
         ).where(MediumReservation.medium_id == medium_id, effective_at >= start, effective_at < end)
+        if exclude_key_prefix:
+            stmt = stmt.where(~MediumReservation.idempotency_key.startswith(exclude_key_prefix))
         if lock:
             stmt = stmt.with_for_update()
         return list(self.db.execute(stmt).tuples())
@@ -245,17 +300,33 @@ class MediumRepository:
         self,
         medium_id: int,
         key: str,
+        *,
+        lock: bool = False,
     ) -> MediumReservation | None:
+        stmt = select(MediumReservation).where(
+            MediumReservation.medium_id == medium_id,
+            MediumReservation.idempotency_key == key,
+        )
+        if lock:
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
+        return self.db.scalar(stmt)
+
+    def active_reservations_by_key_prefix(
+        self,
+        medium_id: int,
+        prefix: str,
+    ) -> list[MediumReservation]:
         stmt = (
             select(MediumReservation)
             .where(
                 MediumReservation.medium_id == medium_id,
-                MediumReservation.idempotency_key == key,
+                MediumReservation.idempotency_key.startswith(prefix),
+                MediumReservation.status.in_(("planned", "reserved")),
             )
             .with_for_update()
             .execution_options(populate_existing=True)
         )
-        return self.db.scalar(stmt)
+        return list(self.db.scalars(stmt))
 
     def manual_task(
         self,

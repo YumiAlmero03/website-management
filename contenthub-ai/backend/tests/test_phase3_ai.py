@@ -1249,3 +1249,59 @@ def test_scenarios_30_to_35_quotas_usage_workers_autoscan_cli_and_isolation(
     args_batch = parser.parse_args(["run-pending-ai-jobs", "--limit", "5"])
     assert args_single.command == "run-ai-job" and args_single.job_id == 19
     assert args_batch.command == "run-pending-ai-jobs" and args_batch.limit == 5
+
+
+def test_localai_provider_generate_topics_parses_think_blocks_and_handles_offline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services.ai.localai import LocalAiProvider
+
+    provider = LocalAiProvider()
+
+    def _ok_request(_self, _base_url, _method, _path, **_kwargs):
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": (
+                                "<think>drafting response</think>\n"
+                                '```json\n{"topics": [{"title": "Async Queue Patterns", '
+                                '"focus_keyphrase": "async queue patterns", '
+                                '"secondary_keywords": ["workers", "retries"], '
+                                '"angle": "Architecture guide"}]}\n```'
+                            )
+                        }
+                    }
+                ]
+            },
+            request=httpx.Request("POST", "http://127.0.0.1:8081/v1/chat/completions"),
+        )
+
+    monkeypatch.setattr(LocalAiProvider, "_request", _ok_request)
+    items = provider.generate_topics(
+        base_url="http://127.0.0.1:8081/v1",
+        api_key="",
+        model_name="qwen3.8-9b-q4",
+        system_instruction="Suggest topics",
+        user_prompt="Backend scaling",
+    )
+    assert len(items) == 1
+    assert items[0].title == "Async Queue Patterns"
+    assert items[0].secondary_keywords == ["workers", "retries"]
+
+    def _offline_request(_self, _base_url, _method, _path, **_kwargs):
+        raise httpx.ConnectError("Connection refused")
+
+    monkeypatch.setattr(LocalAiProvider, "_request", _offline_request)
+    assert (
+        provider.generate_topics(
+            base_url="http://127.0.0.1:8081/v1",
+            api_key="",
+            model_name="qwen3.8-9b-q4",
+            system_instruction="Suggest topics",
+            user_prompt="Backend scaling",
+        )
+        == []
+    )

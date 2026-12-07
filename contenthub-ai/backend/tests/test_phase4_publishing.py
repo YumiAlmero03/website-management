@@ -599,6 +599,11 @@ def test_publish_confirm_guard_idempotency_timeout_reconcile_and_backoff(
     client, csrf = auth_client
     mode: dict[str, str] = {"fb": "timeout_then_exists"}
 
+    class AvailableHealthService(HealthService):
+        def get_system_resources(self, effective_settings: Any = None) -> SystemResourcesInfo:
+            info = super().get_system_resources(effective_settings=effective_settings)
+            return info.model_copy(update={"guardian_status": "normal", "guardian_reasons": []})
+
     def fb_dynamic_handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
         if path.endswith("/page_101"):
@@ -677,6 +682,9 @@ def test_publish_confirm_guard_idempotency_timeout_reconcile_and_backoff(
         memory_repos=memory_repos,
         db_diagnostic_ok=db_diagnostic_ok,
         transport=httpx.MockTransport(fb_dynamic_handler),
+        health_service=AvailableHealthService(
+            settings=test_settings, db_checker=lambda: db_diagnostic_ok
+        ),
     )
     v_res = svc.execute_job(j1["id"], worker_id="w1")
     assert v_res.status == "verification_required"

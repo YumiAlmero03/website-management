@@ -8,25 +8,22 @@ import { publicHttpLink } from '~/utils/mediums'
 
 const api = useContentSourcesApi()
 const mediumApi = useMediumsApi()
-const sites = useUiStore()
 const toast = useToast()
 const sources = ref<ContentSource[]>([])
 const mediums = ref<Medium[]>([])
 const search = ref('')
 const type = ref<ContentSourceType | ''>('')
-const website = ref<number | null>(null)
 const status = ref<'all' | 'active' | 'disabled' | 'archived'>('all')
 const loading = ref(false)
 const error = ref('')
 const editorOpen = ref(false)
 const itemsOpen = ref(false)
 const archiveOpen = ref(false)
-const refreshOpen = ref(false)
 const editing = ref<ContentSource | null>(null)
 const selected = ref<ContentSource | null>(null)
 const archiveTarget = ref<ContentSource | null>(null)
-const refreshWebsiteId = ref<number | null>(null)
 const saving = ref(false)
+const refreshingId = ref<number | null>(null)
 const actionError = ref('')
 let version = 0
 
@@ -42,20 +39,12 @@ const visible = computed(() => {
   )
 })
 
-function siteName(id: number) {
-  return sites.websitesCatalog.find(site => site.id === id)?.name ?? `Website #${id}`
-}
-
-function mediumName(id: number) {
-  return mediums.value.find(medium => medium.id === id)?.account_name ?? `Medium #${id}`
-}
-
 async function load() {
   const current = ++version
   loading.value = true
   error.value = ''
   try {
-    const response = await api.list({ website_id: website.value ?? undefined, include_archived: status.value === 'archived' })
+    const response = await api.list({ include_archived: status.value === 'archived' })
     if (current === version) sources.value = response
   }
   catch (err) {
@@ -68,10 +57,10 @@ async function load() {
 
 async function loadMediums() {
   try {
-    mediums.value = (await mediumApi.list({ include_archived: true })).items
+    mediums.value = (await mediumApi.list({ include_archived: false })).items
   }
-  catch (err) {
-    toast.add({ title: 'Could not load assigned mediums', description: extractErrorMessage(err), color: 'error' })
+  catch {
+    mediums.value = []
   }
 }
 
@@ -117,41 +106,38 @@ async function updateStatus(source: ContentSource, action: 'toggle' | 'archive' 
   }
 }
 
-function openRefresh(source: ContentSource) {
-  selected.value = source
-  refreshWebsiteId.value = website.value !== null && source.website_ids.includes(website.value)
-    ? website.value
-    : source.website_ids[0] ?? null
-  actionError.value = ''
-  refreshOpen.value = true
-}
-
-async function refreshSources() {
-  if (!selected.value || refreshWebsiteId.value === null) return
-  saving.value = true
-  actionError.value = ''
+async function refreshSource(source: ContentSource) {
+  if (refreshingId.value !== null) return
+  refreshingId.value = source.id
   try {
-    const job = await api.refresh(selected.value.id, refreshWebsiteId.value)
+    const job = await api.refresh(source.id)
     if (job.status === 'blocked' || job.status === 'failed') {
-      actionError.value = job.dependency_reason || job.error || `Job #${job.id} is ${job.status}. Open Automation for details.`
+      toast.add({
+        title: 'Refresh failed',
+        description: job.dependency_reason || job.error || `Job #${job.id} is ${job.status}.`,
+        color: 'error',
+      })
       return
     }
-    refreshOpen.value = false
+    await load()
     toast.add({ title: `Source refresh job #${job.id} requested`, color: 'success' })
   }
   catch (err) {
-    actionError.value = extractErrorMessage(err, 'Could not request a refresh.')
+    toast.add({
+      title: 'Could not refresh source',
+      description: extractErrorMessage(err, 'Could not request a refresh.'),
+      color: 'error',
+    })
   }
   finally {
-    saving.value = false
+    refreshingId.value = null
   }
 }
 
-watch([website, status], () => void load())
+watch(status, () => void load())
 onMounted(() => {
   void load()
   void loadMediums()
-  if (!sites.filtersLoaded) void sites.refreshGlobalSelectors()
 })
 </script>
 
@@ -178,13 +164,6 @@ onMounted(() => {
         <select v-model="type" class="block h-8 rounded-md border border-default bg-default px-2">
           <option value="">All types</option>
           <option v-for="(label, value) in sourceTypes" :key="value" :value="value">{{ label }}</option>
-        </select>
-      </label>
-      <label class="space-y-1 text-xs">
-        <span>Website</span>
-        <select v-model="website" class="block h-8 rounded-md border border-default bg-default px-2">
-          <option :value="null">All websites</option>
-          <option v-for="site in sites.websitesCatalog" :key="site.id" :value="site.id">{{ site.name }}</option>
         </select>
       </label>
       <label class="space-y-1 text-xs">
@@ -219,8 +198,6 @@ onMounted(() => {
         <div class="flex flex-wrap gap-1">
           <UBadge v-for="mode in source.usage_modes" :key="mode" color="neutral" variant="outline" size="sm">{{ sourceUsageModes[mode] }}</UBadge>
         </div>
-        <p class="text-xs text-muted">{{ source.website_ids.map(siteName).join(', ') || 'No websites assigned' }}</p>
-        <p v-if="source.medium_ids.length" class="text-xs text-muted">{{ source.medium_ids.map(mediumName).join(', ') }}</p>
         <dl class="space-y-1 rounded-md border border-default p-2.5 text-xs">
           <div class="flex justify-between gap-2"><dt class="text-muted">Retrieval</dt><dd>{{ humanizeCategory(source.retrieval_status) }}</dd></div>
           <div class="flex justify-between gap-2"><dt class="text-muted">Last checked</dt><dd>{{ formatDateTime(source.last_checked_at) }}</dd></div>
@@ -231,7 +208,7 @@ onMounted(() => {
         <div class="mt-auto flex flex-wrap gap-1.5 border-t border-default pt-3">
           <UButton color="neutral" variant="outline" size="xs" @click="selected = source; itemsOpen = true">View records</UButton>
           <template v-if="!source.archived_at">
-            <UButton v-if="source.is_active && source.website_ids.length && source.source_type !== 'manual_reference'" size="xs" variant="soft" :disabled="saving" @click="openRefresh(source)">Refresh website sources</UButton>
+            <UButton v-if="source.is_active && source.source_type !== 'manual_reference'" size="xs" variant="soft" :loading="refreshingId === source.id" :disabled="saving" @click="refreshSource(source)">Refresh source</UButton>
             <UButton color="neutral" variant="ghost" size="xs" :disabled="saving" @click="openEditor(source)">Edit</UButton>
             <UButton color="neutral" variant="ghost" size="xs" :disabled="saving" @click="updateStatus(source, 'toggle')">{{ source.is_active ? 'Disable' : 'Enable' }}</UButton>
             <UButton color="error" variant="ghost" size="xs" :disabled="saving" @click="archiveTarget = source; archiveOpen = true">Archive</UButton>
@@ -245,27 +222,11 @@ onMounted(() => {
       v-model:open="editorOpen"
       :source="editing"
       :mediums="mediums"
-      :websites="sites.websitesCatalog"
       :saving="saving"
       :error="actionError"
       @save="saveSource"
     />
     <ContentSourceItemsDialog v-model:open="itemsOpen" :source="selected" />
-    <UModal v-model:open="refreshOpen" title="Refresh website sources">
-      <template #body>
-        <form class="space-y-3" @submit.prevent="refreshSources">
-          <p class="text-sm text-muted">Queue a refresh of eligible sources assigned to the selected website.</p>
-          <label class="space-y-1 text-sm">
-            <span>Website</span>
-            <select v-model="refreshWebsiteId" required class="w-full rounded-md border border-default bg-default px-3 py-2">
-              <option v-for="id in selected?.website_ids ?? []" :key="id" :value="id">{{ siteName(id) }}</option>
-            </select>
-          </label>
-          <UAlert v-if="actionError" color="error" variant="soft" :description="actionError" />
-          <UButton type="submit" :loading="saving">Queue refresh</UButton>
-        </form>
-      </template>
-    </UModal>
     <AppConfirmDialog
       v-model:open="archiveOpen"
       title="Archive content source?"

@@ -119,6 +119,7 @@ class AutomationIntegrationRepository:
                 WebsiteContent.extraction_status == "extracted",
                 WebsiteContent.content_type == "blog_post",
                 ContentApproval.status == "approved",
+                ContentApproval.exclude_from_backlinks.is_(False),
                 ContentApproval.submitted_content_hash == WebsiteContent.content_hash,
                 ContentKeyword.approval_status == "approved",
                 ~existing_job,

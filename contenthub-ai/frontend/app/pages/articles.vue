@@ -81,6 +81,7 @@ interface ArticlePublishingProfile {
   account_id: string | null
   has_credentials: boolean
   enabled: boolean
+  auto_publish_enabled?: boolean
   connection_status: string
 }
 
@@ -151,6 +152,7 @@ const telegraphShortName = ref('')
 const telegraphAuthor = ref('')
 const telegraphAuthorUrl = ref('')
 const telegraphAccessToken = ref('')
+const telegraphAutoPublish = ref(false)
 const profileName = ref('')
 const profileDestinationUrl = ref('')
 const profileApiUrl = ref('')
@@ -594,6 +596,7 @@ function selectProfileForEditing(profile: ArticlePublishingProfile) {
   telegraphAuthor.value = profile.settings_json?.author_name ?? ''
   telegraphAuthorUrl.value = profile.settings_json?.author_url ?? ''
   telegraphAccessToken.value = ''
+  telegraphAutoPublish.value = Boolean(profile.auto_publish_enabled)
   blogOptions.value = []
   bloggerBlog.value = ''
   wordpressUsername.value = ''
@@ -615,6 +618,7 @@ function clearProfileForm() {
   telegraphAuthor.value = ''
   telegraphAuthorUrl.value = ''
   telegraphAccessToken.value = ''
+  telegraphAutoPublish.value = false
   blogOptions.value = []
   bloggerBlog.value = ''
   profileName.value = ''
@@ -695,6 +699,9 @@ async function savePublishingProfile() {
       ...(apiUrl !== (existing?.api_url ?? null) ? { api_url: apiUrl } : {}),
       ...(account !== (existing?.account_id ?? null) ? { account_id: account } : {}),
       ...(Object.keys(credentials).length ? { credentials } : {}),
+      ...(existing && platform === 'telegraph' && existing.connection_status === 'connected' && !Object.keys(credentials).length
+        ? { auto_publish_enabled: telegraphAutoPublish.value }
+        : {}),
       settings,
     }
     const siteId = websiteId.value
@@ -823,6 +830,28 @@ async function togglePublishingProfile(profile: ArticlePublishingProfile) {
     toast.add({
       title: 'Could not update CMS profile',
       description: extractErrorMessage(error, 'Test the connection before enabling it.'),
+      color: 'error',
+    })
+  }
+}
+
+async function toggleTelegraphAutoPublish(profile: ArticlePublishingProfile) {
+  if (!websiteId.value || profile.platform !== 'telegraph') return
+  try {
+    const updated = await request<ArticlePublishingProfile>(
+      `/api/v1/editorial/websites/${websiteId.value}/publishing-profiles/${profile.id}`,
+      { method: 'PATCH', body: { auto_publish_enabled: !profile.auto_publish_enabled } },
+    )
+    replaceCmsProfile(updated)
+    toast.add({
+      title: updated.auto_publish_enabled ? 'Telegraph auto-publish enabled' : 'Telegraph auto-publish paused',
+      color: 'success',
+    })
+  }
+  catch (error) {
+    toast.add({
+      title: 'Could not update Telegraph auto-publish',
+      description: extractErrorMessage(error, 'Test the Telegraph connection before enabling auto-publish.'),
       color: 'error',
     })
   }
@@ -1196,6 +1225,7 @@ onMounted(async () => {
                 <strong>{{ profile.name }}</strong>
                 <span class="ml-2 text-slate-500">{{ profile.platform }} · {{ profile.connection_status }}</span>
                 <span v-if="profile.enabled" class="ml-2 text-green-700 dark:text-green-400">enabled</span>
+                <span v-if="profile.auto_publish_enabled" class="ml-2 text-primary-700 dark:text-primary-400">auto-publish</span>
               </button>
               <div class="flex gap-2">
                 <UButton v-if="profile.platform === 'telegraph' && !profile.has_credentials" size="xs" color="neutral" variant="outline" @click="telegraphTarget = profile; telegraphConfirm = true">
@@ -1212,6 +1242,16 @@ onMounted(async () => {
                   @click="togglePublishingProfile(profile)"
                 >
                   {{ profile.enabled ? 'Disable' : 'Enable' }}
+                </UButton>
+                <UButton
+                  v-if="profile.platform === 'telegraph'"
+                  size="xs"
+                  :color="profile.auto_publish_enabled ? 'primary' : 'neutral'"
+                  variant="outline"
+                  :disabled="profile.connection_status !== 'connected'"
+                  @click="toggleTelegraphAutoPublish(profile)"
+                >
+                  {{ profile.auto_publish_enabled ? 'Auto-publish ON' : 'Auto-publish OFF' }}
                 </UButton>
               </div>
             </li>
@@ -1297,6 +1337,10 @@ onMounted(async () => {
               <label class="space-y-1 text-sm"><span>Author name</span><UInput v-model="telegraphAuthor" maxlength="128" /></label>
               <label class="space-y-1 text-sm"><span>Author URL</span><UInput v-model="telegraphAuthorUrl" type="url" maxlength="512" /></label>
               <label class="space-y-1 text-sm"><span>Existing access token</span><UInput v-model="telegraphAccessToken" type="password" autocomplete="new-password" /></label>
+              <label v-if="editingProfileId" class="flex items-center gap-2 text-sm md:col-span-2">
+                <USwitch v-model="telegraphAutoPublish" :disabled="Boolean(telegraphAccessToken.trim())" />
+                <span>Auto-publish approved and scheduled articles to Telegra.ph</span>
+              </label>
             </template>
             <div class="flex flex-wrap items-center gap-2 md:col-span-2">
               <UButton type="submit" color="neutral" variant="outline" :disabled="saving || !cmsPlatformChoices.length">
@@ -1356,7 +1400,7 @@ onMounted(async () => {
               :disabled="saving || generationActive || draftDirty || draftSaving"
               @click="generateArticle"
             >
-              <Sparkles class="mr-1 h-4 w-4" /> Generate with Gemini
+              <Sparkles class="mr-1 h-4 w-4" /> Generate draft (AI)
             </UButton>
             <UButton
               v-if="generationJob && ['queued', 'processing', 'deferred'].includes(generationJob.status)"

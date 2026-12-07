@@ -103,6 +103,11 @@ class InMemorySocialProfileRepository:
     ) -> str | None:
         return None
 
+    def medium_ai_instructions(
+        self, profile: SocialProfile, platform_key: str
+    ) -> str:
+        return ""
+
     def create(self, data: dict[str, Any]) -> SocialProfile:
         self._seq += 1
         now = utc_now_naive()

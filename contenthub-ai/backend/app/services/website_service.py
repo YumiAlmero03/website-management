@@ -173,6 +173,29 @@ class WebsiteService:
             gsc_property_url=site.gsc_property_url,
             gsc_property_verified_at=ensure_utc(site.gsc_property_verified_at),
             gsc_service_account_configured=bool(site.encrypted_gsc_service_account_json),
+            google_index_auto_submit=bool(getattr(site, "google_index_auto_submit", False)),
+            google_index_submit_hour=(
+                11
+                if (raw_hour := getattr(site, "google_index_submit_hour", None)) is None
+                else int(raw_hour)
+            ),
+            google_index_submit_minute=(
+                0
+                if (raw_min := getattr(site, "google_index_submit_minute", None)) is None
+                else int(raw_min)
+            ),
+            google_index_daily_limit=(
+                200
+                if (raw_limit := getattr(site, "google_index_daily_limit", None)) is None
+                else int(raw_limit)
+            ),
+            google_index_submit_sitemap=bool(getattr(site, "google_index_submit_sitemap", True)),
+            google_index_last_submitted_at=ensure_utc(
+                getattr(site, "google_index_last_submitted_at", None)
+            ),
+            google_index_last_submit_summary=getattr(
+                site, "google_index_last_submit_summary_json", None
+            ),
             article_url_patterns=list(site.article_url_patterns or []),
             excluded_url_patterns=list(site.excluded_url_patterns or []),
             scan_interval_minutes=site.scan_interval_minutes,
@@ -411,6 +434,11 @@ class WebsiteService:
                     if payload.gsc_property_url and payload.gsc_property_url.strip()
                     else None
                 ),
+                "google_index_auto_submit": payload.google_index_auto_submit,
+                "google_index_submit_hour": payload.google_index_submit_hour,
+                "google_index_submit_minute": payload.google_index_submit_minute,
+                "google_index_daily_limit": payload.google_index_daily_limit,
+                "google_index_submit_sitemap": payload.google_index_submit_sitemap,
                 "article_url_patterns": include_patterns,
                 "excluded_url_patterns": exclude_patterns,
                 "scan_interval_minutes": payload.scan_interval_minutes,
@@ -565,6 +593,11 @@ class WebsiteService:
             "website_type",
             "discovery_method",
             "single_source_only",
+            "google_index_auto_submit",
+            "google_index_submit_hour",
+            "google_index_submit_minute",
+            "google_index_daily_limit",
+            "google_index_submit_sitemap",
             "scan_interval_minutes",
             "crawl_batch_size",
             "crawl_max_urls_per_run",

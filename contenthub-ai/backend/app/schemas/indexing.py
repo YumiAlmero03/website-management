@@ -30,3 +30,19 @@ class RecordedIndexingRequest(BaseModel):
     content_id: int
     url: str
     requested_at: datetime
+
+
+class GoogleSubmissionResponse(BaseModel):
+    website_id: int
+    status: str
+    urls_targeted: int = 0
+    urls_submitted: int = 0
+    urls_failed: int = 0
+    urls_skipped: int = 0
+    sitemaps_submitted: int = 0
+    sitemaps_failed: int = 0
+    sitemap_urls: list[str] = Field(default_factory=list)
+    permission_denied: bool = False
+    quota_exceeded: bool = False
+    message: str
+    ran_at: datetime

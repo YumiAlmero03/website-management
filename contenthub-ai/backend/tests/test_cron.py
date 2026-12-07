@@ -53,3 +53,5 @@ def test_cron_reports_old_runs_as_overdue(
         next(task for task in response.json()["tasks"] if task["id"] == "scans")["status"]
         == "overdue"
     )
+    assert "google_submission_scheduler_status" in response.json()
+    assert any(task["id"] == "google-submissions" for task in response.json()["tasks"])

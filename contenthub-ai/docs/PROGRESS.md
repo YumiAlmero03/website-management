@@ -1,9 +1,9 @@
 # ContentHub AI — Development Progress Tracker
 
 ## Current Phase
-- **Active Phase:** Phase 6 — Automation Engine
-- **Status:** Phase 6 engine implemented and locally verified. Phase 5 administrator QA remains deferred.
-- **Last Updated:** 2026-12-02
+- **Active Phase:** Phase 6.1 — Medium Management and Content Sources
+- **Status:** Phase 6.1 is locally verified. Production deployment and live provider checks remain pending. Phase 5 administrator QA remains deferred.
+- **Last Updated:** 2026-12-03
 - **Phase 3 Formal QA Audit:** **PASS** — see [docs/PHASE_3_VERIFICATION.md](./PHASE_3_VERIFICATION.md) (verified live Gemini `gemini-3.5-flash-lite`, live LocalAI `:8081` reasoning-model keyword refinement fix + offline fallback, isolated MySQL `8.0.45` E2E cache/draft/Resource Guardian flow, `86` backend tests + `22` Vitest tests + authenticated headless Chrome walkthrough).
 
 ## Completed Tasks
@@ -167,3 +167,21 @@
   results](PHASE_6_VERIFICATION.md), [deferred issues](DEFERRED_ISSUES.md), and
   [aaPanel setup](AAPANEL_SCHEDULER_SETUP.md).
   Production deployment and administrator acceptance remain pending.
+
+### 2026-12-03 · Phase 6.1 Mediums and Content Sources
+
+- Linked existing Social profiles and Editorial publishing profiles to shared
+  Medium accounts. Added Philippine posting limits, website allocations,
+  reservations, and Manual posting tasks.
+- Added Content Sources with reusable assignments, instructions, retrieval
+  history, deduplicated items, and structured sports dates. PBA and NBA
+  examples start disabled. Missing sports facts can be entered and verified by
+  the administrator.
+- Connected the registry to the Editorial Planner, Website Social Profiles,
+  Social Media, and Automation. Added approval-gated Telegraph publishing and
+  draft updates for WordPress and Blogger using the existing encrypted profile
+  store. See the [verification report](PHASE_6_1_VERIFICATION.md).
+- Verified the additive migrations through `20261203_0016` on the isolated
+  MySQL schema. Ruff, 188 non-MySQL backend tests, seven isolated MySQL tests,
+  43 frontend tests, type checking, a production build, and authenticated
+  Chrome passed.

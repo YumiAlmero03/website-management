@@ -348,6 +348,13 @@ export interface Website {
   gsc_property_url: string | null
   gsc_property_verified_at: string | null
   gsc_service_account_configured: boolean
+  google_index_auto_submit: boolean
+  google_index_submit_hour: number
+  google_index_submit_minute: number
+  google_index_daily_limit: number
+  google_index_submit_sitemap: boolean
+  google_index_last_submitted_at: string | null
+  google_index_last_submit_summary: GoogleSubmissionSummary | null
   article_url_patterns: string[]
   excluded_url_patterns: string[]
   scan_interval_minutes: number
@@ -533,8 +540,25 @@ export interface ContentListItem {
   google_index_status: string
   google_index_verified_at: string | null
   google_index_last_attempt_at: string | null
+  google_index_last_submitted_at: string | null
   google_index_coverage_state: string | null
   google_index_verdict: string | null
+}
+
+export interface GoogleSubmissionSummary {
+  website_id?: number
+  status: string
+  urls_targeted: number
+  urls_submitted: number
+  urls_failed: number
+  urls_skipped: number
+  sitemaps_submitted: number
+  sitemaps_failed: number
+  sitemap_urls: string[]
+  permission_denied: boolean
+  quota_exceeded: boolean
+  message: string
+  ran_at: string
 }
 
 export interface IndexingStatus {
@@ -1037,6 +1061,7 @@ export interface SocialPostItem {
   focus_keyphrase: string | null
   social_profile_id: number
   social_profile_name: string | null
+  medium_id?: number | null
   publishing_method: 'manual' | 'api' | string | null
   platform_id: number
   platform_key: string | null
@@ -1222,6 +1247,7 @@ export interface ContentApprovalItem {
   first_discovered_at?: string | null
   last_discovered_at?: string | null
   status: ApprovalStatus
+  exclude_from_backlinks: boolean
   classified_content_type: string
   review_note: string | null
   rejection_reason: string | null
@@ -1298,6 +1324,7 @@ export interface ApprovedKeywordMapEntry {
   anchor_text_variations: string[]
   image_alt_suggestions: ImageAltSuggestionItem[]
   approval_status: ApprovalStatus
+  exclude_from_backlinks: boolean
   keyword_version: number
   last_reviewed_at: string | null
   cannibalization_warnings: CannibalizationMatch[]

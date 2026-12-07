@@ -6,7 +6,7 @@ import json
 import re
 import subprocess
 import sys
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urljoin, urlparse
 
@@ -198,6 +198,7 @@ class ArticlePublishingService:
             has_credentials=bool(profile.encrypted_credentials),
             settings_json=self._settings(profile.platform, profile.settings_json, strict=False),
             enabled=profile.enabled,
+            auto_publish_enabled=bool(getattr(profile, "auto_publish_enabled", False)),
             connection_status=profile.connection_status,
             last_verified_at=profile.last_verified_at,
             created_at=profile.created_at,
@@ -308,6 +309,7 @@ class ArticlePublishingService:
                 ),
                 "settings_json": self._settings(platform, data.get("settings")),
                 "enabled": False,
+                "auto_publish_enabled": False,
                 "connection_status": "not_tested",
                 "last_verified_at": None,
             }
@@ -340,10 +342,6 @@ class ArticlePublishingService:
                 json.dumps(credentials, ensure_ascii=True),
                 self.settings.app_encryption_key,
             )
-        if "enabled" in data:
-            if data["enabled"] and profile.connection_status != "connected":
-                raise ConflictError("Test the publishing connection before enabling it.")
-            updates["enabled"] = bool(data["enabled"])
         changed_credentials = (
             "destination_url" in updates
             or "api_url" in updates
@@ -354,6 +352,31 @@ class ArticlePublishingService:
             updates["connection_status"] = "not_tested"
             updates["last_verified_at"] = None
             updates["enabled"] = False
+            updates["auto_publish_enabled"] = False
+        else:
+            if "enabled" in data:
+                if data["enabled"] and profile.connection_status != "connected":
+                    raise ConflictError("Test the publishing connection before enabling it.")
+                updates["enabled"] = bool(data["enabled"])
+                if not data["enabled"]:
+                    updates["auto_publish_enabled"] = False
+            if "auto_publish_enabled" in data:
+                want_auto = bool(data["auto_publish_enabled"])
+                if want_auto:
+                    if profile.platform != "telegraph":
+                        raise ValidationAppError(
+                            "Automatic publishing is supported for Telegraph integrations."
+                        )
+                    if profile.connection_status != "connected":
+                        raise ConflictError(
+                            "Test the Telegraph connection before enabling auto-publish."
+                        )
+                    if updates.get("enabled") is False:
+                        raise ConflictError(
+                            "Enable the publishing profile before enabling auto-publish."
+                        )
+                    updates["enabled"] = True
+                updates["auto_publish_enabled"] = want_auto
         return self._profile_response(self.editorial_repo.update_profile(profile, updates))
 
     def _credentials(self, profile: Any) -> dict[str, str]:
@@ -495,6 +518,100 @@ class ArticlePublishingService:
         )
         return self._profile_response(updated)
 
+    def _telegraph_medium(self, medium_id: int) -> Any:
+        if self.medium_service is None:
+            raise ValidationAppError("Medium integrations are unavailable in this environment.")
+        medium = self.medium_service.get_medium(medium_id)
+        if (
+            medium.is_archived
+            or medium.category != "editorial"
+            or medium.platform_key != "telegraph"
+        ):
+            raise ValidationAppError("Choose an active Telegraph Editorial medium.")
+        return medium
+
+    def _ensure_telegraph_medium_profile(self, medium_id: int) -> Any:
+        medium = self._telegraph_medium(medium_id)
+        existing = self.editorial_repo.get_profile_for_medium(medium_id)
+        if existing is not None:
+            return existing
+        active_sites = self.medium_service.repo.active_website_ids() if self.medium_service else []
+        if not active_sites:
+            raise ValidationAppError("Add an active website before configuring Telegraph.")
+        created = self.create_profile(
+            active_sites[0],
+            {
+                "platform": "telegraph",
+                "medium_id": medium.id,
+                "name": medium.account_name,
+                "destination_url": "https://telegra.ph",
+                "settings": {"short_name": medium.account_name[:32]},
+            },
+        )
+        profile = self.editorial_repo.get_profile_by_id(created.id)
+        assert profile is not None
+        return profile
+
+    def configure_telegraph_medium(
+        self, medium_id: int, config: dict[str, Any]
+    ) -> ArticlePublishingProfileResponse:
+        medium = self._telegraph_medium(medium_id)
+        profile = self._ensure_telegraph_medium_profile(medium_id)
+        merged_settings = dict(profile.settings_json or {})
+        for field in ("short_name", "author_name", "author_url"):
+            if field in config:
+                raw = config[field]
+                merged_settings[field] = str(raw).strip() if raw is not None else ""
+        if not str(merged_settings.get("short_name") or "").strip():
+            merged_settings["short_name"] = medium.account_name[:32]
+
+        token = str(config.get("access_token") or "").strip()
+        update_payload: dict[str, Any] = {
+            "name": medium.account_name,
+            "settings": merged_settings,
+        }
+        if token:
+            update_payload["credentials"] = {"access_token": token}
+        saved = self.update_profile(profile.website_id, profile.id, update_payload)
+
+        want_auto = config.get("auto_publish_enabled")
+        want_enabled = config.get("enabled")
+        if (
+            (token or saved.has_credentials)
+            and (want_enabled or want_auto)
+            and saved.connection_status != "connected"
+        ):
+            saved = self.test_profile(profile.website_id, profile.id)
+
+        toggle_payload: dict[str, Any] = {}
+        if want_auto is not None:
+            toggle_payload["auto_publish_enabled"] = bool(want_auto)
+            if want_auto and want_enabled is None:
+                toggle_payload["enabled"] = True
+        if want_enabled is not None:
+            toggle_payload["enabled"] = bool(want_enabled)
+        if toggle_payload:
+            saved = self.update_profile(profile.website_id, profile.id, toggle_payload)
+        return saved
+
+    def create_telegraph_medium_account(self, medium_id: int) -> ArticlePublishingProfileResponse:
+        profile = self._ensure_telegraph_medium_profile(medium_id)
+        if not profile.encrypted_credentials:
+            self.create_telegraph_account(profile.website_id, profile.id)
+        verified = self.test_profile(profile.website_id, profile.id)
+        if not verified.enabled:
+            return self.update_profile(profile.website_id, profile.id, {"enabled": True})
+        return verified
+
+    def test_telegraph_medium(self, medium_id: int) -> ArticlePublishingProfileResponse:
+        self._telegraph_medium(medium_id)
+        profile = self.editorial_repo.get_profile_for_medium(medium_id)
+        if profile is None:
+            raise ValidationAppError(
+                "Create or save a Telegraph account token before testing the connection."
+            )
+        return self.test_profile(profile.website_id, profile.id)
+
     def list_blogger_blogs(self, website_id: int, profile_id: int) -> list[dict[str, str]]:
         profile = self.editorial_repo.get_profile(website_id, profile_id)
         if profile is None or profile.platform != "blogger":
@@ -584,6 +701,7 @@ class ArticlePublishingService:
         *,
         requested_status: str,
         dispatch: bool = True,
+        available_at: datetime | None = None,
     ) -> ArticlePublishQueueResponse:
         article = self.editorial_repo.get_article(website_id, article_id)
         if article is None:
@@ -602,7 +720,24 @@ class ArticlePublishingService:
             raise ValidationAppError("Requested publication status must be draft or publish.")
         if profile.platform == "telegraph" and requested_status == "draft":
             raise ValidationAppError("Telegraph drafts stay in the ContentHub article editor.")
-        self._validate_medium_publication(article, profile, requested_status)
+        now = utc_now_naive()
+        target_available = (
+            (
+                available_at.astimezone(UTC).replace(tzinfo=None)
+                if available_at.tzinfo
+                else available_at
+            ).replace(microsecond=0)
+            if available_at is not None
+            else now
+        )
+        scheduling_later = target_available > now
+        self._validate_medium_publication(
+            article,
+            profile,
+            requested_status,
+            publish_at=target_available,
+            require_due=not scheduling_later,
+        )
         records = self.editorial_repo.list_publication_records(article_id)
         if profile.platform != "telegraph" and any(
             record.profile_id == profile_id and record.status == "published" for record in records
@@ -612,14 +747,13 @@ class ArticlePublishingService:
             )
         if self.editorial_repo.has_active_publication_job(article_id, profile_id):
             raise ConflictError("A publication job for this article and profile is already active.")
+        revision = self._revision(article)
         identity = hashlib.sha256(
             json.dumps(
                 {
                     "article_id": article.id,
                     "profile_id": profile.id,
-                    "title": article.title,
-                    "slug": article.slug,
-                    "body_html": article.body_html,
+                    "revision": revision,
                     "requested_status": requested_status,
                 },
                 sort_keys=True,
@@ -640,18 +774,18 @@ class ArticlePublishingService:
                 "status": "queued",
                 "requested_status": requested_status,
                 "attempts": 0,
-                "available_at": utc_now_naive(),
+                "available_at": target_available,
                 "started_at": None,
                 "completed_at": None,
                 "error_message": None,
                 "result_json": {
-                    "stage": "queued",
+                    "stage": "scheduled" if scheduling_later else "queued",
                     "article_id": article.id,
-                    "revision": self._revision(article),
+                    "revision": revision,
                 },
             }
         )
-        if dispatch:
+        if dispatch and not scheduling_later:
             try:
                 self.dispatcher(job.id)
             except Exception as exc:
@@ -666,7 +800,11 @@ class ArticlePublishingService:
                 raise
         return ArticlePublishQueueResponse(
             job=job,
-            notice="Publication queued; the background worker will use the selected CMS API.",
+            notice=(
+                "Publication scheduled for the reserved Telegraph slot."
+                if scheduling_later
+                else "Publication queued; the background worker will use the selected CMS API."
+            ),
         )
 
     @staticmethod
@@ -674,7 +812,15 @@ class ArticlePublishingService:
         fields = [article.title, article.slug, article.body_html, article.meta_description]
         return hashlib.sha256(json.dumps(fields, ensure_ascii=True).encode()).hexdigest()
 
-    def _validate_medium_publication(self, article: Any, profile: Any, status_value: str) -> Any:
+    def _validate_medium_publication(
+        self,
+        article: Any,
+        profile: Any,
+        status_value: str,
+        *,
+        publish_at: datetime | None = None,
+        require_due: bool = True,
+    ) -> Any:
         medium_id = getattr(profile, "medium_id", None)
         if not medium_id and profile.website_id != article.website_id:
             raise ValidationAppError("Publishing profile belongs to a different website.")
@@ -707,6 +853,8 @@ class ArticlePublishingService:
             medium_id,
             topic.reservation_id,
             article.website_id,
+            publish_at=publish_at,
+            require_due=require_due,
         )
 
     def _publish_article(self, article: Any, profile: Any, job: Any) -> dict[str, Any]:
@@ -951,6 +1099,11 @@ class ArticlePublishingService:
                 user_id=None,
                 change_note=f"Published to {profile.platform}",
             )
+            get_topic = getattr(self.editorial_repo, "get_topic", None)
+            if get_topic and getattr(article, "topic_id", None):
+                topic = get_topic(article.website_id, article.topic_id)
+                if topic is not None and topic.status != "published":
+                    self.editorial_repo.update_topic(topic, {"status": "published"})
         return self.editorial_repo.update_publication_job(
             claimed,
             {
@@ -964,6 +1117,13 @@ class ArticlePublishingService:
                 },
             },
         )
+
+    def run_due_jobs(self, *, limit: int = 10, platform: str | None = None) -> list[Any]:
+        list_due = getattr(self.editorial_repo, "list_due_publication_jobs", None)
+        if list_due is None:
+            return []
+        jobs = list_due(limit=limit, platform=platform)
+        return [self.execute_job(job.id) for job in jobs]
 
     def retry_job(self, job_id: int) -> Any:
         job = self.editorial_repo.get_publication_job(job_id)

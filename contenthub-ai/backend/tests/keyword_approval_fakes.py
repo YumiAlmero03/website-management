@@ -87,6 +87,15 @@ class InMemoryKeywordApprovalRepository:
                     payload.get("anchor_text_variations_json", [])
                 ),
                 image_alt_suggestions_json=list(payload.get("image_alt_suggestions_json", [])),
+                keyword_generation_method=payload.get("keyword_generation_method", "python"),
+                keyword_generation_status=payload.get("keyword_generation_status", "pending"),
+                keyword_evidence_json=list(payload.get("keyword_evidence_json", [])),
+                keyword_scores_json=dict(payload.get("keyword_scores_json", {}) or {}),
+                keyword_model=payload.get("keyword_model"),
+                keyword_input_hash=payload.get("keyword_input_hash"),
+                keyword_generated_at=payload.get("keyword_generated_at"),
+                game_name=payload.get("game_name"),
+                provider_name=payload.get("provider_name"),
                 approval_status=payload.get("approval_status", "pending_review"),
                 suggestion_source=payload.get("suggestion_source", "python_auto"),
                 is_admin_locked=bool(payload.get("is_admin_locked", False)),
@@ -165,6 +174,7 @@ class InMemoryKeywordApprovalRepository:
                 website_id=website_id,
                 website_content_id=website_content_id,
                 status=data.get("status", "pending_review"),
+                exclude_from_backlinks=bool(data.get("exclude_from_backlinks", False)),
                 classified_content_type=data.get("classified_content_type", "page"),
                 submitted_content_hash=data.get("submitted_content_hash"),
                 review_note=data.get("review_note"),
@@ -306,6 +316,7 @@ class InMemoryKeywordApprovalRepository:
         content_type: str | None = None,
         search: str | None = None,
         approved_only: bool = True,
+        exclude_backlink_excluded: bool = False,
     ) -> tuple[list[tuple[WebsiteContent, ContentKeyword, ContentApproval | None]], int]:
         rows: list[tuple[WebsiteContent, ContentKeyword, ContentApproval | None]] = []
         for c in self.content_repo._items.values():
@@ -317,6 +328,10 @@ class InMemoryKeywordApprovalRepository:
                 continue
             if approved_only and (
                 kw.approval_status != "approved" or app is None or app.status != "approved"
+            ):
+                continue
+            if exclude_backlink_excluded and app is not None and getattr(
+                app, "exclude_from_backlinks", False
             ):
                 continue
             if website_id is not None and c.website_id != website_id:

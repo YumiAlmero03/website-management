@@ -14,8 +14,6 @@ from app.models.content_keyword import ContentKeyword
 from app.models.content_source import (
     ContentSource,
     ContentSourceItem,
-    ContentSourceMedium,
-    ContentSourceWebsite,
     SportsScheduleItem,
 )
 from app.models.editorial import (
@@ -33,9 +31,10 @@ from app.models.editorial import (
     SearchConsoleQueryMetric,
     WebsiteEditorialSettings,
 )
-from app.models.medium import Medium, MediumPlatform, WebsiteMediumAssignment
+from app.models.medium import Medium, MediumPlatform
 from app.models.website import Website
 from app.models.website_content import WebsiteContent
+from app.repositories.medium_repo import MediumRepository
 
 
 class EditorialRepositoryProtocol(Protocol):
@@ -92,6 +91,9 @@ class EditorialRepositoryProtocol(Protocol):
     def get_topic_by_hash(self, website_id: int, topic_hash: str) -> EditorialTopic | None: ...
     def create_topic(self, data: dict[str, Any]) -> EditorialTopic: ...
     def update_topic(self, topic: EditorialTopic, data: dict[str, Any]) -> EditorialTopic: ...
+    def delete_topic(
+        self, topic: EditorialTopic, *, article: EditorialArticle | None = None
+    ) -> None: ...
     def get_article(
         self, website_id: int, article_id: int, *, for_update: bool = False
     ) -> EditorialArticle | None: ...
@@ -149,6 +151,10 @@ class EditorialRepositoryProtocol(Protocol):
     def get_article_by_id(self, article_id: int) -> EditorialArticle | None: ...
     def has_active_publication_job(self, article_id: int, profile_id: int) -> bool: ...
     def list_publication_jobs(self, *, limit: int = 20) -> list[ArticlePublicationJob]: ...
+    def list_due_publication_jobs(
+        self, *, limit: int = 10, platform: str | None = None
+    ) -> list[ArticlePublicationJob]: ...
+    def get_topic_by_id(self, topic_id: int) -> EditorialTopic | None: ...
     def update_publication_job(
         self, job: ArticlePublicationJob, data: dict[str, Any]
     ) -> ArticlePublicationJob: ...
@@ -434,6 +440,15 @@ class SQLAlchemyEditorialRepository:
         self.db.refresh(topic)
         return topic
 
+    def delete_topic(
+        self, topic: EditorialTopic, *, article: EditorialArticle | None = None
+    ) -> None:
+        if article is not None:
+            self.db.delete(article)
+            self.db.flush()
+        self.db.delete(topic)
+        self.db.commit()
+
     def get_article(
         self, website_id: int, article_id: int, *, for_update: bool = False
     ) -> EditorialArticle | None:
@@ -589,18 +604,21 @@ class SQLAlchemyEditorialRepository:
 
     @staticmethod
     def _profile_scope(website_id: int) -> Any:
-        assigned = (
-            select(WebsiteMediumAssignment.website_id)
+        global_medium = (
+            select(Medium.id)
             .where(
-                WebsiteMediumAssignment.medium_id == ArticlePublishingProfile.medium_id,
-                WebsiteMediumAssignment.website_id == website_id,
+                Medium.id == ArticlePublishingProfile.medium_id,
+                Medium.is_archived.is_(False),
             )
+            .exists()
+            & select(Website.id)
+            .where(Website.id == website_id, Website.status == "active")
             .exists()
         )
         return or_(
             (ArticlePublishingProfile.medium_id.is_(None))
             & (ArticlePublishingProfile.website_id == website_id),
-            assigned,
+            global_medium,
         )
 
     def get_profile_for_medium(self, medium_id: int) -> ArticlePublishingProfile | None:
@@ -630,20 +648,17 @@ class SQLAlchemyEditorialRepository:
         medium_id: int,
         source_id: int | None = None,
     ) -> list[ContentSource]:
-        scoped_media = select(ContentSourceMedium.medium_id).where(
-            ContentSourceMedium.source_id == ContentSource.id
+        active_site = (
+            select(Website.id)
+            .where(Website.id == website_id, Website.status == "active")
+            .exists()
         )
         stmt = (
             select(ContentSource)
-            .join(ContentSourceWebsite, ContentSourceWebsite.source_id == ContentSource.id)
             .where(
-                ContentSourceWebsite.website_id == website_id,
+                active_site,
                 ContentSource.is_active.is_(True),
                 ContentSource.archived_at.is_(None),
-                or_(
-                    ~scoped_media.exists(),
-                    scoped_media.where(ContentSourceMedium.medium_id == medium_id).exists(),
-                ),
             )
             .order_by(ContentSource.id)
         )
@@ -699,20 +714,25 @@ class SQLAlchemyEditorialRepository:
         destination = self.db.execute(
             select(Medium, MediumPlatform)
             .join(MediumPlatform, MediumPlatform.id == Medium.platform_id)
-            .join(WebsiteMediumAssignment, WebsiteMediumAssignment.medium_id == Medium.id)
             .where(
                 Medium.id == topic.medium_id,
                 Medium.is_active.is_(True),
                 Medium.is_archived.is_(False),
                 MediumPlatform.is_active.is_(True),
                 MediumPlatform.category == "editorial",
-                WebsiteMediumAssignment.website_id == topic.website_id,
+                select(Website.id)
+                .where(Website.id == topic.website_id, Website.status == "active")
+                .exists(),
             )
         ).one_or_none()
         if destination is None:
             return None
         medium, platform = destination
-        instructions = {"medium_notes": medium.notes, "platform": platform.key}
+        instructions = {
+            "medium_notes": medium.notes,
+            "medium_ai_instructions": medium.ai_instructions or "",
+            "platform": platform.key,
+        }
         if topic.content_source_id is not None:
             sources = self.medium_sources(topic.website_id, medium.id, topic.content_source_id)
             if not sources:
@@ -742,6 +762,7 @@ class SQLAlchemyEditorialRepository:
                         WebsiteContent.url == topic.target_url,
                         WebsiteContent.is_excluded.is_(False),
                         ContentApproval.status == "approved",
+                        ContentApproval.exclude_from_backlinks.is_(False),
                         ContentKeyword.approval_status == "approved",
                         ContentApproval.submitted_content_hash == WebsiteContent.content_hash,
                     )
@@ -749,6 +770,8 @@ class SQLAlchemyEditorialRepository:
                 is not None
             )
         if topic.post_type == "random_post":
+            if topic.content_source_id is None and topic.source_item_id is None:
+                return True
             item = self.get_source_item(topic.source_item_id) if topic.source_item_id else None
             if item is None or item.source_id != topic.content_source_id:
                 return False
@@ -772,6 +795,15 @@ class SQLAlchemyEditorialRepository:
 
     def create_profile(self, data: dict[str, Any]) -> ArticlePublishingProfile:
         row = ArticlePublishingProfile(**data)
+        if row.medium_id is None:
+            medium = MediumRepository(self.db).create_for_legacy_profile(
+                category="editorial",
+                platform_key=row.platform,
+                account_name=row.name,
+                profile_url=row.destination_url,
+                website_id=row.website_id,
+            )
+            row.medium_id = medium.id
         self.db.add(row)
         self.db.commit()
         self.db.refresh(row)
@@ -870,6 +902,31 @@ class SQLAlchemyEditorialRepository:
             .limit(limit)
         )
         return list(self.db.execute(statement).scalars().all())
+
+    def list_due_publication_jobs(
+        self, *, limit: int = 10, platform: str | None = None
+    ) -> list[ArticlePublicationJob]:
+        now = utc_now_naive()
+        statement = (
+            select(ArticlePublicationJob)
+            .join(
+                ArticlePublishingProfile,
+                ArticlePublishingProfile.id == ArticlePublicationJob.profile_id,
+            )
+            .where(
+                ArticlePublicationJob.status == "queued",
+                ArticlePublicationJob.available_at <= now,
+                ArticlePublishingProfile.enabled.is_(True),
+            )
+            .order_by(ArticlePublicationJob.available_at.asc(), ArticlePublicationJob.id.asc())
+            .limit(limit)
+        )
+        if platform:
+            statement = statement.where(ArticlePublishingProfile.platform == platform)
+        return list(self.db.execute(statement).scalars().all())
+
+    def get_topic_by_id(self, topic_id: int) -> EditorialTopic | None:
+        return self.db.get(EditorialTopic, topic_id)
 
     def update_publication_job(
         self, job: ArticlePublicationJob, data: dict[str, Any]

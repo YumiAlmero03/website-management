@@ -85,3 +85,25 @@ filtered by website or website category.
 
 Automation history retention applies to resolved engine history only. Keep
 unresolved jobs and domain records through backups and recovery.
+
+## Phase 6.1 rules
+
+Content source refresh and sports schedule synchronization use cached data,
+public source restrictions, shared execution locks, and durable provider
+backoff. Dry runs show the intended activity and dependency readiness.
+
+Backlink and random content preparation create draft Editorial topics and
+reserve capacity. Backlink targets must have current approval. Random
+preparation uses assigned references and excludes outdated or cancelled
+fixtures. Manual task creation stages source links and posting instructions
+for administrator review. Posting target calculation reads the account ledger.
+
+Each post type uses the Medium's selected Manila day, Monday-to-Sunday week,
+or calendar month. The scheduler spreads slots within the period and reads
+existing plans, reservations, and publications before proposing new ones.
+The account lock applies the capacity check again when a planner reserves a slot.
+
+New rules start disabled. The separate unattended Editorial medium planning
+rule remains dependency-blocked pending administrator verification of the
+deferred Editorial Planner workflows. [Medium management](MEDIUM_MANAGEMENT.md) ·
+[Content Sources](CONTENT_SOURCES.md)

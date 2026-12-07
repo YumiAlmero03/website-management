@@ -124,6 +124,7 @@ class ContentApprovalItemResponse(BaseModel):
     first_discovered_at: datetime | None = None
     last_discovered_at: datetime | None = None
     status: ApprovalStatusType | str
+    exclude_from_backlinks: bool = False
     classified_content_type: str
     review_note: str | None = None
     rejection_reason: str | None = None
@@ -168,7 +169,12 @@ class KeywordMappingUpdateRequest(BaseModel):
     anchor_text_variations: list[str] = Field(default_factory=list, max_length=20)
     image_alt_suggestions: list[ImageAltSuggestionItem] = Field(default_factory=list, max_length=20)
     content_type: str | None = Field(default=None, max_length=32)
+    exclude_from_backlinks: bool | None = None
     change_note: str | None = Field(default=None, max_length=500)
+
+
+class BacklinkExclusionRequest(BaseModel):
+    exclude_from_backlinks: bool
 
 
 class ApproveContentRequest(BaseModel):
@@ -179,6 +185,7 @@ class ApproveContentRequest(BaseModel):
     anchor_text_variations: list[str] | None = Field(default=None, max_length=20)
     image_alt_suggestions: list[ImageAltSuggestionItem] | None = Field(default=None, max_length=20)
     content_type: str | None = Field(default=None, max_length=32)
+    exclude_from_backlinks: bool | None = None
     review_note: str | None = Field(default=None, max_length=500)
     trigger_auto_generation: bool = True
 
@@ -197,6 +204,7 @@ class BulkApproveItemOverride(BaseModel):
     anchor_text_variations: list[str] | None = Field(default=None, max_length=20)
     image_alt_suggestions: list[ImageAltSuggestionItem] | None = Field(default=None, max_length=20)
     content_type: str | None = Field(default=None, max_length=32)
+    exclude_from_backlinks: bool | None = None
 
 
 class BulkApproveRequest(BaseModel):
@@ -250,6 +258,7 @@ class ApprovedKeywordMapEntryResponse(BaseModel):
     anchor_text_variations: list[str]
     image_alt_suggestions: list[ImageAltSuggestionItem]
     approval_status: str
+    exclude_from_backlinks: bool = False
     keyword_version: int
     last_reviewed_at: datetime | None = None
     cannibalization_warnings: list[CannibalizationMatchResponse] = Field(default_factory=list)

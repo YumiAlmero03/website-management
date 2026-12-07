@@ -25,4 +25,7 @@ class CronStatus(BaseModel):
     indexing_time: str
     scheduler_status: str
     scheduler_last_checked_at: datetime | None
+    google_submission_scheduler_status: str = "inactive"
+    google_submission_scheduler_last_checked_at: datetime | None = None
+    google_submission_poll_seconds: int = 60
     tasks: list[CronTask]

@@ -22,7 +22,7 @@ const form = reactive({
   websiteId: 0, postType: 'random_post' as MediumPostType, schedule: '', caption: '',
   targetUrl: '', media: '', instructions: '', requestKey: '',
 })
-const choices = computed(() => uiStore.websitesCatalog.filter(site => props.medium?.assigned_website_ids.includes(site.id)))
+const choices = computed(() => uiStore.websitesCatalog.filter(site => site.status === 'active'))
 let loadVersion = 0
 
 function websiteName(id: number) {
