@@ -4,6 +4,15 @@ from app.models.ai_generation_log import AiGenerationLog
 from app.models.ai_provider import AiProvider
 from app.models.ai_response_cache import AiResponseCache
 from app.models.automation import AutomationControl, AutomationEvent, AutomationJob, AutomationRule
+from app.models.backlink_indexing import (
+    BacklinkIndexingJob,
+    BacklinkIndexingResult,
+    BacklinkRecord,
+    IndexingHostVerification,
+    IndexingProviderConfiguration,
+    IndexingSubmissionHistory,
+)
+from app.models.banned_word import BannedWord
 from app.models.base import Base
 from app.models.content_approval import ContentApproval, ContentApprovalHistory
 from app.models.content_keyword import ContentKeyword, ContentKeywordRevision
@@ -89,6 +98,13 @@ __all__ = [
     "AutomationEvent",
     "AutomationJob",
     "AutomationRule",
+    "BacklinkIndexingJob",
+    "BacklinkIndexingResult",
+    "BacklinkRecord",
+    "BannedWord",
+    "IndexingHostVerification",
+    "IndexingProviderConfiguration",
+    "IndexingSubmissionHistory",
     "Base",
     "ContentApproval",
     "ContentApprovalHistory",

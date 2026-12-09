@@ -22,6 +22,7 @@ from app.core.dependencies import (
 from app.core.logging import redact_text
 from app.models.base import utc_now_naive
 from app.schemas.health import ResourceThresholdsInfo, SystemResourcesInfo
+from app.services.ai.banned_word_matching import BannedWordMatcher
 from app.services.ai.cache import compute_cache_key
 from app.services.ai.context_builder import prepare_article_context, select_knowledge_sources
 from app.services.ai.exceptions import AiPermanentError, AiTransientError
@@ -406,8 +407,10 @@ def test_localai_prompt_log_preserves_usage_and_redacts_credentials(
     assert log_row is not None and log_row.encrypted_prompt_exchange
     assert content.title not in log_row.encrypted_prompt_exchange
     detail = client.get(f"/api/v1/ai/prompt-logs/{entry['id']}").json()
-    assert content.url in detail["user_prompt"]
-    assert "New Promo" in detail["user_prompt"]
+    prompt_json = json.loads(detail["user_prompt"])
+    assert prompt_json["task"] == "suggest_secondary_keywords"
+    assert prompt_json["page_link"] == content.url
+    assert prompt_json["exclude_main_keyword"] == "New Promo"
     assert content.title not in detail["user_prompt"]
     assert "Official announcement" not in detail["user_prompt"]
     assert "Players across Manila" not in detail["user_prompt"]
@@ -970,6 +973,78 @@ def test_scenarios_20_to_29_generation_validation_x_urls_partial_and_draft_workf
     )
 
 
+def test_banned_social_copy_is_checked_even_when_preview_is_clipped(
+    auth_client: tuple[TestClient, str],
+    app: FastAPI,
+    test_settings: Settings,
+    memory_repos: dict[str, Any],
+    db_diagnostic_ok: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, csrf = auth_client
+    headers = {"X-CSRF-Token": csrf}
+    active_phrases = ["tail offer"]
+    monkeypatch.setattr(AiGenerationService, "banned_words", lambda _: BannedWordMatcher(
+        active_phrases,
+    ))
+    monkeypatch.setattr(
+        "app.services.social_post_service.banned_words_for_repository",
+        lambda _: BannedWordMatcher(active_phrases),
+    )
+    provider = FakeGeminiProviderClient()
+    app.dependency_overrides[get_ai_provider_client] = lambda: provider
+    _create_provider(client, csrf)
+    site = _create_website(client, csrf)
+    profile_response = client.post(
+        f"/api/v1/websites/{site['id']}/social-profiles",
+        headers=headers,
+        json={"platform_key": "facebook", "profile_name": "Moderated", "character_limit": 90},
+    )
+    assert profile_response.status_code == 201, profile_response.text
+    profile = profile_response.json()
+    content = _seed_extracted_content(app, site["id"], url="https://bygame.ph/blog/tail-offer")
+
+    def generate(model: str, system: str, _user: str, _schema: Any) -> ProviderGenerationResult:
+        assert '"tail offer"' in system
+        active_phrases.append("final deal")
+        return ProviderGenerationResult(
+            raw_text=json.dumps({"drafts": [{
+                "social_profile_id": profile["id"], "platform": "facebook",
+                "caption": ("A slower look at community gardening. " * 5) + "A tail offer.",
+                "cta": "Ask for a final deal.",
+            }]}),
+            model_name=model,
+            latency_ms=5,
+        )
+
+    provider.custom_handler = generate
+    queued = client.post(
+        f"/api/v1/contents/{content.id}/generate-social", headers=headers, json={},
+    )
+    assert queued.status_code == 202, queued.text
+    job = _run_job_direct(app, test_settings, memory_repos, db_diagnostic_ok, queued.json()["id"])
+    assert job.status == "completed"
+    assert len(provider.calls) == 1
+    posts = client.get(f"/api/v1/contents/{content.id}/social-posts").json()
+    (post,) = posts
+    assert post["status"] == "needs_review"
+    assert "tail offer" not in post["assembled_content"]
+    assert post["banned_word_violations"] == [
+        {"phrase": "tail offer", "section": "Social caption", "count": 1},
+        {"phrase": "final deal", "section": "Social CTA", "count": 1},
+    ]
+
+    path = f"/api/v1/social-posts/{post['id']}"
+    assert client.post(f"{path}/approve", headers=headers).status_code == 422
+    fixed = client.patch(
+        path, headers=headers, json={"caption": "Read the community guide.", "cta_text": ""},
+    )
+    assert fixed.status_code == 200, fixed.text
+    assert fixed.json()["status"] == "pending_review"
+    assert fixed.json()["banned_word_violations"] == []
+    assert client.post(f"{path}/approve", headers=headers).status_code == 200
+
+
 def test_scenarios_30_to_35_quotas_usage_workers_autoscan_cli_and_isolation(
     auth_client: tuple[TestClient, str],
     app: FastAPI,
@@ -1305,3 +1380,99 @@ def test_localai_provider_generate_topics_parses_think_blocks_and_handles_offlin
         )
         == []
     )
+
+
+def test_delete_ai_provider_and_custom_prompt_preserves_history_and_promotes_default(
+    auth_client: tuple[TestClient, str],
+) -> None:
+    client, csrf = auth_client
+    primary = _create_provider(client, csrf, name="Primary Gemini To Remove")
+    secondary_resp = client.post(
+        "/api/v1/ai/providers",
+        headers={"X-CSRF-Token": csrf},
+        json={
+            "name": "LocalAI Backup",
+            "provider_type": "localai",
+            "base_url": "http://127.0.0.1:8081/v1",
+            "selected_model": "qwen3.8-9b-q4",
+            "is_default": False,
+            "is_active": True,
+        },
+    )
+    assert secondary_resp.status_code == 201, secondary_resp.text
+    secondary = secondary_resp.json()
+
+    # Generate a real probe log on the primary provider before deleting it
+    probe = client.post(
+        f"/api/v1/ai/providers/{primary['id']}/test",
+        headers={"X-CSRF-Token": csrf},
+        json={"verify_generation": True},
+    )
+    assert probe.status_code == 200, probe.text
+
+    # CSRF is required to remove an AI configuration
+    no_csrf = client.delete(f"/api/v1/ai/providers/{primary['id']}")
+    assert no_csrf.status_code == 403
+
+    # Removing the default provider succeeds and promotes the remaining active provider
+    deleted = client.delete(
+        f"/api/v1/ai/providers/{primary['id']}",
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert deleted.status_code == 200, deleted.text
+    assert "Primary Gemini To Remove" in deleted.json()["message"]
+
+    remaining = client.get("/api/v1/ai/providers").json()
+    assert [p["id"] for p in remaining] == [secondary["id"]]
+    assert remaining[0]["is_default"] is True
+
+    # Historical AI generation logs are preserved with null ai_provider_id
+    history = client.get("/api/v1/ai/history").json()
+    assert any(
+        item["task_type"] == "connection_probe" and item["ai_provider_id"] is None
+        for item in history["items"]
+    )
+    csv_export = client.get("/api/v1/ai/history/export")
+    assert csv_export.status_code == 200
+    assert "Removed Provider" in csv_export.text
+
+    # Deleting an already-removed provider returns 404
+    missing = client.delete(
+        f"/api/v1/ai/providers/{primary['id']}",
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert missing.status_code == 404
+
+    # Custom prompt templates can be removed, while system defaults are protected
+    prompts = client.get("/api/v1/ai/prompts").json()
+    system_default = next(p for p in prompts if p["is_system_default"])
+    blocked = client.delete(
+        f"/api/v1/ai/prompts/{system_default['id']}",
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert blocked.status_code == 422
+
+    created_prompt = client.post(
+        "/api/v1/ai/prompts",
+        headers={"X-CSRF-Token": csrf},
+        json={
+            "template_key": "removable_custom_prompt",
+            "name": "Removable Custom Prompt",
+            "task_type": "custom_prompt",
+            "system_instructions": "Write natural copy for {{ brand_name }}.",
+            "user_prompt_template": "Topic: {{ content_title }}",
+            "is_active": True,
+        },
+    )
+    assert created_prompt.status_code == 201, created_prompt.text
+    custom_id = created_prompt.json()["id"]
+
+    prompt_no_csrf = client.delete(f"/api/v1/ai/prompts/{custom_id}")
+    assert prompt_no_csrf.status_code == 403
+
+    prompt_deleted = client.delete(
+        f"/api/v1/ai/prompts/{custom_id}",
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert prompt_deleted.status_code == 200, prompt_deleted.text
+    assert all(p["id"] != custom_id for p in client.get("/api/v1/ai/prompts").json())

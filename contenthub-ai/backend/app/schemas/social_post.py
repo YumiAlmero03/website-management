@@ -5,6 +5,7 @@ from typing import Annotated
 
 from pydantic import BaseModel, Field, StringConstraints
 
+from app.schemas.ai import BannedWordViolationResponse
 from app.schemas.common import PaginationMeta
 
 
@@ -67,6 +68,7 @@ class SocialPostResponse(BaseModel):
     character_count: int
     character_limit: int | None = None
     validation_warnings: list[str] = Field(default_factory=list)
+    banned_word_violations: list[BannedWordViolationResponse] = Field(default_factory=list)
     status: str
     publishing_status: str = "unscheduled"
     approved_revision_id: int | None = None

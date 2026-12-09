@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, field_validator, model_validator
 
 from app.models.base import ensure_utc
+from app.schemas.ai import BannedWordViolationResponse, BlogEndingSection
 from app.schemas.common import PaginationMeta
 
 EditorialStatus = Literal[
@@ -14,6 +15,7 @@ EditorialStatus = Literal[
     "in_progress",
     "draft",
     "pending_review",
+    "needs_review",
     "approved",
     "scheduled",
     "published",
@@ -105,6 +107,59 @@ class WeeklyPlanGenerateResponse(BaseModel):
     manual_random_created: int = 0
     total_created: int = 0
     skipped_reasons: list[str] = Field(default_factory=list)
+
+
+class WeeklyPlanClearRequest(BaseModel):
+    starts_at: datetime
+    ends_at: datetime
+    website_id: int | None = Field(default=None, gt=0)
+    medium_id: int | None = Field(default=None, gt=0)
+    category: Literal["editorial", "social", "manual"] | None = None
+    content_type: Literal["backlink", "random"] | None = None
+
+    @model_validator(mode="after")
+    def validate_range(self) -> WeeklyPlanClearRequest:
+        if self.starts_at.utcoffset() is None or self.ends_at.utcoffset() is None:
+            raise ValueError("Plan dates must include a timezone.")
+        if self.ends_at <= self.starts_at:
+            raise ValueError("ends_at must be later than starts_at.")
+        return self
+
+
+class WeeklyPlanClearResponse(BaseModel):
+    starts_at: datetime
+    ends_at: datetime
+    editorial_deleted: int = 0
+    social_removed: int = 0
+    manual_removed: int = 0
+    total_cleared: int = 0
+    skipped_published: int = 0
+
+
+class WeeklyPlanRescheduleRequest(BaseModel):
+    source_kind: Literal["editorial_topic", "social_post", "manual_task"]
+    source_id: int = Field(gt=0)
+    target_date: date | None = None
+    target_publish_at: datetime | None = None
+    display_timezone: str = Field(default="Asia/Manila", min_length=2, max_length=64)
+
+    @model_validator(mode="after")
+    def validate_target(self) -> WeeklyPlanRescheduleRequest:
+        if self.target_date is None and self.target_publish_at is None:
+            raise ValueError("Provide target_date or target_publish_at.")
+        return self
+
+
+class WeeklyPlanRescheduleResponse(BaseModel):
+    source_kind: Literal["editorial_topic", "social_post", "manual_task"]
+    source_id: int
+    scheduled_at: datetime
+    display_timezone: str = "Asia/Manila"
+
+    @field_validator("scheduled_at")
+    @classmethod
+    def utc_scheduled_at(cls, value: datetime) -> datetime:
+        return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
 class TopicSuggestRequest(BaseModel):
@@ -251,7 +306,7 @@ class ArticleSaveRequest(BaseModel):
     meta_description: str = Field(default="", max_length=500)
     body_html: str = Field(default="", max_length=500_000)
     body_markdown: str = Field(default="", max_length=500_000)
-    status: Literal["draft", "pending_review", "archived"] = "draft"
+    status: Literal["draft", "pending_review", "needs_review", "archived"] = "draft"
     featured_media_id: int | None = Field(default=None, ge=1)
     change_note: str | None = Field(default=None, max_length=500)
 
@@ -274,6 +329,41 @@ class ArticleResponse(BaseModel):
     status: str
     created_at: datetime
     updated_at: datetime
+    blog_planner: bool = False
+    generation_issues: list[str] = Field(default_factory=list)
+    generation_missing_information: list[str] = Field(default_factory=list)
+    generation_ending_section: BlogEndingSection = "conclusion"
+    banned_word_violations: list[BannedWordViolationResponse] = Field(default_factory=list)
+
+
+class BlogLinkSelectionRequest(BaseModel):
+    page_ids: list[Annotated[int, Field(gt=0)]] = Field(min_length=2, max_length=2)
+    blog_ids: list[Annotated[int, Field(gt=0)]] = Field(min_length=2, max_length=2)
+
+
+class BlogLinkCandidateResponse(BaseModel):
+    website_content_id: int
+    url: str
+    title: str
+    content_type: str
+
+
+class BlogSelectedLinkResponse(BaseModel):
+    website_content_id: int | None
+    url: str
+    title: str
+    content_type: str
+    anchor_text: str
+    placement: str
+    reason: str
+
+
+class BlogLinkSelectionResponse(BaseModel):
+    homepage_url: str
+    candidates: list[BlogLinkCandidateResponse]
+    links: list[BlogSelectedLinkResponse]
+    page_ids: list[int]
+    blog_ids: list[int]
 
 
 class ArticleListResponse(BaseModel):
@@ -330,6 +420,8 @@ class SeoValidationResult(BaseModel):
     score_disclaimer: str
     checks: list[dict[str, Any]]
     word_count: int
+    generation_issues: list[str] | None = None
+    banned_word_violations: list[BannedWordViolationResponse] = Field(default_factory=list)
 
 
 class ArticleLinkResponse(BaseModel):

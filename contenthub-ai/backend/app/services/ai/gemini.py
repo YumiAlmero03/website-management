@@ -45,6 +45,7 @@ def _interaction_result(
         raw_usage_available=any(
             value is not None for value in (input_tokens, output_tokens, total_tokens)
         ),
+        completion_status=getattr(interaction, "status", None),
     )
 
 
@@ -52,17 +53,19 @@ class GeminiSdkProvider:
     """Official Google Gen AI SDK adapter using the current Interactions & Models surfaces."""
 
     @staticmethod
-    def _create_client(*, api_key: str, timeout_seconds: int) -> genai.Client:
+    def _create_client(
+        *, api_key: str, timeout_seconds: int, allow_retries: bool = True,
+    ) -> genai.Client:
         if not api_key or not api_key.strip():
             raise AiPermanentError(
                 "Gemini API key is missing for this provider configuration.",
                 code="MISSING_API_KEY",
             )
         # google-genai HttpOptions.timeout expects milliseconds (or httpx.Timeout on interactions)
-        return genai.Client(
-            api_key=api_key.strip(),
-            http_options={"timeout": max(5, timeout_seconds) * 1000},
-        )
+        http_options = genai_types.HttpOptions(timeout=max(5, timeout_seconds) * 1000)
+        if not allow_retries:
+            http_options.retry_options = genai_types.HttpRetryOptions(attempts=1)
+        return genai.Client(api_key=api_key.strip(), http_options=http_options)
 
     @staticmethod
     def _raise_mapped_sdk_error(exc: Exception) -> None:
@@ -248,11 +251,18 @@ class GeminiSdkProvider:
         temperature: float = 0.4,
         max_output_tokens: int = 1500,
         timeout_seconds: int = 45,
+        allow_retries: bool = True,
     ) -> ProviderGenerationResult:
-        client = self._create_client(api_key=api_key, timeout_seconds=timeout_seconds)
+        client = (
+            self._create_client(api_key=api_key, timeout_seconds=timeout_seconds)
+            if allow_retries else self._create_client(
+                api_key=api_key, timeout_seconds=timeout_seconds, allow_retries=False,
+            )
+        )
         target_model = normalize_model_name(model_name)
         started = time.monotonic()
 
+        continuation = {} if allow_retries else {"automatic_continuation": False}
         try:
             interaction = client.interactions.create(
                 model=target_model,
@@ -269,13 +279,16 @@ class GeminiSdkProvider:
                 },
                 store=False,
                 timeout=float(timeout_seconds),
+                **continuation,
             )
         except Exception as exc:
             self._raise_mapped_sdk_error(exc)
 
         result = _interaction_result(interaction, target_model, started)
         if not result.raw_text:
-            raise AiResponseValidationError("Gemini returned an empty response body.")
+            raise AiResponseValidationError(
+                "Gemini returned an empty response body.", provider_result=result
+            )
         return result
 
     def generate_image(

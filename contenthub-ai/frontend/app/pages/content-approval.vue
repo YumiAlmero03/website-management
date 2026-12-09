@@ -17,12 +17,14 @@ import type {
   ApproveContentResult,
   ApprovedKeywordMapEntry,
   BulkApproveResult,
+  CannibalizationMatch,
   ContentApprovalDetail,
   ContentApprovalItem,
   ContentApprovalListResponse,
   ContentApprovalStats,
   ImageAltSuggestionItem,
   KeywordMapListResponse,
+  SecondaryKeywordCannibalizationMatch,
 } from '~/types/api'
 import { getApprovalStatusMeta } from '~/utils/ai'
 import {
@@ -34,6 +36,7 @@ import {
 import {
   buildGamePageKeywords,
   buildSyncedAnchors,
+  getSecondaryKeywordCannibalizationSummary,
   resolveInitialKeywordSuggestion,
   shouldAutoSyncAnchorsForMapping,
 } from '~/utils/keywordSuggestions'
@@ -204,6 +207,18 @@ const reviewLoading = ref(false)
 const reviewDetail = ref<ContentApprovalDetail | null>(null)
 const reviewSaving = ref(false)
 const reviewAiRefining = ref(false)
+const reviewCannibalizationOverride = ref<CannibalizationMatch[] | null>(null)
+const reviewSecondaryCannibalizationOverride = ref<SecondaryKeywordCannibalizationMatch[] | null>(null)
+const activeReviewCannibalizationWarnings = computed(
+  () => reviewCannibalizationOverride.value ?? reviewDetail.value?.cannibalization_warnings ?? [],
+)
+const activeReviewSecondaryCannibalizationWarnings = computed(
+  () =>
+    reviewSecondaryCannibalizationOverride.value
+    ?? reviewDetail.value?.secondary_cannibalization_warnings
+    ?? reviewDetail.value?.keyword_mapping?.secondary_cannibalization_warnings
+    ?? [],
+)
 const reviewForm = ref({
   content_type: 'blog_post',
   focus_keyphrase: '',
@@ -354,6 +369,8 @@ async function openReviewModal(contentId: number) {
   try {
     const detail = await request<ContentApprovalDetail>(`/api/v1/content-approvals/${contentId}`)
     reviewDetail.value = detail
+    reviewCannibalizationOverride.value = null
+    reviewSecondaryCannibalizationOverride.value = null
     const siteMeta = findWebsiteMeta(detail.website_id)
     const queueItem = items.value.find((i) => i.content_id === contentId)
     const rowDraft = rowEdits.value[contentId]
@@ -434,6 +451,12 @@ async function requestAiKeywordRefinement() {
     if (preview.image_alt_suggestions.length > 0) {
       reviewForm.value.image_alt_suggestions = preview.image_alt_suggestions.map((i) => ({ ...i }))
     }
+    if (preview.cannibalization_warnings) {
+      reviewCannibalizationOverride.value = preview.cannibalization_warnings
+    }
+    if (preview.secondary_cannibalization_warnings) {
+      reviewSecondaryCannibalizationOverride.value = preview.secondary_cannibalization_warnings
+    }
     toast.add({
       title: preview.provider_name
         ? `${preview.provider_name} keyword suggestions ready`
@@ -484,6 +507,8 @@ async function saveInlineKeywordsOnly() {
       },
     )
     reviewDetail.value = updated
+    reviewCannibalizationOverride.value = null
+    reviewSecondaryCannibalizationOverride.value = null
     toast.add({
       title: 'Keyword edits saved',
       description: `Focus keyphrase set to "${updated.keyword_mapping?.focus_keyphrase}".`,
@@ -578,6 +603,8 @@ async function toggleBacklinkExclusion(
     }
     if (reviewDetail.value?.content_id === item.content_id) {
       reviewDetail.value = updated
+      reviewCannibalizationOverride.value = null
+      reviewSecondaryCannibalizationOverride.value = null
       reviewForm.value.exclude_from_backlinks = updated.exclude_from_backlinks
     }
     toast.add({
@@ -1257,12 +1284,22 @@ onMounted(async () => {
                     />
                   </div>
                   <div>
-                    <label
-                      :for="`secondary-kw-${item.content_id}`"
-                      class="mb-1 block text-[10px] font-medium text-slate-500 dark:text-slate-400"
-                    >
-                      Secondary Keywords (comma or newline separated)
-                    </label>
+                    <div class="mb-1 flex flex-wrap items-center justify-between gap-1">
+                      <label
+                        :for="`secondary-kw-${item.content_id}`"
+                        class="block text-[10px] font-medium text-slate-500 dark:text-slate-400"
+                      >
+                        Secondary Keywords (comma or newline separated)
+                      </label>
+                      <span
+                        v-if="(item.secondary_cannibalization_warnings?.length || 0) > 0"
+                        :title="(item.secondary_cannibalization_warnings || []).slice(0, 3).map(w => `${w.secondary_keyword} → ${w.title} (${w.matched_field}: ${w.matched_keyword})`).join('; ')"
+                        class="inline-flex items-center gap-0.5 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:bg-amber-900/50 dark:text-amber-300"
+                      >
+                        <AlertTriangle class="h-3 w-3" />
+                        {{ (item.secondary_cannibalization_warnings || []).some(w => w.severity === 'high') ? 'Secondary overlap' : 'Possible secondary cannibalization' }}
+                      </span>
+                    </div>
                     <textarea
                       :id="`secondary-kw-${item.content_id}`"
                       v-model="rowEdits[item.content_id]!.secondary_keywords_text"
@@ -1504,9 +1541,27 @@ onMounted(async () => {
                   <span
                     v-for="sk in entry.secondary_keywords"
                     :key="sk"
-                    class="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                    :title="getSecondaryKeywordCannibalizationSummary(sk, entry.secondary_cannibalization_warnings).tooltip || undefined"
+                    class="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px]"
+                    :class="
+                      getSecondaryKeywordCannibalizationSummary(sk, entry.secondary_cannibalization_warnings).hasConflict
+                        ? getSecondaryKeywordCannibalizationSummary(sk, entry.secondary_cannibalization_warnings).severity === 'high'
+                          ? 'border border-amber-400 bg-amber-100 text-amber-950 dark:border-amber-600 dark:bg-amber-950/70 dark:text-amber-200'
+                          : 'border border-yellow-400 bg-yellow-100 text-yellow-950 dark:border-yellow-600 dark:bg-yellow-950/60 dark:text-yellow-200'
+                        : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                    "
                   >
-                    {{ sk }}
+                    <AlertTriangle
+                      v-if="getSecondaryKeywordCannibalizationSummary(sk, entry.secondary_cannibalization_warnings).hasConflict"
+                      class="h-2.5 w-2.5 shrink-0 text-amber-600 dark:text-amber-400"
+                    />
+                    <span>{{ sk }}</span>
+                    <span
+                      v-if="getSecondaryKeywordCannibalizationSummary(sk, entry.secondary_cannibalization_warnings).hasConflict"
+                      class="rounded bg-amber-200/90 px-1 py-0.5 text-[8px] font-semibold uppercase leading-none text-amber-950 dark:bg-amber-900 dark:text-amber-100"
+                    >
+                      {{ getSecondaryKeywordCannibalizationSummary(sk, entry.secondary_cannibalization_warnings).tagLabel }}
+                    </span>
                   </span>
                 </div>
               </td>
@@ -1535,6 +1590,13 @@ onMounted(async () => {
                 >
                   <AlertTriangle class="h-3.5 w-3.5 shrink-0" />
                   <span>{{ entry.cannibalization_warnings.some(w => w.severity === 'high') ? 'Exact overlap' : 'Possible cannibalization' }}</span>
+                </div>
+                <div
+                  v-if="(entry.secondary_cannibalization_warnings?.length || 0) > 0"
+                  class="mt-1 flex items-center gap-1 text-[11px] text-amber-600 dark:text-amber-400"
+                >
+                  <AlertTriangle class="h-3.5 w-3.5 shrink-0" />
+                  <span>{{ (entry.secondary_cannibalization_warnings || []).some(w => w.severity === 'high') ? 'Secondary overlap' : 'Possible secondary cannibalization' }}</span>
                 </div>
               </td>
               <td class="px-3 py-3 align-top">
@@ -1677,7 +1739,8 @@ onMounted(async () => {
             v-model:anchor-text-variations="reviewForm.anchor_text_variations"
             v-model:image-alt-suggestions="reviewForm.image_alt_suggestions"
             v-model:content-type="reviewForm.content_type"
-            :cannibalization-warnings="reviewDetail.cannibalization_warnings"
+            :cannibalization-warnings="activeReviewCannibalizationWarnings"
+            :secondary-cannibalization-warnings="activeReviewSecondaryCannibalizationWarnings"
             :ai-refining="reviewAiRefining"
             :disabled="reviewSaving"
             @request-ai-refine="requestAiKeywordRefinement"

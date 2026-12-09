@@ -660,7 +660,9 @@ class InMemoryContentRepository:
                 rows = [
                     r
                     for r in rows
-                    if getattr(r, "google_index_status", "uninspected") != "indexed"
+                    if r.google_index_status in {"not_indexed", "ready_to_request"}
+                    and r.google_index_verdict in {"NEUTRAL", "FAIL"}
+                    and r.google_index_coverage_state
                 ]
             else:
                 rows = [

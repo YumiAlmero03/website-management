@@ -5,7 +5,7 @@ Open **Content Sources** to register public references for random content, share
 ## Register a source
 
 1. Select **Add source**, enter a name, select the source type, and provide its public URL if applicable.
-2. Assign the active websites that may use it and choose the applicable medium accounts.
+2. Choose the medium accounts that may use it. Leave all accounts unchecked to make it available to every active medium, or assign it only to the intended accounts. For example, assign **PBA FB** and **PBA Official Schedule** to Facebook, and **Evolution** and **Polygon News** to the WordPress medium used for random content.
 3. Select one or more usage modes. Add general instructions and any platform-specific directions. These settings describe how the administrator wants the reference used.
 4. Set the refresh interval and activate the source. The default interval is 1,440 minutes.
 

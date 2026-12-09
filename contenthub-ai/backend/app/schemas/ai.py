@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -296,8 +296,18 @@ class GenerateSocialRequest(BaseModel):
     trigger_type: str = Field(default="manual", max_length=32)
 
 
+BlogEndingSection = Literal["cta", "faqs", "conclusion", "final_thoughts"]
+
+
+class BannedWordViolationResponse(BaseModel):
+    phrase: str
+    section: str
+    count: int = Field(gt=0)
+
+
 class GenerateArticleRequest(BaseModel):
     provider_id: int | None = Field(default=None, ge=1)
+    ending_section: BlogEndingSection | None = None
 
 
 class GenerateSocialDestinationsPreview(BaseModel):
@@ -347,7 +357,7 @@ class AiGenerationJobListResponse(BaseModel):
 class AiGenerationLogResponse(BaseModel):
     id: int
     job_id: int | None = None
-    ai_provider_id: int
+    ai_provider_id: int | None = None
     provider_name: str | None = None
     provider_type: str | None = None
     prompt_template_id: int | None = None

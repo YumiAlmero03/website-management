@@ -128,13 +128,15 @@ class ContentSourceService:
         return self._response(source, websites[source_id], mediums[source_id])
 
     def _save(self, source: ContentSource, data: SourceValues) -> SourceResponse:
+        if not self.repo.medium_ids_exist(data.medium_ids):
+            raise ValidationAppError("Select existing medium accounts.")
         for key, value in data.model_dump(exclude={"website_ids", "medium_ids"}).items():
             setattr(source, key, value)
         if (data.source_type not in SUPPORTED_TYPES or not data.source_url) and (
             source.retrieval_status is None or source.retrieval_status == "not_checked"
         ):
             source.retrieval_status, source.retrieval_message = "manual_required", NO_ADAPTER
-        self.repo.save_assignments(source, [], [])
+        self.repo.save_assignments(source, data.website_ids, data.medium_ids)
         self.db.commit()
         return self.get_source(source.id)
 
@@ -149,7 +151,6 @@ class ContentSourceService:
         data = self._values(source, websites[source_id], mediums[source_id])
         changes = update.model_dump(exclude_unset=True)
         changes.pop("website_ids", None)
-        changes.pop("medium_ids", None)
         data.update(changes)
         try:
             checked = SourceValues.model_validate(data)
@@ -261,7 +262,9 @@ class ContentSourceService:
             self.repo.add_item(row)
         for field, value in values.items():
             setattr(row, field, value)
-        _, changed = self._upsert_item(source_id, match.as_source_item(method), now=now)
+        item, changed = self._upsert_item(source_id, match.as_source_item(method), now=now)
+        if not changed and method != "manual":
+            item.retrieved_at = now
         return row, changed
 
     def add_manual_item(self, source_id: int, manual: ManualSourceItem) -> SourceItemResponse:
@@ -356,13 +359,19 @@ class ContentSourceService:
         health = HealthService(settings=self.settings).get_system_resources(
             effective_settings=effective
         )
-        return health.guardian_status == "normal"
+        return health.guardian_status != "critical"
 
     def refresh_for_website(
-        self, website_id: int, source_type: str | None = None
+        self,
+        website_id: int,
+        source_type: str | None = None,
+        *,
+        source_ids: set[int] | None = None,
     ) -> dict[str, Any]:
         now = utc_now_naive()
         sources = self.repo.list_sources(website_id, source_type=source_type, active_only=True)
+        if source_ids is not None:
+            sources = [source for source in sources if source.id in source_ids]
         due_ids = [source.id for source in sources if self._due(source, now)]
         counts: Counter[str] = Counter()
         for key in (

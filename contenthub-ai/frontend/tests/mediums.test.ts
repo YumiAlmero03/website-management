@@ -6,11 +6,14 @@ import {
   formatAccountPostingLimit,
   formatActivePostingLimit,
   formatPostingLimit,
+  formatPublishedVerification,
+  formatPublishedWebsiteLabel,
   isPostTypeEnabledForMedium,
   parsePostingLimit,
   postingFrequencies,
   postingPeriodOptions,
   publicHttpLink,
+  publishedSourceKindLabels,
   readAccountPostingLimit,
   readPostingLimitSelection,
   slugifyPlatformKey,
@@ -163,5 +166,29 @@ describe('medium settings', () => {
     expect(publicHttpLink('https://example.test/profile')).toBe('https://example.test/profile')
     expect(publicHttpLink('javascript:alert(1)')).toBeUndefined()
     expect(publicHttpLink('https://user:password@example.test/')).toBeUndefined()
+  })
+
+  it('formats published article and post labels while keeping random posts decoupled from websites', () => {
+    expect(publishedSourceKindLabels).toEqual({
+      article: 'Article',
+      social_post: 'Social post',
+      manual_task: 'Manual post',
+    })
+    expect(formatPublishedVerification({ api_verified: true, administrator_reported: false })).toEqual({
+      label: 'API verified',
+      color: 'success',
+    })
+    expect(formatPublishedVerification({ api_verified: false, administrator_reported: true })).toEqual({
+      label: 'Admin reported',
+      color: 'neutral',
+    })
+    expect(formatPublishedVerification({ api_verified: false, administrator_reported: false })).toEqual({
+      label: 'Published',
+      color: 'neutral',
+    })
+    expect(formatPublishedWebsiteLabel({ post_type: 'random_post', website_name: 'SG77', website_id: 2 })).toBe('Random')
+    expect(formatPublishedWebsiteLabel({ post_type: 'backlink_post', website_name: 'ByGame', website_id: 1 })).toBe('ByGame')
+    expect(formatPublishedWebsiteLabel({ post_type: 'backlink_post', website_name: null, website_id: 5 })).toBe('Website #5')
+    expect(formatPublishedWebsiteLabel({ post_type: 'backlink_post', website_name: null, website_id: null })).toBe('—')
   })
 })

@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -12,6 +12,7 @@ from app.models.ai_generation_job import AiGenerationJob
 from app.models.base import ensure_utc, utc_now
 from app.models.indexing import IndexingJob
 from app.models.publishing import PublishingJob
+from app.models.website import Website
 from app.models.website_scan_log import WebsiteScanLog
 from app.repositories.activity_log_repo import ActivityLogRepositoryProtocol
 from app.schemas.common import PaginationMeta
@@ -28,6 +29,7 @@ router = APIRouter(prefix="/logs", tags=["Logs"])
 
 @router.get("/background", response_model=BackgroundFunctionsResponse)
 def list_background_functions(
+    request: Request,
     _admin: Annotated[AuthenticatedSession, Depends(require_admin)],
     db: Annotated[Session, Depends(get_db_session)],
 ) -> BackgroundFunctionsResponse:
@@ -96,6 +98,29 @@ def list_background_functions(
             status="running" if indexing_count else "idle",
             count=indexing_count,
             details="URL Inspection, technical checks, and backlink verification",
+        )
+    )
+
+    scheduled_google_sites = int(
+        db.execute(
+            select(func.count(Website.id)).where(
+                Website.status == "active",
+                Website.google_index_auto_submit.is_(True),
+            )
+        ).scalar_one()
+        or 0
+    )
+    sub_running = bool(getattr(request.app.state, "google_submission_scheduler_running", False))
+    items.append(
+        BackgroundFunctionItem(
+            function="Website Google submission schedule",
+            status="running" if sub_running else "idle",
+            count=scheduled_google_sites,
+            details=(
+                f"{scheduled_google_sites} active website(s) enabled for daily Google submission"
+                if scheduled_google_sites
+                else "No active websites have Daily Auto-Submit enabled"
+            ),
         )
     )
 

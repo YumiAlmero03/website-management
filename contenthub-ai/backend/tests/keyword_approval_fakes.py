@@ -35,14 +35,24 @@ class InMemoryKeywordApprovalRepository:
         return rows
 
     def list_website_keyword_pairs(
-        self, website_id: int
+        self, website_id: int, *, approved_only: bool = False
     ) -> list[tuple[ContentKeyword, WebsiteContent]]:
-        return [
-            (kw, content)
-            for kw in self.list_keywords_for_website(website_id)
-            if (content := self.content_repo.get_by_id(kw.website_content_id)) is not None
-            and content.website_id == website_id
-        ]
+        pairs: list[tuple[ContentKeyword, WebsiteContent]] = []
+        for kw in self.list_keywords_for_website(website_id):
+            content = self.content_repo.get_by_id(kw.website_content_id)
+            if content is None or content.website_id != website_id:
+                continue
+            if approved_only:
+                approval = self._approvals.get(content.id)
+                if (
+                    content.is_excluded
+                    or kw.approval_status != "approved"
+                    or approval is None
+                    or approval.status != "approved"
+                ):
+                    continue
+            pairs.append((kw, content))
+        return pairs
 
     def list_content_keyword_sources(
         self, website_id: int
@@ -345,6 +355,12 @@ class InMemoryKeywordApprovalRepository:
                     continue
             rows.append((c, kw, app))
         rows.sort(key=lambda r: (r[1].updated_at, r[1].id), reverse=True)
+        if exclude_backlink_excluded:
+            rows.sort(
+                key=lambda r: 0
+                if (getattr(r[0], "content_type", None) or "").strip().lower() == "homepage"
+                else 1
+            )
         total = len(rows)
         start = (page - 1) * page_size
         return rows[start : start + page_size], total

@@ -1,5 +1,6 @@
 export type MediumCategory = 'editorial' | 'social' | 'manual'
 export type MediumPostType = 'backlink_post' | 'random_post'
+export type PublishedSourceKind = 'article' | 'social_post' | 'manual_task'
 export type PostingPeriodUnit = 'day' | 'week' | 'month'
 export type PostingFrequency = 'daily' | 'weekly' | 'monthly'
 
@@ -79,6 +80,7 @@ export interface Medium extends MediumInput, MediumLimits {
     is_active: boolean
   }[]
   telegraph?: TelegraphMediumStatus | null
+  published_count?: number
 }
 
 export interface MediumPostingPeriod {
@@ -126,4 +128,37 @@ export interface ManualPostingTask {
   instructions: string | null
   published_url: string | null
   completed_at: string | null
+}
+
+export interface MediumPublishedItem {
+  id: string
+  source_kind: PublishedSourceKind
+  medium_id: number
+  medium_name: string
+  medium_category: MediumCategory
+  platform_key: string
+  platform_name: string
+  website_id: number | null
+  website_name: string | null
+  post_type: MediumPostType
+  title: string
+  excerpt: string
+  published_url: string | null
+  target_url: string | null
+  status: 'published'
+  api_verified: boolean
+  administrator_reported: boolean
+  published_at: string | null
+  article_id: number | null
+  social_post_id: number | null
+  manual_task_id: number | null
+  editor_path: string | null
+}
+
+export interface MediumPublishedList {
+  items: MediumPublishedItem[]
+  total: number
+  page: number
+  page_size: number
+  total_pages: number
 }

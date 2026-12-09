@@ -34,6 +34,7 @@ const emit = defineEmits<{
   save: [input: MediumInput, telegraph?: { config: TelegraphMediumConfig; createAccountIfMissing: boolean }]
   platformCreated: [platform: MediumPlatform]
   telegraphAction: [action: 'create-account' | 'test', mediumId: number]
+  close: []
 }>()
 
 const api = useMediumsApi()
@@ -107,7 +108,17 @@ watch(() => [open.value, props.medium] as const, ([visible, medium]) => {
   newPlatformKey.value = ''
   keyEdited.value = false
   platformError.value = ''
-})
+}, { immediate: true })
+
+function closeEditor() {
+  open.value = false
+  emit('close')
+}
+
+function handleOpenChange(value: boolean) {
+  open.value = value
+  if (!value) emit('close')
+}
 
 watch(category, () => {
   if (!availablePlatforms.value.some(platform => platform.id === platformId.value)) {
@@ -206,7 +217,13 @@ function submit() {
 </script>
 
 <template>
-  <UModal v-model:open="open" :title="medium ? 'Edit medium' : 'Add medium'" :dismissible="!saving && !platformSaving">
+  <UModal
+    :open="open"
+    :title="medium ? 'Edit medium' : 'Add medium'"
+    :dismissible="!saving && !platformSaving"
+    :unmount-on-hide="true"
+    @update:open="handleOpenChange"
+  >
     <template #body>
       <form class="space-y-4" @submit.prevent="submit">
         <label class="block space-y-1 text-sm">
@@ -314,9 +331,12 @@ function submit() {
                 v-model="telegraphAccessToken"
                 type="password"
                 autocomplete="new-password"
-                :placeholder="medium?.telegraph?.has_credentials ? 'Saved (leave blank to keep)' : 'Leave blank to auto-create'"
+                :placeholder="medium?.telegraph?.has_credentials ? 'Saved (paste 60-char hex token to replace)' : '60-char hex access_token (or leave blank)'"
                 class="w-full"
               />
+              <span class="block text-[11px] text-muted">
+                Use the 60-char hex access_token from Telegraph (not the edit.telegra.ph/auth/... login URL).
+              </span>
             </label>
           </div>
           <div v-if="!medium?.telegraph?.has_credentials && !telegraphAccessToken.trim()" class="flex flex-wrap items-center justify-between gap-2">
@@ -347,7 +367,22 @@ function submit() {
             >
               Test Telegraph connection
             </UButton>
-            <span class="text-xs text-muted">Token stored encrypted.</span>
+            <UButton
+              v-if="medium.telegraph.connection_status === 'error'"
+              type="button"
+              size="xs"
+              color="primary"
+              variant="soft"
+              :loading="telegraphBusy"
+              @click="emit('telegraphAction', 'create-account', medium.id)"
+            >
+              Create new Telegraph account
+            </UButton>
+            <span class="text-xs text-muted">
+              {{ medium.telegraph.connection_status === 'error'
+                ? 'Saved token failed verification. Paste a valid hex access_token above or create a new account.'
+                : 'Token stored encrypted.' }}
+            </span>
           </div>
           <label class="flex items-center gap-2 text-xs">
             <USwitch
@@ -436,7 +471,7 @@ function submit() {
         </label>
         <UAlert v-if="invalid || error" color="error" variant="soft" :description="invalid || error" />
         <div class="flex justify-end gap-2">
-          <UButton type="button" color="neutral" variant="outline" :disabled="saving || platformSaving" @click="open = false">Cancel</UButton>
+          <UButton type="button" color="neutral" variant="outline" :disabled="platformSaving" @click="closeEditor">Cancel</UButton>
           <UButton type="submit" :loading="saving" :disabled="platformSaving">Save medium</UButton>
         </div>
       </form>

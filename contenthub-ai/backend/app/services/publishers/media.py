@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import io
 import secrets
 from datetime import timedelta
@@ -106,6 +107,29 @@ def resolve_public_media_base_url(settings: Settings) -> str | None:
     if parsed.scheme != "https" or host in {"127.0.0.1", "localhost", "::1", "0.0.0.0"}:
         return None
     return candidate
+
+
+def editorial_media_signature(settings: Settings, media_id: int) -> str:
+    key = settings.app_encryption_key.strip()
+    if not key:
+        raise ValueError("Configure APP_ENCRYPTION_KEY before serving public editorial images.")
+    return hmac.new(
+        key.encode("utf-8"),
+        f"editorial-media:{media_id}".encode("ascii"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def editorial_media_url(settings: Settings, media_id: int) -> str:
+    path = f"/api/v1/media/public/{media_id}/{editorial_media_signature(settings, media_id)}"
+    base_url = resolve_public_media_base_url(settings)
+    return f"{base_url}{path}" if base_url else path
+
+
+def verify_editorial_media_signature(settings: Settings, media_id: int, signature: str) -> bool:
+    if not settings.app_encryption_key.strip():
+        return False
+    return hmac.compare_digest(editorial_media_signature(settings, media_id), signature)
 
 
 def _load_asset_bytes(

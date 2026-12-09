@@ -68,6 +68,8 @@ class SocialImageGenerationService:
         *,
         website_id: int,
         prompt: str,
+        image_context: str = "social media image",
+        alt_text: str | None = None,
     ) -> MediaAsset:
         cleaned_prompt = prompt.strip()
         if len(cleaned_prompt) < 5 or len(cleaned_prompt) > 1500:
@@ -77,8 +79,8 @@ class SocialImageGenerationService:
             api_key=self._api_key(),
             model_name=IMAGEN_MODEL,
             prompt=(
-                "Create a polished, editorial-quality social media image that visually "
-                "represents this post. Do not include text, logos, or watermarks.\n\n"
+                f"Create a polished, editorial-quality {image_context} that visually "
+                "represents the supplied context. Do not include text, logos, or watermarks.\n\n"
                 f"Post context: {cleaned_prompt}"
             ),
             timeout_seconds=self.settings.ai_request_timeout_seconds,
@@ -108,7 +110,7 @@ class SocialImageGenerationService:
                 file_size=len(image_bytes),
                 width=width,
                 height=height,
-                alt_text=f"AI-generated social image: {cleaned_prompt[:220]}",
+                alt_text=(alt_text or f"AI-generated {image_context}: {cleaned_prompt}")[:255],
                 checksum=checksum,
             )
         except Exception:

@@ -196,6 +196,98 @@ def test_localai_select_keywords_supports_reasoning_and_fenced_json(monkeypatch:
     assert out.secondary_keywords == ["Fixed odds explained"]
 
 
+def test_localai_select_keywords_json_schema_fallback_and_truncated_reasoning_log(
+    monkeypatch: object,
+) -> None:
+    import httpx
+    import pytest
+
+    from app.services.ai.localai import LocalAiKeywordResponseError, LocalAiProvider
+
+    sent_payloads: list[dict] = []
+
+    def _fallback_post(
+        self, base_url: str, method: str, path: str, **kwargs: object
+    ) -> httpx.Response:
+        body = kwargs["json"]
+        assert isinstance(body, dict)
+        sent_payloads.append(body)
+        if len(sent_payloads) == 1:
+            req = httpx.Request("POST", f"{base_url}{path}")
+            resp = httpx.Response(400, json={"error": "json_schema unsupported"}, request=req)
+            raise httpx.HTTPStatusError("400", request=req, response=resp)
+        return httpx.Response(
+            200,
+            json={
+                "model": "qwen2.5-7b-instruct",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": '{"secondary_keywords": ["privacy notice", "user rules"]}',
+                        },
+                    }
+                ],
+            },
+        )
+
+    monkeypatch.setattr(LocalAiProvider, "_request", _fallback_post)
+    schema = {
+        "type": "object",
+        "properties": {"secondary_keywords": {"type": "array", "items": {"type": "string"}}},
+        "required": ["secondary_keywords"],
+        "additionalProperties": False,
+    }
+    out, _ = LocalAiProvider().select_keywords(
+        base_url="http://127.0.0.1:8081/v1",
+        api_key="",
+        model_name="qwen2.5-7b-instruct",
+        system_instruction="sys",
+        user_prompt="usr",
+        json_schema=schema,
+    )
+    assert out.secondary_keywords == ["privacy notice", "user rules"]
+    assert sent_payloads[0]["response_format"]["type"] == "json_schema"
+    assert sent_payloads[0]["chat_template_kwargs"] == {"enable_thinking": True}
+    assert sent_payloads[1]["response_format"] == {"type": "json_object"}
+    assert "chat_template_kwargs" not in sent_payloads[1]
+
+    def _truncated_reasoning(
+        self, base_url: str, method: str, path: str, **kwargs: object
+    ) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "model": "qwen3.8-9b-q4",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "length",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "reasoning": '{"reasoning": "unfinished thoughts',
+                        },
+                    }
+                ],
+            },
+        )
+
+    monkeypatch.setattr(LocalAiProvider, "_request", _truncated_reasoning)
+    with pytest.raises(LocalAiKeywordResponseError) as exc_info:
+        LocalAiProvider().select_keywords(
+            base_url="http://127.0.0.1:8081/v1",
+            api_key="",
+            model_name="qwen3.8-9b-q4",
+            system_instruction="sys",
+            user_prompt="usr",
+            json_schema=schema,
+        )
+    assert "unfinished thoughts" in exc_info.value.result.raw_text
+
+
 def test_full_scan_generates_localai_keywords_one_by_one_excluding_game_pages(
     auth_client: tuple[object, str],
     app: object,

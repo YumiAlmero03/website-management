@@ -25,6 +25,7 @@ from app.routers import (
     ai,
     auth,
     automation,
+    backlink_indexing,
     categories,
     content_approvals,
     content_sources,
@@ -45,7 +46,12 @@ from app.routers import (
     websites,
 )
 from app.routers import settings as settings_router
-from app.services.monitoring.cron import CronOutcome, record_completed_run, track_run
+from app.services.monitoring.cron import (
+    CronOutcome,
+    record_completed_run,
+    should_record_periodic_heartbeat,
+    track_run,
+)
 
 logger = get_logger("main")
 
@@ -54,6 +60,12 @@ async def _daily_indexing_scheduler_loop(app: FastAPI, cfg: Settings) -> None:
     """Trigger daily indexing at the configured local time (default 11:00 AM Asia/Manila)."""
     tz = ZoneInfo(cfg.app_timezone)
     last_triggered_date: str | None = None
+    logger.info(
+        "Daily indexing scheduler loop started (schedule=%02d:%02d %s)",
+        cfg.indexing_daily_run_hour,
+        cfg.indexing_daily_run_minute,
+        cfg.app_timezone,
+    )
     while True:
         try:
             app.state.indexing_scheduler_check = datetime.now(UTC)
@@ -82,13 +94,18 @@ async def _daily_indexing_scheduler_loop(app: FastAPI, cfg: Settings) -> None:
                 finally:
                     app.state.indexing_scheduler_running = False
         except Exception as exc:  # pragma: no cover - defensive background loop guard
-            logger.warning("Daily indexing scheduler check failed: %s", type(exc).__name__)
+            logger.warning(
+                "Daily indexing scheduler check failed (%s): %s",
+                type(exc).__name__,
+                exc,
+            )
         await asyncio.sleep(30)
 
 
 async def _telegraph_auto_publish_loop(app: FastAPI, cfg: Settings) -> None:
     """Publish due scheduled Telegraph article jobs automatically under MySQL lock."""
     interval = max(5, int(cfg.telegraph_auto_publish_poll_seconds))
+    logger.info("Telegraph auto-publish loop started (poll=%ds)", interval)
     while True:
         try:
             app.state.telegraph_auto_publish_check = datetime.now(UTC)
@@ -98,13 +115,22 @@ async def _telegraph_auto_publish_loop(app: FastAPI, cfg: Settings) -> None:
                 platform="telegraph",
             )
         except Exception as exc:  # pragma: no cover - defensive background loop guard
-            logger.warning("Telegraph auto-publish check failed: %s", type(exc).__name__)
+            logger.warning(
+                "Telegraph auto-publish check failed (%s): %s",
+                type(exc).__name__,
+                exc,
+            )
         await asyncio.sleep(interval)
 
 
 async def _google_submission_scheduler_loop(app: FastAPI, cfg: Settings) -> None:
     """Evaluate per-website daily Google URL + sitemap submission schedules."""
     interval = max(15, int(cfg.google_submission_scheduler_poll_seconds))
+    logger.info(
+        "Google submission scheduler loop started (poll=%ds, timezone=%s)",
+        interval,
+        cfg.app_timezone,
+    )
     while True:
         try:
             app.state.google_submission_scheduler_check = datetime.now(UTC)
@@ -120,7 +146,39 @@ async def _google_submission_scheduler_loop(app: FastAPI, cfg: Settings) -> None
                 )
             finally:
                 app.state.google_submission_scheduler_running = False
-            if summary.get("ran") or summary.get("failed") or outcome.status == "failed":
+            has_activity = bool(
+                summary.get("ran") or summary.get("failed") or outcome.status == "failed"
+            )
+            record_heartbeat = False
+            heartbeat_reason = "recent"
+            if not has_activity and outcome.status == "succeeded":
+                record_heartbeat, heartbeat_reason = await asyncio.to_thread(
+                    should_record_periodic_heartbeat,
+                    cfg,
+                    "google-submissions",
+                    now=started_at,
+                )
+            if has_activity or record_heartbeat:
+                logger.info(
+                    "Persisting google-submissions cron run "
+                    "(reason=%s, status=%s, ran=%s, failed=%s)",
+                    "activity" if has_activity else heartbeat_reason,
+                    outcome.status,
+                    summary.get("ran", 0),
+                    summary.get("failed", 0),
+                    extra={
+                        "structured_extra": {
+                            "task": "google-submissions",
+                            "reason": "activity" if has_activity else heartbeat_reason,
+                            "status": outcome.status,
+                            "evaluated": summary.get("evaluated", 0),
+                            "ran": summary.get("ran", 0),
+                            "skipped": summary.get("skipped", 0),
+                            "failed": summary.get("failed", 0),
+                            "detail": outcome.detail,
+                        }
+                    },
+                )
                 await asyncio.to_thread(
                     record_completed_run,
                     cfg,
@@ -129,14 +187,21 @@ async def _google_submission_scheduler_loop(app: FastAPI, cfg: Settings) -> None
                     outcome,
                 )
         except Exception as exc:  # pragma: no cover - defensive background loop guard
-            logger.warning("Google submission scheduler check failed: %s", type(exc).__name__)
+            logger.warning(
+                "Google submission scheduler check failed (%s): %s",
+                type(exc).__name__,
+                exc,
+            )
         await asyncio.sleep(interval)
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
     cfg = _app.state.settings
-    configure_logging(debug=cfg.app_debug)
+    log_file = (
+        cfg.resolved_storage_root / "logs" / "app.log" if cfg.app_env != "test" else None
+    )
+    configure_logging(debug=cfg.app_debug, log_file=log_file)
     logger.info("ContentHub AI backend starting (env=%s, version=%s)", cfg.app_env, cfg.app_version)
     if cfg.is_root_db_user:
         logger.warning("DB_USER is configured as 'root'; switch to a least-privilege MySQL user.")
@@ -236,6 +301,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     app.include_router(social_posts.router, prefix=api_prefix)
     app.include_router(publishing.router, prefix=api_prefix)
     app.include_router(indexing.router, prefix=api_prefix)
+    app.include_router(backlink_indexing.router, prefix=api_prefix)
     app.include_router(seo.router, prefix=api_prefix)
     app.include_router(editorial.router, prefix=api_prefix)
 

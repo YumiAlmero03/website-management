@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
 from app.core.exceptions import AppError
+from app.core.logging import configure_logging, get_logger
 from app.core.rate_limit import SlidingWindowRateLimiter
 from app.database import check_database_connection, get_session_factory
 from app.repositories.activity_log_repo import SQLAlchemyActivityLogRepository
@@ -35,6 +36,7 @@ from app.repositories.website_source_repo import SQLAlchemyWebsiteSourceConfigRe
 from app.services.ai.gemini import GeminiSdkProvider
 from app.services.ai.generation_service import AiGenerationService
 from app.services.auth_service import AuthService
+from app.services.backlink_indexing.service import BacklinkIndexingManagerService
 from app.services.content_approval_service import ContentApprovalService
 from app.services.editorial.article_publishing_service import ArticlePublishingService
 from app.services.indexing_service import IndexingService
@@ -45,15 +47,30 @@ from app.services.publishing_service import PublishingService
 from app.services.scan_executor import ScanExecutorService
 from app.services.scanner.security import SafeHttpFetcher
 from app.services.settings_service import SettingsService
+from app.services.social_image_generation_service import SocialImageGenerationService
 from app.services.social_post_service import SocialPostService
+
+logger = get_logger("cli")
+
+
+def _safe_mysql_error_label(exc: SQLAlchemyError) -> str:
+    """Return a credential-safe MySQL error summary (exception class + numeric code)."""
+    orig = getattr(exc, "orig", None)
+    args = getattr(orig, "args", ()) if orig is not None else ()
+    code = args[0] if args and isinstance(args[0], int) else None
+    if code is not None:
+        return f"{type(exc).__name__} #{code}"
+    return type(exc).__name__
 
 
 def _build_ai_generation_service(db: Session, settings: Settings) -> AiGenerationService:
     activity_repo = SQLAlchemyActivityLogRepository(db)
     settings_repo = SQLAlchemySettingsRepository(db)
+    ai_repo = SQLAlchemyAiRepository(db)
+    media_repo = SQLAlchemyMediaRepository(db)
     return AiGenerationService(
         settings=settings,
-        ai_repo=SQLAlchemyAiRepository(db),
+        ai_repo=ai_repo,
         website_repo=SQLAlchemyWebsiteRepository(db),
         category_repo=SQLAlchemyWebsiteCategoryRepository(db),
         content_repo=SQLAlchemyContentRepository(db),
@@ -69,6 +86,12 @@ def _build_ai_generation_service(db: Session, settings: Settings) -> AiGeneratio
         provider_client=GeminiSdkProvider(),
         keyword_approval_repo=SQLAlchemyKeywordApprovalRepository(db),
         editorial_repo=SQLAlchemyEditorialRepository(db),
+        image_generation_service=SocialImageGenerationService(
+            settings=settings,
+            ai_repo=ai_repo,
+            media_repo=media_repo,
+            provider_client=GeminiSdkProvider(),
+        ),
     )
 
 
@@ -620,6 +643,31 @@ def run_indexing_job(*, job_id: int) -> int:
         db.close()
 
 
+def run_backlink_indexing_job(*, job_id: int) -> int:
+    settings = get_settings()
+    db = get_session_factory()()
+    try:
+        service = BacklinkIndexingManagerService(
+            db=db,
+            settings=settings,
+            health_service=HealthService(settings=settings),
+        )
+        job = service.execute_job(job_id)
+        print(
+            f"Backlink Indexing Job #{job.id}: status={job.status}, "
+            f"processed={job.processed_count}/{job.requested_count}, "
+            f"verified={job.verified_count}, indexed={job.google_indexed_count}, "
+            f"indexnow={job.indexnow_accepted_count}, 2index={job.twoindex_accepted_count}, "
+            f"failed={job.failed_count}"
+        )
+        return 0 if job.status in {"completed", "deferred"} else 1
+    except (AppError, SQLAlchemyError) as exc:
+        print(f"Backlink indexing job execution error: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        db.close()
+
+
 def run_daily_indexing(
     *,
     service: IndexingService | None = None,
@@ -699,6 +747,17 @@ def run_scheduled_google_submissions(
         summary = service.run_scheduled_google_submissions(force=force)
         if summary_out is not None:
             summary_out.update(summary)
+        logger.info(
+            "Scheduled Google submissions finished (injected service): "
+            "evaluated=%s ran=%s skipped=%s urls=%s sitemaps=%s failed=%s",
+            summary.get("evaluated", 0),
+            summary["ran"],
+            summary.get("skipped", 0),
+            summary["total_urls_submitted"],
+            summary["total_sitemaps_submitted"],
+            summary["failed"],
+            extra={"structured_extra": {"force": force, **summary}},
+        )
         print(
             f"Scheduled Google submissions: ran={summary['ran']}, "
             f"urls={summary['total_urls_submitted']}, "
@@ -714,9 +773,11 @@ def run_scheduled_google_submissions(
         got = db.execute(text("SELECT GET_LOCK(:name, 0)"), {"name": lock_name}).scalar()
         if got is None:
             outcome.set("failed", "MySQL could not acquire the submission lock. Check MySQL.")
+            logger.error("Google submission advisory lock returned NULL (lock=%s)", lock_name)
             return 1
         if got != 1:
             outcome.set("skipped", "Another Google submission run holds the advisory lock.")
+            logger.info("Google submission skipped: lock '%s' already held", lock_name)
             print("Another Google submission worker holds the MySQL advisory lock; exiting.")
             return 0
         lock_acquired = True
@@ -729,16 +790,63 @@ def run_scheduled_google_submissions(
         if summary_out is not None:
             summary_out.update(summary)
         if summary["failed"]:
+            failure_notes = [
+                f"site #{entry.get('website_id')}: {entry.get('message') or entry.get('status')}"
+                for entry in summary.get("websites", [])
+                if entry.get("status") in {"failed", "quota_exceeded"}
+            ]
+            reason_suffix = f" ({'; '.join(failure_notes[:3])})" if failure_notes else ""
             outcome.set(
                 "failed",
-                f"{summary['failed']} website Google submission run(s) reported errors.",
+                f"{summary['failed']} website Google submission run(s) reported errors."
+                f"{reason_suffix}",
+            )
+            logger.warning(
+                "Scheduled Google submissions finished with errors: %s",
+                outcome.detail,
+                extra={
+                    "structured_extra": {
+                        "force": force,
+                        "evaluated": summary["evaluated"],
+                        "ran": summary["ran"],
+                        "skipped": summary["skipped"],
+                        "failed": summary["failed"],
+                        "urls_submitted": summary["total_urls_submitted"],
+                        "sitemaps_submitted": summary["total_sitemaps_submitted"],
+                    }
+                },
+            )
+        elif summary["evaluated"] == 0:
+            outcome.set(
+                "succeeded",
+                "Checked daily schedules: no active websites have Daily Auto-Submit enabled.",
+            )
+        elif summary["ran"] == 0:
+            outcome.set(
+                "succeeded",
+                f"Checked {summary['evaluated']} scheduled site(s); "
+                f"none due right now ({summary['skipped']} skipped).",
             )
         else:
             outcome.set(
                 "succeeded",
                 f"Submitted {summary['total_urls_submitted']} URL(s) and "
                 f"{summary['total_sitemaps_submitted']} sitemap(s) across "
-                f"{summary['ran']} site(s).",
+                f"{summary['ran']} site(s) ({summary['skipped']} skipped).",
+            )
+            logger.info(
+                "Scheduled Google submissions completed: %s",
+                outcome.detail,
+                extra={
+                    "structured_extra": {
+                        "force": force,
+                        "evaluated": summary["evaluated"],
+                        "ran": summary["ran"],
+                        "skipped": summary["skipped"],
+                        "urls_submitted": summary["total_urls_submitted"],
+                        "sitemaps_submitted": summary["total_sitemaps_submitted"],
+                    }
+                },
             )
         print(
             f"Scheduled Google submissions: ran={summary['ran']}, "
@@ -747,8 +855,15 @@ def run_scheduled_google_submissions(
         )
         return 0
     except SQLAlchemyError as exc:
-        outcome.set("failed", f"MySQL operation failed ({type(exc).__name__}). Check MySQL.")
-        print(f"Google submission DB error ({type(exc).__name__}): {exc}", file=sys.stderr)
+        err_label = _safe_mysql_error_label(exc)
+        outcome.set("failed", f"MySQL operation failed ({err_label}). Check MySQL.")
+        logger.error(
+            "Google submission DB error (%s): %s",
+            err_label,
+            exc,
+            extra={"structured_extra": {"error_type": err_label, "force": force}},
+        )
+        print(f"Google submission DB error ({err_label}): {exc}", file=sys.stderr)
         return 1
     finally:
         if lock_acquired:
@@ -833,6 +948,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Execute a single persistent Google indexing job.",
     )
     run_indexing.add_argument("--job-id", type=int, required=True, help="IndexingJob ID.")
+    run_bl_indexing = subparsers.add_parser(
+        "run-backlink-indexing-job",
+        help="Execute a single persistent backlink indexing job.",
+    )
+    run_bl_indexing.add_argument(
+        "--job-id", type=int, required=True, help="BacklinkIndexingJob ID."
+    )
     subparsers.add_parser(
         "run-daily-indexing",
         help="Run daily Google indexing batch across all active websites under an advisory lock.",
@@ -852,6 +974,11 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    cfg = get_settings()
+    configure_logging(
+        debug=cfg.app_debug,
+        log_file=cfg.resolved_storage_root / "logs" / "app.log" if cfg.app_env != "test" else None,
+    )
 
     if args.command == "check-db":
         return run_check_db()
@@ -905,6 +1032,8 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.command == "run-indexing-job":
         return run_indexing_job(job_id=args.job_id)
+    if args.command == "run-backlink-indexing-job":
+        return run_backlink_indexing_job(job_id=args.job_id)
     if args.command == "run-daily-indexing":
         return track_run(
             get_settings(),

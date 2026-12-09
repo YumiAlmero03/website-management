@@ -7,6 +7,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.exceptions import ConflictError
 from app.models.base import utc_now_naive
+from app.services.ai.banned_word_matching import BannedWordMatcher
 from app.services.ai.exceptions import AiQuotaExhaustedError
 from app.services.ai.generation_service import AiGenerationService
 from app.services.ai.provider import ProviderGenerationResult
@@ -97,7 +98,7 @@ class _AiRepo:
     def get_job_by_id(self, job_id: int, *, for_update: bool = False):
         return self.jobs.get(job_id)
 
-    def get_latest_article_job(self, website_id: int, article_id: int):
+    def get_latest_article_job(self, website_id: int, article_id: int, *, for_update: bool = False):
         return next((
             job for job in reversed(self.jobs.values())
             if job.website_id == website_id and job.job_type == "article_generation"
@@ -146,6 +147,7 @@ class _EditorialRepo:
             id=9,
             website_id=7,
             title="Test topic",
+            content_source_id=1,
             status="approved",
             focus_keyphrase="test topic",
             secondary_keywords_json=["test keyword"],
@@ -160,8 +162,13 @@ class _EditorialRepo:
     def get_article(self, _website_id: int, article_id: int, *, for_update: bool = False):
         return self.article if article_id == self.article.id else None
 
-    def get_topic(self, _website_id: int, topic_id: int):
+    def get_topic(self, _website_id: int, topic_id: int, *, for_update: bool = False):
         return self.topic if topic_id == self.topic.id else None
+
+    def update_topic(self, topic, data: dict, **_kwargs):
+        for key, value in data.items():
+            setattr(topic, key, value)
+        return topic
 
     def list_sources(self, _article_id: int):
         return []
@@ -224,6 +231,8 @@ def _service(*, article: SimpleNamespace | None = None):
     settings = SimpleNamespace(
         automation_managed_schedules=False,
         app_encryption_key=Fernet.generate_key().decode(),
+        public_media_base_url=None,
+        app_url=None,
         app_timezone="UTC",
         ai_cache_ttl_days=30,
         ai_job_max_attempts=3,
@@ -289,6 +298,35 @@ def test_article_generation_refuses_to_replace_existing_manual_content() -> None
 
     assert article.body_html == "<p>Manually written copy</p>"
     assert provider.calls == 0
+
+
+def test_editorial_article_banned_word_blocks_approval_and_allows_authorized_fix() -> None:
+    service, ai_repo, repo, provider = _service()
+    service.banned_words = lambda: BannedWordMatcher(["generated SEO"])
+    queued = service.enqueue_article_generation(
+        7, 3, provider_id=None, user_id=11, ip_address=None, dispatch=False, auto_approve=True,
+    )
+
+    failed = service.execute_job(queued.id)
+
+    assert failed.error_code == "ARTICLE_BANNED_WORDS"
+    assert repo.article.status == "needs_review"
+    assert repo.article.seo_title == "Generated SEO title"
+    assert repo.article.banned_word_violations_json == [
+        {"phrase": "generated SEO", "section": "SEO title", "count": 1},
+    ]
+    assert provider.calls == 1
+    assert len(ai_repo.logs) == 1
+
+    provider.response["seo_title"] = "How to start a test article"
+    fix = service.enqueue_article_generation(
+        7, 3, provider_id=None, user_id=11, ip_address=None, dispatch=False, fix_with_ai=True,
+    )
+    assert service.execute_job(fix.id).status == "completed"
+    assert provider.calls == 2
+    assert repo.article.status == "draft"
+    assert repo.article.seo_title == "How to start a test article"
+    assert repo.article.banned_word_violations_json == []
 
 
 def test_article_generation_requires_approved_topic() -> None:
@@ -504,3 +542,59 @@ def test_localai_article_generation_and_gemini_fallback_with_backlink_anchor(
     assert editorial_repo.article.status == "approved"
     assert "https://example.test/target-guide" in editorial_repo.article.body_html
     assert done.result_summary["provider_type"] == "localai"
+
+
+def test_ensure_article_headings_promotes_bold_headings_and_adds_h2_when_missing() -> None:
+    bold_only = "<p><strong>Game Rules Overview</strong></p><p>First paragraph body.</p>"
+    promoted = AiGenerationService._ensure_article_headings(bold_only, "Fallback Title")
+    assert "<h2>Game Rules Overview</h2>" in promoted
+    assert "<p>First paragraph body.</p>" in promoted
+
+    bare_paragraphs = "<p>Paragraph one.</p><p>Paragraph two.</p><p>Paragraph three.</p>"
+    headed = AiGenerationService._ensure_article_headings(bare_paragraphs, "Complete Guide")
+    assert "<h2>Complete Guide</h2>" in headed
+    assert "<h2>Key Takeaways</h2>" in headed
+
+    already_headed = "<h1>Main Heading</h1><p>Paragraph one.</p>"
+    preserved = AiGenerationService._ensure_article_headings(already_headed, "Complete Guide")
+    assert preserved.startswith("<h1>Main Heading</h1>")
+
+
+def test_article_generation_auto_adds_headings_and_approved_internal_links() -> None:
+    service, _ai_repo, editorial_repo, provider = _service()
+    # Provide approved website keyword entries (homepage first) even when article has no saved links
+    home_content = SimpleNamespace(
+        id=101,
+        url="https://example.test/",
+        canonical_url="https://example.test/",
+        title="Example Home",
+        content_type="homepage",
+    )
+    home_kw = SimpleNamespace(
+        focus_keyphrase="example platform",
+        secondary_keywords_json=["online hub"],
+        anchor_text_variations_json=["example platform"],
+    )
+    service.keyword_approval_repo = SimpleNamespace(
+        list_approved_keyword_entries=lambda **_kw: ([(home_content, home_kw, None)], 1)
+    )
+
+    # AI returns plain paragraphs with no headings and no links; generation ensures both!
+    para = "<p>Exploring the example platform makes getting started clear and practical. " + (
+        "Details matter for every reader. " * 25
+    ) + "</p>"
+    provider.response = {
+        "title": "Starter Guide for Readers",
+        "seo_title": "Starter Guide for Readers",
+        "meta_description": "Practical starter guide with structured sections and internal links.",
+        "body_html": para * 3,
+    }
+
+    queued = _enqueue(service)
+    done = service.execute_job(queued.id)
+
+    assert done.status == "completed"
+    body = editorial_repo.article.body_html
+    assert "<h2>" in body
+    assert 'href="https://example.test/"' in body
+    assert ">example platform</a>" in body

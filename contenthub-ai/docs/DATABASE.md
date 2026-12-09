@@ -1294,3 +1294,45 @@ erDiagram
 
 Downgrading removes the centralized registry and source records. Back up and
 verify a restore before doing that on an environment with Phase 6.1 data.
+
+## Phase 6.2 Backlink Indexing Manager
+
+Revision `20261207_0023` adds six MySQL InnoDB (`utf8mb4`) tables extending
+`20261207_0022` without modifying existing Content Library indexing tables:
+
+1. `indexing_provider_configurations` — Reusable multi-host IndexNow (`hostname`,
+   `indexnow_key`, `key_location`, `api_endpoint`, `host_verification_status`) and
+   Google Search Console (`auth_mode`, `source_website_id`, Fernet
+   `encrypted_credentials_json`, `property_url`, `available_properties_json`,
+   `connection_status`) provider configs.
+2. `indexing_host_verifications` — Verification history checking public `<key>.txt`
+   accessibility and host ownership.
+3. `backlink_records` — Centralized Website Backlink Bank deduplicated by unique
+   `(root_website_id, referring_url_hash)` across `article_publication_records`,
+   `publication_records`, `social_posts`, `medium_publication_reservations`, and
+   manual Tier 1/Tier 2/Tier 3 (`parent_backlink_id`) entries. Stores `Text` URLs
+   and indexed SHA-256 `referring_url_hash` to stay within InnoDB row-size limits.
+4. `backlink_indexing_jobs` — Persistent background job queue with checkpoint
+   `progress_count`, `heartbeat_at`, `deferred_reason`, and counters.
+5. `backlink_indexing_results` — Latest per-backlink technical inspection (`http_status`,
+   canonical, robots, destination anchor/rel, `content_fingerprint`), full 10-field
+   Search Console inspection attributes, IndexNow tracking (`indexnow_last_submitted_hash`,
+   `indexnow_retry_after_at`), and monitoring schedule (`next_scheduled_check_at`,
+   `monitoring_expires_at`).
+6. `indexing_submission_history` — Audit trail of technical checks, IndexNow batches,
+   Google URL Inspections, manual Search Console requests, and sitemap submissions.
+
+```mermaid
+erDiagram
+    WEBSITES ||--o{ BACKLINK_RECORDS : owns
+    BACKLINK_RECORDS o|--o{ BACKLINK_RECORDS : parents
+    MEDIUMS o|--o{ BACKLINK_RECORDS : publishes
+    BACKLINK_RECORDS ||--|| BACKLINK_INDEXING_RESULTS : tracks
+    BACKLINK_RECORDS ||--o{ INDEXING_SUBMISSION_HISTORY : logs
+    BACKLINK_INDEXING_JOBS o|--o{ INDEXING_SUBMISSION_HISTORY : executes
+    INDEXING_PROVIDER_CONFIGURATIONS ||--o{ INDEXING_HOST_VERIFICATIONS : checks
+```
+
+Migration upgrade and downgrade (`20261207_0022` ↔ `20261207_0023`) were verified
+on the isolated MySQL test database (`contenthub_ai_test`) and applied cleanly to
+the local MySQL development schema (`20261207_0023 (head)`).

@@ -42,6 +42,12 @@ class CannibalizationMatchResponse(BaseModel):
     reason: str
 
 
+class SecondaryKeywordCannibalizationMatchResponse(CannibalizationMatchResponse):
+    secondary_keyword: str
+    matched_keyword: str
+    matched_field: Literal["focus", "secondary"] = "focus"
+
+
 class ContentKeywordResponse(BaseModel):
     id: int
     website_id: int
@@ -64,6 +70,9 @@ class ContentKeywordResponse(BaseModel):
     is_admin_locked: bool
     version: int
     cannibalization_warnings: list[CannibalizationMatchResponse] = Field(default_factory=list)
+    secondary_cannibalization_warnings: list[SecondaryKeywordCannibalizationMatchResponse] = Field(
+        default_factory=list
+    )
     last_reviewed_at: datetime | None = None
     approved_by: int | None = None
     approved_at: datetime | None = None
@@ -135,6 +144,9 @@ class ContentApprovalItemResponse(BaseModel):
     rejected_at: datetime | None = None
     keyword_mapping: ContentKeywordResponse | None = None
     cannibalization_warnings: list[CannibalizationMatchResponse] = Field(default_factory=list)
+    secondary_cannibalization_warnings: list[SecondaryKeywordCannibalizationMatchResponse] = Field(
+        default_factory=list
+    )
     updated_at: datetime
     created_at: datetime
 
@@ -195,6 +207,9 @@ class ApproveContentResultResponse(BaseModel):
     auto_generation_job_id: int | None = None
     auto_generation_note: str | None = None
     cannibalization_warnings: list[CannibalizationMatchResponse] = Field(default_factory=list)
+    secondary_cannibalization_warnings: list[SecondaryKeywordCannibalizationMatchResponse] = Field(
+        default_factory=list
+    )
 
 
 class BulkApproveItemOverride(BaseModel):
@@ -244,6 +259,10 @@ class AiKeywordSuggestionPreviewResponse(BaseModel):
     suggestion_source: str
     provider_name: str | None = None
     applied: bool = False
+    cannibalization_warnings: list[CannibalizationMatchResponse] = Field(default_factory=list)
+    secondary_cannibalization_warnings: list[SecondaryKeywordCannibalizationMatchResponse] = Field(
+        default_factory=list
+    )
 
 
 class ApprovedKeywordMapEntryResponse(BaseModel):
@@ -262,6 +281,9 @@ class ApprovedKeywordMapEntryResponse(BaseModel):
     keyword_version: int
     last_reviewed_at: datetime | None = None
     cannibalization_warnings: list[CannibalizationMatchResponse] = Field(default_factory=list)
+    secondary_cannibalization_warnings: list[SecondaryKeywordCannibalizationMatchResponse] = Field(
+        default_factory=list
+    )
 
 
 class KeywordMapListResponse(BaseModel):

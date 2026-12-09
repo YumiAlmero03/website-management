@@ -1418,6 +1418,31 @@ class ScanExecutorService:
             final_status = "completed"
             err_msg = None
 
+        can_inspect = final_status in {"completed", "partially_completed", "incomplete"}
+        if scan_mode in {"full", "resume"} and can_inspect and self.indexing_service is not None:
+            try:
+                result = self.indexing_service.inspect_after_full_scan(
+                    site.id,
+                    scan_id=scan_id,
+                    candidate_content_ids=candidate_content_ids,
+                )
+                indexing_skip_reason = result["reason"] if not result["started"] else None
+                log_level = "info"
+            except Exception as exc:  # pragma: no cover - defensive scan isolation guard
+                indexing_skip_reason = str(exc)[:300]
+                log_level = "warning"
+            if indexing_skip_reason:
+                self.activity_repo.create(
+                    user_id=None,
+                    actor_type="scheduler",
+                    category="indexing",
+                    action="scan.google_index_skipped",
+                    level=log_level,
+                    message=f"Google Index check skipped for '{site.name}': {indexing_skip_reason}",
+                    metadata={"scan_id": scan_id, "website_id": site.id},
+                    ip_address=None,
+                )
+
         duration_ms = int((time.monotonic() - started_monotonic) * 1000)
         updated_scan = self.scan_log_repo.update(
             scan_id,
@@ -1470,56 +1495,30 @@ class ScanExecutorService:
             },
             ip_address=None,
         )
-        if (
-            scan_mode == "full"
-            and not paused_mid_run
-            and final_status in {"completed", "partially_completed", "incomplete"}
-        ):
-            if self.approval_service is not None:
-                try:
-                    self.approval_service.generate_keywords_for_unapproved_after_full_scan(
-                        site.id,
-                        scan_id=scan_id,
-                        candidate_content_ids=candidate_content_ids,
-                        on_progress=lambda: self.scan_log_repo.update(
-                            scan_id, {"heartbeat_at": utc_now_naive()}
-                        ),
-                    )
-                except Exception as exc:  # pragma: no cover - defensive scan isolation guard
-                    self.activity_repo.create(
-                        user_id=None,
-                        actor_type="scheduler",
-                        category="scans",
-                        action="scan.localai_keywords_skipped",
-                        level="warning",
-                        message=(
-                            "Post-full-scan LocalAI keyword generation skipped for "
-                            f"'{site.name}': {str(exc)[:300]}"
-                        ),
-                        metadata={"scan_id": scan_id, "website_id": site.id},
-                        ip_address=None,
-                    )
-            if self.indexing_service is not None:
-                try:
-                    self.indexing_service.inspect_after_full_scan(
-                        site.id,
-                        scan_id=scan_id,
-                        candidate_content_ids=candidate_content_ids,
-                    )
-                except Exception as exc:  # pragma: no cover - defensive scan isolation guard
-                    self.activity_repo.create(
-                        user_id=None,
-                        actor_type="scheduler",
-                        category="indexing",
-                        action="scan.google_index_skipped",
-                        level="warning",
-                        message=(
-                            f"Post-full-scan Google Index check skipped for '{site.name}': "
-                            f"{str(exc)[:300]}"
-                        ),
-                        metadata={"scan_id": scan_id, "website_id": site.id},
-                        ip_address=None,
-                    )
+        if scan_mode == "full" and can_inspect and self.approval_service is not None:
+            try:
+                self.approval_service.generate_keywords_for_unapproved_after_full_scan(
+                    site.id,
+                    scan_id=scan_id,
+                    candidate_content_ids=candidate_content_ids,
+                    on_progress=lambda: self.scan_log_repo.update(
+                        scan_id, {"heartbeat_at": utc_now_naive()}
+                    ),
+                )
+            except Exception as exc:  # pragma: no cover - defensive scan isolation guard
+                self.activity_repo.create(
+                    user_id=None,
+                    actor_type="scheduler",
+                    category="scans",
+                    action="scan.localai_keywords_skipped",
+                    level="warning",
+                    message=(
+                        "Post-full-scan LocalAI keyword generation skipped for "
+                        f"'{site.name}': {str(exc)[:300]}"
+                    ),
+                    metadata={"scan_id": scan_id, "website_id": site.id},
+                    ip_address=None,
+                )
         return self._to_scan_response(updated_scan, site_name=site.name)
 
     def _finalize_failed(

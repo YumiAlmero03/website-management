@@ -93,6 +93,9 @@ class SocialPost(TimestampMixin, Base):
     )
     character_limit: Mapped[int | None] = mapped_column(Integer, nullable=True)
     validation_warnings_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    banned_word_violations_json: Mapped[list[dict[str, str | int]] | None] = mapped_column(
+        JSON, nullable=True,
+    )
     status: Mapped[str] = mapped_column(
         String(32), nullable=False, default="pending_review", server_default="pending_review"
     )

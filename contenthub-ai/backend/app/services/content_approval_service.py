@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import math
 import time
 from collections.abc import Callable
@@ -48,6 +49,7 @@ from app.schemas.keyword_approval import (
     KeywordMappingUpdateRequest,
     RejectContentRequest,
     ReopenReviewRequest,
+    SecondaryKeywordCannibalizationMatchResponse,
 )
 from app.services.ai.exceptions import AiError, AiProviderNotConfiguredError
 from app.services.ai.localai import (
@@ -61,6 +63,7 @@ from app.services.ai.token_tracker import estimate_tokens_from_text, resolve_usa
 from app.services.content.keyword_suggester import (
     build_synced_anchor_texts,
     detect_cannibalization_warnings,
+    detect_secondary_cannibalization_warnings,
     suggest_keywords_for_content,
 )
 from app.services.scanner.classifier import CONTENT_TYPES
@@ -155,13 +158,20 @@ class KeywordReuseService:
             approved_only=True,
             exclude_backlink_excluded=exclude_backlink_excluded,
         )
-        sibling_pairs = self._load_website_keyword_pairs(website_id)
+        sibling_pairs = self._load_website_keyword_pairs(website_id, approved_only=True)
         entries: list[ApprovedKeywordMapEntryResponse] = []
         for content, kw, _approval in rows:
             warnings = detect_cannibalization_warnings(
                 content_id=content.id,
                 focus_keyphrase=kw.focus_keyphrase,
                 sibling_records=sibling_pairs,
+                current_content_type=content.content_type,
+            )
+            secondary_warnings = detect_secondary_cannibalization_warnings(
+                content_id=content.id,
+                secondary_keywords=list(kw.secondary_keywords_json or []),
+                sibling_records=sibling_pairs,
+                current_content_type=content.content_type,
             )
             entries.append(
                 ApprovedKeywordMapEntryResponse(
@@ -186,6 +196,7 @@ class KeywordReuseService:
                     keyword_version=kw.version,
                     last_reviewed_at=ensure_utc(kw.last_reviewed_at),
                     cannibalization_warnings=warnings,
+                    secondary_cannibalization_warnings=secondary_warnings,
                 )
             )
         return entries
@@ -235,9 +246,9 @@ class KeywordReuseService:
         return [item for _score, item in scored[:limit]]
 
     def _load_website_keyword_pairs(
-        self, website_id: int
+        self, website_id: int, *, approved_only: bool = True
     ) -> list[tuple[ContentKeyword, WebsiteContent]]:
-        return self.repo.list_website_keyword_pairs(website_id)
+        return self.repo.list_website_keyword_pairs(website_id, approved_only=approved_only)
 
 
 @dataclass(frozen=True)
@@ -260,6 +271,35 @@ _FULL_SCAN_KEYWORD_SYSTEM_PROMPT = (
     "Rules: focus_keyphrase must be 1 concise primary keyphrase (2-6 words, max 120 chars). "
     "secondary_keywords must contain 4-8 distinct related keyphrases excluding focus_keyphrase."
 )
+
+_FULL_SCAN_KEYWORD_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "focus_keyphrase": {"type": "string"},
+        "secondary_keywords": {
+            "type": "array",
+            "items": {"type": "string"},
+            "minItems": 4,
+            "maxItems": 8,
+        },
+    },
+    "required": ["focus_keyphrase", "secondary_keywords"],
+    "additionalProperties": False,
+}
+
+_REFINEMENT_KEYWORD_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "secondary_keywords": {
+            "type": "array",
+            "items": {"type": "string"},
+            "minItems": 4,
+            "maxItems": 8,
+        }
+    },
+    "required": ["secondary_keywords"],
+    "additionalProperties": False,
+}
 
 
 class ContentApprovalService:
@@ -538,20 +578,31 @@ class ContentApprovalService:
         kw: ContentKeyword,
         *,
         sibling_pairs: list[tuple[ContentKeyword, WebsiteContent]] | None = None,
+        current_content_type: str | None = None,
     ) -> ContentKeywordResponse:
         warnings: list[CannibalizationMatchResponse] = []
+        secondary_warnings: list[SecondaryKeywordCannibalizationMatchResponse] = []
+        secondary_list = list(kw.secondary_keywords_json or [])
         if sibling_pairs is not None and kw.focus_keyphrase:
             warnings = detect_cannibalization_warnings(
                 content_id=kw.website_content_id,
                 focus_keyphrase=kw.focus_keyphrase,
                 sibling_records=sibling_pairs,
+                current_content_type=current_content_type,
+            )
+        if sibling_pairs is not None and secondary_list:
+            secondary_warnings = detect_secondary_cannibalization_warnings(
+                content_id=kw.website_content_id,
+                secondary_keywords=secondary_list,
+                sibling_records=sibling_pairs,
+                current_content_type=current_content_type,
             )
         return ContentKeywordResponse(
             id=kw.id,
             website_id=kw.website_id,
             website_content_id=kw.website_content_id,
             focus_keyphrase=kw.focus_keyphrase,
-            secondary_keywords=list(kw.secondary_keywords_json or []),
+            secondary_keywords=secondary_list,
             anchor_text_variations=list(kw.anchor_text_variations_json or []),
             image_alt_suggestions=[
                 ImageAltSuggestionItem.model_validate(item)
@@ -563,6 +614,7 @@ class ContentApprovalService:
             is_admin_locked=kw.is_admin_locked,
             version=kw.version,
             cannibalization_warnings=warnings,
+            secondary_cannibalization_warnings=secondary_warnings,
             last_reviewed_at=ensure_utc(kw.last_reviewed_at),
             approved_by=kw.approved_by,
             approved_at=ensure_utc(kw.approved_at),
@@ -597,11 +649,16 @@ class ContentApprovalService:
                 )
 
         kw_resp = (
-            self._to_keyword_response(kw, sibling_pairs=sibling_pairs)
+            self._to_keyword_response(
+                kw,
+                sibling_pairs=sibling_pairs,
+                current_content_type=content.content_type,
+            )
             if kw is not None
             else None
         )
         warnings = kw_resp.cannibalization_warnings if kw_resp else []
+        secondary_warnings = kw_resp.secondary_cannibalization_warnings if kw_resp else []
         fallback_status = (
             "pending_review"
             if content.extraction_status == "extracted"
@@ -651,6 +708,7 @@ class ContentApprovalService:
             rejected_at=ensure_utc(approval.rejected_at) if approval else None,
             keyword_mapping=kw_resp,
             cannibalization_warnings=warnings,
+            secondary_cannibalization_warnings=secondary_warnings,
             updated_at=ensure_utc(approval.updated_at if approval else content.updated_at) or now,
             created_at=ensure_utc(approval.created_at if approval else content.created_at) or now,
         )
@@ -661,14 +719,20 @@ class ContentApprovalService:
         counts = self.repo.get_status_counts(website_id=website_id, category_id=category_id)
         flagged = 0
         if website_id is not None:
-            pairs = self.reuse_service._load_website_keyword_pairs(website_id)
-            for kw, c in pairs:
+            all_pairs = self.reuse_service._load_website_keyword_pairs(
+                website_id, approved_only=False
+            )
+            approved_pairs = self.reuse_service._load_website_keyword_pairs(
+                website_id, approved_only=True
+            )
+            for kw, c in all_pairs:
                 if c.is_excluded or kw.approval_status == "rejected":
                     continue
                 if detect_cannibalization_warnings(
                     content_id=c.id,
                     focus_keyphrase=kw.focus_keyphrase,
-                    sibling_records=pairs,
+                    sibling_records=approved_pairs,
+                    current_content_type=c.content_type,
                 ):
                     flagged += 1
         return ContentApprovalStatsResponse(**counts, cannibalization_flagged=flagged)
@@ -1193,6 +1257,7 @@ class ContentApprovalService:
             auto_generation_job_id=auto_job_id,
             auto_generation_note=auto_note,
             cannibalization_warnings=detail.cannibalization_warnings,
+            secondary_cannibalization_warnings=detail.secondary_cannibalization_warnings,
         )
 
     def bulk_approve(
@@ -1397,6 +1462,13 @@ class ContentApprovalService:
                 content_id=content.id,
                 focus_keyphrase=kw.focus_keyphrase,
                 sibling_records=sibling_cache[content.website_id],
+                current_content_type=content.content_type,
+            )
+            secondary_warnings = detect_secondary_cannibalization_warnings(
+                content_id=content.id,
+                secondary_keywords=list(kw.secondary_keywords_json or []),
+                sibling_records=sibling_cache[content.website_id],
+                current_content_type=content.content_type,
             )
             if warnings:
                 conflicts += 1
@@ -1426,6 +1498,7 @@ class ContentApprovalService:
                     keyword_version=kw.version,
                     last_reviewed_at=ensure_utc(kw.last_reviewed_at),
                     cannibalization_warnings=warnings,
+                    secondary_cannibalization_warnings=secondary_warnings,
                 )
             )
         return KeywordMapListResponse(
@@ -1551,6 +1624,7 @@ class ContentApprovalService:
         content_id: int,
         sys_inst: str,
         user_prompt: str,
+        json_schema: dict[str, Any] | None = None,
     ) -> tuple[
         LocalAiKeywordOutput | None,
         ProviderGenerationResult | None,
@@ -1574,6 +1648,7 @@ class ContentApprovalService:
                 max_output_tokens=target.max_output_tokens,
                 timeout_seconds=target.timeout_seconds,
                 max_retries=target.max_retries,
+                json_schema=json_schema,
             )
         except Exception as exc:
             if isinstance(exc, LocalAiKeywordResponseError):
@@ -1769,6 +1844,7 @@ class ContentApprovalService:
                 content_id=content.id,
                 sys_inst=sys_inst,
                 user_prompt=user_prompt,
+                json_schema=_FULL_SCAN_KEYWORD_SCHEMA,
             )
 
             ai_focus = (
@@ -1934,16 +2010,22 @@ class ContentApprovalService:
         else:
             page_link = (content.canonical_url or content.url or "").strip()
             focus = python_result.focus_keyphrase
-            user_prompt = (
-                f"Get secondary keywords in this link: {page_link}. "
-                f"Do not include the main keyword: {focus}."
+            user_prompt = json.dumps(
+                {
+                    "task": "suggest_secondary_keywords",
+                    "page_link": page_link,
+                    "exclude_main_keyword": focus,
+                    "count": {"min": 4, "max": 8},
+                },
+                ensure_ascii=False,
             )
             sys_inst = (
-                "Suggest secondary keywords using only the page link in the user message. "
-                "Do not use page content, excerpts, titles, or other source text. "
-                "Exclude the supplied main keyword from the secondary keyword list. "
-                "Preserve the page language and avoid duplicates. "
-                'Return JSON only matching {"secondary_keywords": ["..."]}.'
+                "Suggest 4 to 8 distinct secondary keywords using only page_link in the user JSON "
+                "message. Do not use page content, excerpts, titles, or other source text. "
+                "Exclude exclude_main_keyword from the list. Preserve the page language and avoid "
+                "duplicates. Return JSON only matching "
+                '{"secondary_keywords": ["..."]}. '
+                "Do not output explanations, markdown fences, or a reasoning key."
             )
             secondary = python_result.secondary_keywords
             suggestion_source = "python_only"
@@ -1953,6 +2035,7 @@ class ContentApprovalService:
                 content_id=content.id,
                 sys_inst=sys_inst,
                 user_prompt=user_prompt,
+                json_schema=_REFINEMENT_KEYWORD_SCHEMA,
             )
             if parsed is not None and error_code is None:
                 secondary = _clean_string_list(
@@ -1985,6 +2068,20 @@ class ContentApprovalService:
                 ip_address=ip_address,
             )
 
+        sibling_pairs = self.reuse_service._load_website_keyword_pairs(site.id, approved_only=True)
+        focus_warnings = detect_cannibalization_warnings(
+            content_id=content.id,
+            focus_keyphrase=focus,
+            sibling_records=sibling_pairs,
+            current_content_type=content.content_type,
+        )
+        secondary_warnings = detect_secondary_cannibalization_warnings(
+            content_id=content.id,
+            secondary_keywords=secondary,
+            sibling_records=sibling_pairs,
+            current_content_type=content.content_type,
+        )
+
         return AiKeywordSuggestionPreviewResponse(
             content_id=content.id,
             focus_keyphrase=focus,
@@ -1994,4 +2091,6 @@ class ContentApprovalService:
             suggestion_source=suggestion_source,
             provider_name=target.provider_name,
             applied=payload.apply_immediately,
+            cannibalization_warnings=focus_warnings,
+            secondary_cannibalization_warnings=secondary_warnings,
         )

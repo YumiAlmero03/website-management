@@ -25,10 +25,13 @@ from app.schemas.medium import (
     MediumPlatformList,
     MediumPlatformResponse,
     MediumPlatformUpdate,
+    MediumPublishedList,
     MediumResponse,
     MediumUpdate,
     PostingLimits,
     PostingTargetsResponse,
+    PostType,
+    PublishedSourceKind,
     ReservationCreate,
     ReservationList,
     ReservationResponse,
@@ -158,6 +161,31 @@ def cancel_manual_task(
     return service.finish_manual_task(task_id, completed=False)
 
 
+@router.get("/published", response_model=MediumPublishedList)
+def list_published_items(
+    _admin: ReadAdmin,
+    service: Service,
+    medium_id: Annotated[int | None, Query(gt=0)] = None,
+    category: MediumCategory | None = None,
+    source_kind: PublishedSourceKind | None = None,
+    website_id: Annotated[int | None, Query(gt=0)] = None,
+    post_type: PostType | None = None,
+    search: Annotated[str | None, Query(max_length=160)] = None,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=100)] = 25,
+) -> MediumPublishedList:
+    return service.list_published(
+        medium_id=medium_id,
+        category=category,
+        source_kind=source_kind,
+        website_id=website_id,
+        post_type=post_type,
+        search=search.strip() if search else None,
+        page=page,
+        page_size=page_size,
+    )
+
+
 @router.get("/{medium_id}", response_model=MediumResponse)
 def get_medium(medium_id: int, _admin: ReadAdmin, service: Service) -> MediumResponse:
     return service.get_medium(medium_id)
@@ -280,6 +308,30 @@ def cancel_reservation(
             "cancelled",
             commit=True,
         )
+    )
+
+
+@router.get("/{medium_id}/published", response_model=MediumPublishedList)
+def list_medium_published_items(
+    medium_id: int,
+    _admin: ReadAdmin,
+    service: Service,
+    source_kind: PublishedSourceKind | None = None,
+    website_id: Annotated[int | None, Query(gt=0)] = None,
+    post_type: PostType | None = None,
+    search: Annotated[str | None, Query(max_length=160)] = None,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=100)] = 25,
+) -> MediumPublishedList:
+    return service.list_published(
+        medium_id=medium_id,
+        ensure_medium_exists=True,
+        source_kind=source_kind,
+        website_id=website_id,
+        post_type=post_type,
+        search=search.strip() if search else None,
+        page=page,
+        page_size=page_size,
     )
 
 

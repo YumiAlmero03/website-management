@@ -70,8 +70,12 @@ const visibleKeywords = computed(() => {
 const loading = ref(true)
 const errorMessage = ref<string | null>(null)
 type Section = 'content' | 'scanner' | 'history' | 'settings' | 'keyword_bank'
-type WebsiteTab = Section | 'overview' | 'social_profiles' | 'ai_settings'
+type WebsiteTab = Section | 'overview' | 'social_profiles' | 'ai_settings' | 'backlink_bank'
 const activeTab = ref<WebsiteTab>('overview')
+const highlightBacklinkId = computed(() => {
+  const raw = Number(route.query.backlink_id)
+  return Number.isInteger(raw) && raw > 0 ? raw : null
+})
 const sections: Section[] = ['content', 'scanner', 'history', 'settings', 'keyword_bank']
 const sectionStates = reactive(new Map<Section, { loading: boolean; error: string | null }>())
 const triggeringScan = ref(false)
@@ -972,6 +976,9 @@ onMounted(() => {
   else if (qTab === 'keyword-bank' || qTab === 'keyword_bank') {
     activeTab.value = 'keyword_bank'
   }
+  else if (qTab === 'backlink-bank' || qTab === 'backlink_bank') {
+    activeTab.value = 'backlink_bank'
+  }
   window.addEventListener('focus', refreshWebsiteContent)
   void loadAll()
 })
@@ -1150,6 +1157,7 @@ onUnmounted(() => {
             { id: 'overview', label: 'Overview' },
             { id: 'content', label: `Content (${website.content_counts.total_discovered})` },
             { id: 'keyword_bank', label: 'Keyword Bank' },
+            { id: 'backlink_bank', label: 'Backlink Bank' },
             { id: 'scanner', label: 'Scanner & URL Rules' },
             { id: 'history', label: `Scan History (${scanLogs.length})` },
             { id: 'social_profiles', label: 'Social Profiles' },
@@ -1719,6 +1727,14 @@ onUnmounted(() => {
         @updated="website = $event; syncSettingsForm($event)"
       />
 
+      <!-- BACKLINK BANK -->
+      <WebsiteBacklinkBankTab
+        v-else-if="activeTab === 'backlink_bank'"
+        :website-id="website.id"
+        :website-name="website.name"
+        :highlight-backlink-id="highlightBacklinkId"
+      />
+
       <!-- TAB 7: SETTINGS & BRAND PROFILE -->
       <form
         v-else
@@ -1925,8 +1941,8 @@ onUnmounted(() => {
           <div>
             <h3 class="text-sm font-semibold">Google Index Checker &amp; Daily Submission</h3>
             <p class="mt-1 text-slate-500">
-              Configure the authorized Search Console property and service account used to inspect URLs (automatically after Full Scans and manually below) and run daily Google Indexing API + Search Console Sitemap submissions.
-              Credentials are encrypted before storage.
+              Full Scan checks extracted pages through the verified Search Console property.
+              Daily submission sends eligible URLs that Google has confirmed are not indexed.
             </p>
           </div>
           <div class="flex flex-wrap items-center gap-3">
@@ -1998,7 +2014,7 @@ onUnmounted(() => {
                 :disabled="!settingsForm.google_index_auto_submit"
               />
               <p class="mt-1 text-[11px] text-slate-500">
-                Max 2,000/day (Indexing API quota defaults to ~200/day).
+                The limit applies to URLs confirmed as not indexed.
               </p>
             </div>
             <div class="sm:col-span-2 flex flex-col justify-center text-[11px] text-slate-500">

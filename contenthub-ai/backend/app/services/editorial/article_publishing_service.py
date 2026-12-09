@@ -265,6 +265,41 @@ class ArticlePublishingService:
         )
         return self.medium_service.get_medium(medium_id)
 
+    @staticmethod
+    def _normalize_telegraph_token(raw_token: str) -> str:
+        value = raw_token.strip().strip('"').strip("'").strip()
+        if not value:
+            return ""
+        if value.startswith("{") and value.endswith("}"):
+            try:
+                parsed = json.loads(value)
+                if isinstance(parsed, dict):
+                    nested = (
+                        parsed.get("result")
+                        if isinstance(parsed.get("result"), dict)
+                        else parsed
+                    )
+                    extracted = nested.get("access_token") if isinstance(nested, dict) else None
+                    if isinstance(extracted, str) and extracted.strip():
+                        value = extracted.strip()
+            except ValueError:
+                pass
+        if value.lower().startswith("access_token="):
+            value = value.split("=", 1)[1].strip().strip('"').strip("'").strip()
+        unescaped = value.replace("\\/", "/")
+        lower = unescaped.lower()
+        if (
+            "edit.telegra.ph/auth" in lower
+            or lower.startswith(("http://", "https://"))
+            or "telegra.ph/" in lower
+        ):
+            raise ValidationAppError(
+                "That looks like a Telegraph browser login link (auth_url), not an API "
+                "access_token. Paste the 60-character hex access_token from Telegraph "
+                "(not auth_url), or click Create Telegraph account to generate one automatically."
+            )
+        return value
+
     def create_profile(
         self, website_id: int, data: dict[str, Any]
     ) -> ArticlePublishingProfileResponse:
@@ -290,6 +325,12 @@ class ArticlePublishingService:
             else None
         )
         credentials = dict(data.get("credentials") or {})
+        if platform == "telegraph" and "access_token" in credentials:
+            normalized_token = self._normalize_telegraph_token(str(credentials["access_token"]))
+            if normalized_token:
+                credentials["access_token"] = normalized_token
+            else:
+                credentials.pop("access_token", None)
         profile = self.editorial_repo.create_profile(
             {
                 "website_id": website_id,
@@ -337,11 +378,19 @@ class ArticlePublishingService:
                     updates[field] = data[field]
         if data.get("credentials"):
             credentials = self._credentials(profile) if profile.encrypted_credentials else {}
-            credentials.update(data["credentials"])
-            updates["encrypted_credentials"] = encrypt_secret(
-                json.dumps(credentials, ensure_ascii=True),
-                self.settings.app_encryption_key,
-            )
+            incoming = dict(data["credentials"])
+            if profile.platform == "telegraph" and "access_token" in incoming:
+                normalized_token = self._normalize_telegraph_token(str(incoming["access_token"]))
+                if normalized_token:
+                    incoming["access_token"] = normalized_token
+                else:
+                    incoming.pop("access_token", None)
+            if incoming:
+                credentials.update(incoming)
+                updates["encrypted_credentials"] = encrypt_secret(
+                    json.dumps(credentials, ensure_ascii=True),
+                    self.settings.app_encryption_key,
+                )
         changed_credentials = (
             "destination_url" in updates
             or "api_url" in updates
@@ -471,9 +520,45 @@ class ArticlePublishingService:
             )
         )
         if payload.get("ok") is not True:
+            raw_error = str(payload.get("error") or "").strip()
+            token_val = str(form.get("access_token") or "").replace("\\/", "/").lower()
+            if raw_error == "ACCESS_TOKEN_INVALID":
+                if "edit.telegra.ph/auth" in token_val or token_val.startswith(
+                    ("http://", "https://")
+                ):
+                    message = (
+                        "The saved Telegraph credential is a browser login link (auth_url), not "
+                        "an API access_token (ACCESS_TOKEN_INVALID). Replace it with the "
+                        "60-character hex access_token or click Create new Telegraph account."
+                    )
+                else:
+                    message = (
+                        "Telegraph rejected the access token (ACCESS_TOKEN_INVALID). Check the "
+                        "60-character hex access_token or click Create new Telegraph account."
+                    )
+            elif raw_error == "SHORT_NAME_REQUIRED":
+                message = "Telegraph requires an account short name (1-32 characters)."
+            elif raw_error == "AUTHOR_URL_INVALID":
+                message = (
+                    "Telegraph rejected the Author URL (AUTHOR_URL_INVALID). "
+                    "Use a valid https:// URL or leave it blank."
+                )
+            elif raw_error == "CONTENT_TOO_BIG":
+                message = "Telegraph rejected the article because it exceeds the 64 KB limit."
+            elif raw_error:
+                message = (
+                    f"Telegraph rejected the request ({raw_error[:80]}). "
+                    "Check the account and required fields."
+                )
+            else:
+                message = "Telegraph rejected the request. Check the account and required fields."
             raise PublisherError(
-                "Telegraph rejected the request. Check the account and required fields.",
-                error_category="invalid_request",
+                message,
+                error_category=(
+                    "expired_credentials"
+                    if raw_error == "ACCESS_TOKEN_INVALID"
+                    else "invalid_request"
+                ),
                 code="TELEGRAPH_REQUEST_REJECTED",
             )
         result = payload.get("result")
@@ -596,7 +681,7 @@ class ArticlePublishingService:
 
     def create_telegraph_medium_account(self, medium_id: int) -> ArticlePublishingProfileResponse:
         profile = self._ensure_telegraph_medium_profile(medium_id)
-        if not profile.encrypted_credentials:
+        if not profile.encrypted_credentials or profile.connection_status == "error":
             self.create_telegraph_account(profile.website_id, profile.id)
         verified = self.test_profile(profile.website_id, profile.id)
         if not verified.enabled:

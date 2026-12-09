@@ -90,6 +90,10 @@ class AutomationIntegrationRepository:
     def social_candidate(
         self, website_id: int, profile_ids: list[int], *, require_published_at: bool
     ) -> WebsiteContent | None:
+        from app.models.backlink_indexing import BacklinkRecord
+        from app.models.platform import Platform
+        from app.models.social_profile import SocialProfile
+
         existing_job = (
             select(AiGenerationJob.id)
             .where(
@@ -99,12 +103,34 @@ class AutomationIntegrationRepository:
             )
             .exists()
         )
+        profile_platforms = list(
+            self.db.scalars(
+                select(SocialProfile.platform_id).where(SocialProfile.id.in_(profile_ids))
+            )
+        )
+        platform_keys = list(
+            self.db.scalars(
+                select(Platform.platform_key).where(Platform.id.in_(profile_platforms))
+            )
+        )
         profile_has_draft = (
             select(SocialPost.id)
             .where(
                 SocialPost.website_content_id == WebsiteContent.id,
-                SocialPost.social_profile_id.in_(profile_ids),
-                SocialPost.status != "archived",
+                or_(
+                    SocialPost.social_profile_id.in_(profile_ids),
+                    SocialPost.platform_id.in_(profile_platforms),
+                ),
+                SocialPost.status.notin_(("archived", "rejected")),
+            )
+            .exists()
+        )
+        platform_has_backlink = (
+            select(BacklinkRecord.id)
+            .where(
+                BacklinkRecord.root_website_id == website_id,
+                BacklinkRecord.target_content_id == WebsiteContent.id,
+                BacklinkRecord.platform_key.in_(platform_keys),
             )
             .exists()
         )
@@ -124,6 +150,7 @@ class AutomationIntegrationRepository:
                 ContentKeyword.approval_status == "approved",
                 ~existing_job,
                 ~profile_has_draft,
+                ~platform_has_backlink,
             )
             .order_by(WebsiteContent.id)
             .limit(1)

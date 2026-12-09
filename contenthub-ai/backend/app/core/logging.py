@@ -4,6 +4,8 @@ import json
 import logging
 import re
 from datetime import UTC, datetime
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
 from typing import Any
 
 REDACTED = "[REDACTED]"
@@ -93,13 +95,32 @@ class StructuredRedactingFormatter(logging.Formatter):
         return json.dumps(payload, default=str)
 
 
-def configure_logging(*, debug: bool = False) -> None:
+def configure_logging(*, debug: bool = False, log_file: Path | None = None) -> None:
     root_logger = logging.getLogger("contenthub")
     root_logger.setLevel(logging.DEBUG if debug else logging.INFO)
     if not root_logger.handlers:
         handler = logging.StreamHandler()
         handler.setFormatter(StructuredRedactingFormatter())
         root_logger.addHandler(handler)
+    if log_file is not None:
+        resolved = str(log_file.resolve())
+        already_attached = any(
+            isinstance(h, RotatingFileHandler) and getattr(h, "baseFilename", None) == resolved
+            for h in root_logger.handlers
+        )
+        if not already_attached:
+            try:
+                log_file.parent.mkdir(parents=True, exist_ok=True)
+                file_handler = RotatingFileHandler(
+                    resolved,
+                    maxBytes=5 * 1024 * 1024,
+                    backupCount=3,
+                    encoding="utf-8",
+                )
+                file_handler.setFormatter(StructuredRedactingFormatter())
+                root_logger.addHandler(file_handler)
+            except OSError:
+                pass
     root_logger.propagate = False
 
 

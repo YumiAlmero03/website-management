@@ -41,6 +41,8 @@ export function getDraftStatusMeta(status: string): {
       return { label: 'Approved', color: 'success' }
     case 'pending_review':
       return { label: 'Pending Review', color: 'info' }
+    case 'needs_review':
+      return { label: 'Needs Review', color: 'warning' }
     case 'rejected':
       return { label: 'Rejected', color: 'warning' }
     case 'generation_failed':

@@ -49,6 +49,27 @@ def _prune_old_runs(directory: Path) -> None:
         )
 
 
+def should_record_periodic_heartbeat(
+    settings: Settings,
+    task: str,
+    *,
+    now: datetime | None = None,
+    max_age: timedelta = timedelta(hours=12),
+) -> tuple[bool, str]:
+    """Return whether a healthy idle scheduler check should persist a run record."""
+    current = now or datetime.now(UTC)
+    directory = settings.resolved_storage_root / "logs" / "cron-runs" / task
+    latest_pair = next(_read_runs(directory), None)
+    if latest_pair is None:
+        return True, "initial"
+    _path, latest = latest_pair
+    if latest.status == "failed":
+        return True, "recovery"
+    if current - latest.started_at >= max_age:
+        return True, "heartbeat"
+    return False, "recent"
+
+
 def record_completed_run(
     settings: Settings,
     task: str,
@@ -66,6 +87,19 @@ def record_completed_run(
     )
     _write_run(path, run)
     _prune_old_runs(directory)
+    logger.info(
+        "Recorded cron run for %s: status=%s detail=%s",
+        task,
+        outcome.status,
+        outcome.detail,
+        extra={
+            "structured_extra": {
+                "task": task,
+                "status": outcome.status,
+                "detail": outcome.detail,
+            }
+        },
+    )
 
 
 def track_run(
@@ -93,6 +127,19 @@ def track_run(
         run.detail = outcome.detail
         _write_run(path, run)
         _prune_old_runs(directory)
+        logger.info(
+            "Tracked cron run finished for %s: status=%s detail=%s",
+            task,
+            outcome.status,
+            outcome.detail,
+            extra={
+                "structured_extra": {
+                    "task": task,
+                    "status": outcome.status,
+                    "detail": outcome.detail,
+                }
+            },
+        )
 
 
 def _write_run(path: Path, run: CronRun) -> None:

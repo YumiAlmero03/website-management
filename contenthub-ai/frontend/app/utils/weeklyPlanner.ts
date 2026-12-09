@@ -223,6 +223,8 @@ export function normalizeTopicStatus(status: string): { bucket: PlannerStatusBuc
       return { bucket: 'failed', label: 'Rejected', approvable: false }
     case 'pending_review':
       return { bucket: 'pending_review', label: 'Pending review', approvable: true }
+    case 'needs_review':
+      return { bucket: 'pending_review', label: 'Needs Review', approvable: false }
     case 'needs_update':
       return { bucket: 'pending_review', label: 'Needs update', approvable: false }
     case 'draft':
@@ -280,8 +282,11 @@ export function mapTopicToPlannerCard(
   const isBacklink = topic.post_type === 'backlink_post'
     || (topic.post_type === null && Boolean(topic.target_url || topic.target_content_id))
   const contentType: PlannerContentType = isBacklink ? 'backlink' : 'random'
-  const statusMeta = normalizeTopicStatus(topic.status)
   const linkedArticle = articleByTopicId.get(topic.id)
+  const status = topic.status === 'approved' && linkedArticle?.status === 'needs_review'
+    ? linkedArticle.status
+    : topic.status
+  const statusMeta = normalizeTopicStatus(status)
 
   return {
     uid: `topic-${topic.id}`,
@@ -289,13 +294,13 @@ export function mapTopicToPlannerCard(
     sourceId: topic.id,
     articleId: linkedArticle?.id ?? null,
     websiteId: topic.website_id ?? website.id,
-    websiteName: website.name,
+    websiteName: isBacklink ? website.name : 'Random',
     mediumId: topic.medium_id,
     category,
     categoryLabel: CATEGORY_LABELS[category],
     platformName: medium?.platform_name ?? 'Website Blog',
     platformKey: medium?.platform_key ?? null,
-    accountName: medium?.account_name ?? `${website.name} Editorial`,
+    accountName: medium?.account_name ?? (isBacklink ? `${website.name} Editorial` : 'Random Editorial'),
     contentType,
     contentTypeLabel: isBacklink ? 'Backlink' : 'Random',
     targetWebsiteName: isBacklink ? resolveTargetWebsiteName(topic.target_url, websites, website.name) : null,
@@ -305,7 +310,7 @@ export function mapTopicToPlannerCard(
     scheduledAtIso: topic.target_publish_at,
     dateKey: toManilaDateKey(topic.target_publish_at),
     timeLabel: formatCardTimeManila(topic.target_publish_at),
-    rawStatus: topic.status,
+    rawStatus: status,
     statusBucket: statusMeta.bucket,
     statusLabel: statusMeta.label,
     approvable: statusMeta.approvable,
@@ -332,7 +337,7 @@ export function mapSocialPostToPlannerCard(
     post.social_profile_name,
   )
   const scheduledAtIso = post.published_at ?? post.scheduled_for ?? post.created_at
-  const isBacklink = Boolean(post.backlink_target_url || post.target_url_with_utm)
+  const isBacklink = Boolean(post.website_content_id || post.backlink_target_url || post.target_url_with_utm)
   const targetUrl = post.backlink_target_url ?? post.target_url_with_utm ?? post.source_url
   const statusMeta = normalizeSocialStatus(post)
 
@@ -342,7 +347,7 @@ export function mapSocialPostToPlannerCard(
     sourceId: post.id,
     articleId: null,
     websiteId: post.website_id,
-    websiteName: siteName,
+    websiteName: isBacklink ? siteName : 'Random',
     mediumId: matchedMedium?.id ?? post.medium_id ?? null,
     category: 'social',
     categoryLabel: 'Social',
@@ -386,7 +391,7 @@ export function mapManualTaskToPlannerCard(
     sourceId: task.id,
     articleId: null,
     websiteId: task.website_id,
-    websiteName: siteName,
+    websiteName: isBacklink ? siteName : 'Random',
     mediumId: task.medium_id,
     category,
     categoryLabel: CATEGORY_LABELS[category],
@@ -444,6 +449,28 @@ export function groupCardsByDay(cards: WeeklyPlannerCard[], days: WeekDaySlot[])
 
 export function isCardRemovable(card: Pick<WeeklyPlannerCard, 'statusBucket'>): boolean {
   return card.statusBucket !== 'published'
+}
+
+export function isCardMovable(card: Pick<WeeklyPlannerCard, 'statusBucket' | 'rawStatus'>): boolean {
+  return card.statusBucket !== 'published' && card.rawStatus !== 'publishing'
+}
+
+export function moveCardToDateInList(
+  cards: WeeklyPlannerCard[],
+  uid: string,
+  targetDateKey: string,
+  scheduledAtIso?: string,
+): WeeklyPlannerCard[] {
+  return cards.map((card) => {
+    if (card.uid !== uid) return card
+    const nextIso = scheduledAtIso ?? card.scheduledAtIso
+    return {
+      ...card,
+      dateKey: targetDateKey,
+      scheduledAtIso: nextIso,
+      timeLabel: scheduledAtIso ? formatCardTimeManila(scheduledAtIso) : card.timeLabel,
+    }
+  })
 }
 
 export function summarizeCardCounts(cards: WeeklyPlannerCard[]): PlannerStatusCounts {

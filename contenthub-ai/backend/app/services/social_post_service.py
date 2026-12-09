@@ -27,6 +27,11 @@ from app.schemas.social_post import (
     SocialPostTestDraftRequest,
     SocialPostUpdateRequest,
 )
+from app.services.ai.banned_word_policy import (
+    banned_word_messages,
+    banned_words_for_repository,
+    check_social_caption,
+)
 from app.services.ai.response_validator import (
     measure_platform_character_count,
     sanitize_hashtags,
@@ -36,6 +41,7 @@ from app.services.publishers.validator import build_utm_url
 
 ALLOWED_DRAFT_STATUSES: tuple[str, ...] = (
     "pending_review",
+    "needs_review",
     "approved",
     "rejected",
     "generation_failed",
@@ -182,6 +188,7 @@ class SocialPostService:
             character_count=row.character_count,
             character_limit=row.character_limit,
             validation_warnings=list(row.validation_warnings_json or []),
+            banned_word_violations=list(getattr(row, "banned_word_violations_json", None) or []),
             status=row.status,
             publishing_status=row.publishing_status,
             approved_revision_id=row.approved_revision_id,
@@ -434,6 +441,16 @@ class SocialPostService:
             if tag_str.lower() not in caption.lower():
                 parts.append(tag_str)
         assembled = "\n\n".join(parts).strip()
+        violations = check_social_caption(
+            banned_words_for_repository(self.repo), title, caption, cta_text=cta_text,
+        )
+        published = existing.publishing_status in {"published", "manually_published"}
+        requested_status = payload.status or existing.status
+        needs_review = (
+            bool(violations)
+            and not published
+            and requested_status not in {"archived", "rejected", "generation_failed"}
+        )
 
         char_count = measure_platform_character_count(assembled, platform)
         limit = existing.character_limit
@@ -455,7 +472,7 @@ class SocialPostService:
             or target_with_utm != existing.target_url_with_utm
             or featured_media_id != existing.featured_media_id
         )
-        invalidated_approval = existing.status == "approved" and material_changed
+        invalidated_approval = existing.status == "approved" and (material_changed or needs_review)
 
         updates: dict[str, Any] = {
             "title": title or None,
@@ -470,10 +487,11 @@ class SocialPostService:
             "featured_media_id": featured_media_id,
             "character_count": char_count,
             "validation_warnings_json": warnings,
+            "banned_word_violations_json": violations or None,
             "is_manually_edited": True,
         }
         if invalidated_approval:
-            updates["status"] = "pending_review"
+            updates["status"] = "needs_review" if needs_review else "pending_review"
             updates["approved_by"] = None
             updates["approved_at"] = None
             updates["approved_revision_id"] = None
@@ -498,11 +516,16 @@ class SocialPostService:
                             "completed_at": utc_now_naive(),
                         },
                     )
+        elif needs_review:
+            updates["status"] = "needs_review"
+            updates["publishing_status"] = "pending_approval"
         elif payload.status is not None:
             updates["status"] = payload.status
             if payload.status == "archived":
                 updates["publishing_status"] = "archived"
                 updates["dedupe_key"] = None
+        elif existing.status == "needs_review" and not violations:
+            updates["status"] = "pending_review"
 
         edit_note = (
             "Material edit by administrator — prior approval invalidated"
@@ -538,6 +561,22 @@ class SocialPostService:
             raise NotFoundError(f"Social draft #{post_id} not found.")
         if existing.status == "generation_failed":
             raise ValidationAppError("Cannot approve a failed draft; regenerate it first.")
+        violations = check_social_caption(
+            banned_words_for_repository(self.repo), existing.title, existing.caption,
+            cta_text=existing.cta_text,
+        )
+        if violations:
+            if existing.publishing_status not in {"published", "manually_published"}:
+                self.repo.update_post(post_id, {
+                    "status": "needs_review",
+                    "publishing_status": "pending_approval",
+                    "approved_by": None,
+                    "approved_at": None,
+                    "approved_revision_id": None,
+                    "scheduled_for": None,
+                    "banned_word_violations_json": violations,
+                })
+            raise ValidationAppError(" ".join(banned_word_messages(violations)))
 
         revs = self.repo.list_revisions(post_id)
         latest_rev_id = revs[0].id if revs else None
@@ -554,6 +593,7 @@ class SocialPostService:
                 "approved_revision_id": latest_rev_id,
                 "approved_by": user_id,
                 "approved_at": utc_now_naive(),
+                "banned_word_violations_json": None,
                 "rejected_by": None,
                 "rejected_at": None,
                 "rejection_reason": None,

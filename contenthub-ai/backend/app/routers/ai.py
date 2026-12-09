@@ -94,6 +94,20 @@ def update_ai_provider(
     )
 
 
+@router.delete("/ai/providers/{provider_id}", response_model=MessageResponse)
+def delete_ai_provider(
+    provider_id: int,
+    request: Request,
+    response: Response,
+    admin: Annotated[AuthenticatedSession, Depends(require_csrf)],
+    service: Annotated[AiManagementService, Depends(get_ai_management_service)],
+) -> MessageResponse:
+    response.headers["Cache-Control"] = "no-store"
+    return service.delete_provider(
+        provider_id, user_id=admin.user.id, ip_address=extract_client_ip(request)
+    )
+
+
 @router.post("/ai/providers/{provider_id}/test", response_model=AiProviderTestResponse)
 def test_ai_provider(
     provider_id: int,
@@ -219,6 +233,18 @@ def update_prompt(
 ) -> PromptTemplateResponse:
     return service.update_prompt(
         prompt_id, payload, user_id=admin.user.id, ip_address=extract_client_ip(request)
+    )
+
+
+@router.delete("/ai/prompts/{prompt_id}", response_model=MessageResponse)
+def delete_prompt(
+    prompt_id: int,
+    request: Request,
+    admin: Annotated[AuthenticatedSession, Depends(require_csrf)],
+    service: Annotated[PromptManagerService, Depends(get_prompt_manager_service)],
+) -> MessageResponse:
+    return service.delete_prompt(
+        prompt_id, user_id=admin.user.id, ip_address=extract_client_ip(request)
     )
 
 

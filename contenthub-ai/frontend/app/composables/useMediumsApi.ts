@@ -7,6 +7,9 @@ import type {
   MediumLimits,
   MediumPlatform,
   MediumPostingTargets,
+  MediumPostType,
+  MediumPublishedList,
+  PublishedSourceKind,
   TelegraphMediumConfig,
 } from '~/types/mediums'
 
@@ -16,6 +19,17 @@ type MediumQuery = {
   website_id?: number
   include_archived?: boolean
   is_active?: boolean
+}
+
+export type MediumPublishedQuery = {
+  medium_id?: number
+  category?: MediumCategory
+  source_kind?: PublishedSourceKind
+  website_id?: number
+  post_type?: MediumPostType
+  search?: string
+  page?: number
+  page_size?: number
 }
 
 const root = '/api/v1/mediums'
@@ -63,5 +77,7 @@ export function useMediumsApi() {
       }),
     cancelManualTask: (taskId: number) =>
       request<ManualPostingTask>(`${manualPath}/${taskId}/cancel`, { method: 'POST' }),
+    listPublished: (query: MediumPublishedQuery = {}, mediumId?: number) =>
+      request<MediumPublishedList>(mediumId ? `${path(mediumId)}/published` : `${root}/published`, { query }),
   }
 }

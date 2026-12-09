@@ -63,6 +63,9 @@ const contentsSample = ref<ContentListItem[]>([])
 const providerModalOpen = ref(false)
 const savingProvider = ref(false)
 const editingProvider = ref<AiProviderItem | null>(null)
+const deleteProviderTarget = ref<AiProviderItem | null>(null)
+const deleteProviderOpen = ref(false)
+const deletingProvider = ref(false)
 const testingProviderId = ref<number | null>(null)
 const refreshingModelsId = ref<number | null>(null)
 const testResult = ref<AiProviderTestResult | null>(null)
@@ -93,6 +96,9 @@ const providerForm = ref({
 const promptModalOpen = ref(false)
 const savingPrompt = ref(false)
 const editingPrompt = ref<PromptTemplateItem | null>(null)
+const deletePromptTarget = ref<PromptTemplateItem | null>(null)
+const deletePromptOpen = ref(false)
+const deletingPrompt = ref(false)
 const promptRevisionsOpen = ref(false)
 const promptRevisions = ref<PromptTemplateRevision[]>([])
 
@@ -125,6 +131,27 @@ const invalidatingCache = ref(false)
 const quotaMeta = computed(() =>
   getQuotaStatusMeta(usage.value?.quota_status || 'unconfigured'),
 )
+
+const deleteProviderDescription = computed(() => {
+  const target = deleteProviderTarget.value
+  if (!target) {
+    return ''
+  }
+  const typeLabel = target.provider_type === 'localai' ? 'LocalAI' : 'Gemini'
+  const hasOtherActive = providers.value.some(p => p.id !== target.id && p.is_active)
+  const defaultNote = target.is_default && hasOtherActive
+    ? ' Another active AI configuration will automatically become the default.'
+    : ''
+  return `Remove '${target.name}' (${typeLabel} · ${target.selected_model})? Cached responses for this configuration will be cleared, while historical prompt and usage logs will be preserved.${defaultNote}`
+})
+
+const deletePromptDescription = computed(() => {
+  const target = deletePromptTarget.value
+  if (!target) {
+    return ''
+  }
+  return `Remove custom prompt template '${target.name}' (${target.template_key})? Its revision history will also be removed, while past generation logs remain intact.`
+})
 
 function parseOptionalNumber(val: string): number | null {
   const clean = val.trim()
@@ -397,6 +424,80 @@ async function switchProviderModel(prov: AiProviderItem, modelName: string) {
       description: extractErrorMessage(err, 'Could not update active model.'),
       color: 'error',
     })
+  }
+}
+
+function openDeleteProvider(prov: AiProviderItem) {
+  providerModalOpen.value = false
+  deleteProviderTarget.value = prov
+  deleteProviderOpen.value = true
+}
+
+async function confirmDeleteProvider() {
+  const target = deleteProviderTarget.value
+  if (!target) {
+    return
+  }
+  deletingProvider.value = true
+  try {
+    const res = await request<{ message: string }>(`/api/v1/ai/providers/${target.id}`, {
+      method: 'DELETE',
+    })
+    deleteProviderOpen.value = false
+    deleteProviderTarget.value = null
+    if (editingProvider.value?.id === target.id) {
+      providerModalOpen.value = false
+      editingProvider.value = null
+    }
+    toast.add({ title: res.message || `Removed ${target.name}`, color: 'success' })
+    await loadOverviewAndProviders()
+  }
+  catch (err) {
+    toast.add({
+      title: 'Could not remove AI configuration',
+      description: extractErrorMessage(err, 'Failed to remove AI configuration.'),
+      color: 'error',
+    })
+  }
+  finally {
+    deletingProvider.value = false
+  }
+}
+
+function openDeletePrompt(tpl: PromptTemplateItem) {
+  promptModalOpen.value = false
+  deletePromptTarget.value = tpl
+  deletePromptOpen.value = true
+}
+
+async function confirmDeletePrompt() {
+  const target = deletePromptTarget.value
+  if (!target) {
+    return
+  }
+  deletingPrompt.value = true
+  try {
+    const res = await request<{ message: string }>(`/api/v1/ai/prompts/${target.id}`, {
+      method: 'DELETE',
+    })
+    deletePromptOpen.value = false
+    deletePromptTarget.value = null
+    if (editingPrompt.value?.id === target.id) {
+      promptModalOpen.value = false
+      editingPrompt.value = null
+    }
+    toast.add({ title: res.message || `Removed ${target.name}`, color: 'success' })
+    await loadOverviewAndProviders()
+  }
+  catch (err) {
+    toast.add({
+      title: 'Could not remove prompt template',
+      description: extractErrorMessage(err, 'Failed to remove prompt template.'),
+      color: 'error',
+    })
+  }
+  finally {
+    deletingPrompt.value = false
   }
 }
 
@@ -892,6 +993,16 @@ onMounted(() => {
             >
               Edit
             </UButton>
+            <UButton
+              color="error"
+              variant="outline"
+              size="xs"
+              :loading="deletingProvider && deleteProviderTarget?.id === prov.id"
+              @click="openDeleteProvider(prov)"
+            >
+              <Trash2 class="mr-1 h-3 w-3" />
+              Remove
+            </UButton>
           </div>
         </div>
 
@@ -974,6 +1085,17 @@ onMounted(() => {
                   </UButton>
                   <UButton color="primary" variant="subtle" size="xs" @click="openEditPrompt(tpl)">
                     Edit & Preview
+                  </UButton>
+                  <UButton
+                    v-if="!tpl.is_system_default"
+                    color="error"
+                    variant="outline"
+                    size="xs"
+                    aria-label="Remove prompt template"
+                    :loading="deletingPrompt && deletePromptTarget?.id === tpl.id"
+                    @click="openDeletePrompt(tpl)"
+                  >
+                    <Trash2 class="h-3 w-3" />
                   </UButton>
                 </div>
               </td>
@@ -1331,13 +1453,29 @@ onMounted(() => {
             </label>
           </div>
 
-          <div class="flex justify-end gap-2 pt-2">
-            <UButton type="button" color="neutral" variant="outline" size="sm" @click="providerModalOpen = false">
-              Cancel
-            </UButton>
-            <UButton type="submit" color="primary" size="sm" :loading="savingProvider">
-              {{ providerForm.provider_type === 'localai' ? 'Save LocalAI Configuration' : 'Save Gemini Configuration' }}
-            </UButton>
+          <div class="flex items-center justify-between gap-2 pt-2">
+            <div>
+              <UButton
+                v-if="editingProvider"
+                type="button"
+                color="error"
+                variant="outline"
+                size="sm"
+                :disabled="savingProvider || deletingProvider"
+                @click="openDeleteProvider(editingProvider)"
+              >
+                <Trash2 class="mr-1 h-3.5 w-3.5" />
+                Remove
+              </UButton>
+            </div>
+            <div class="flex gap-2">
+              <UButton type="button" color="neutral" variant="outline" size="sm" @click="providerModalOpen = false">
+                Cancel
+              </UButton>
+              <UButton type="submit" color="primary" size="sm" :loading="savingProvider">
+                {{ providerForm.provider_type === 'localai' ? 'Save LocalAI Configuration' : 'Save Gemini Configuration' }}
+              </UButton>
+            </div>
           </div>
         </form>
       </template>
@@ -1488,5 +1626,25 @@ onMounted(() => {
         </div>
       </template>
     </UModal>
+
+    <AppConfirmDialog
+      v-model:open="deleteProviderOpen"
+      title="Remove AI Configuration"
+      :description="deleteProviderDescription"
+      confirm-label="Remove"
+      confirm-color="error"
+      :loading="deletingProvider"
+      @confirm="confirmDeleteProvider"
+    />
+
+    <AppConfirmDialog
+      v-model:open="deletePromptOpen"
+      title="Remove Prompt Template"
+      :description="deletePromptDescription"
+      confirm-label="Remove"
+      confirm-color="error"
+      :loading="deletingPrompt"
+      @confirm="confirmDeletePrompt"
+    />
   </div>
 </template>

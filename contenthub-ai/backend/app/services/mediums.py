@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import html
+import math
+import re
 from collections import Counter
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
@@ -18,6 +21,7 @@ from app.models.medium import (
     MediumReservation,
     WebsiteMediumAssignment,
 )
+from app.models.social_profile import SocialProfile
 from app.repositories.medium_repo import MediumRepository
 from app.schemas.medium import (
     POSTING_FREQUENCY_SUFFIXES,
@@ -30,12 +34,15 @@ from app.schemas.medium import (
     MediumPlatformCreate,
     MediumPlatformResponse,
     MediumPlatformUpdate,
+    MediumPublishedItem,
+    MediumPublishedList,
     MediumResponse,
     MediumUpdate,
     PostingFrequency,
     PostingLimits,
     PostingPeriods,
     PostingTargetsResponse,
+    PostType,
     ReservationResponse,
     TelegraphMediumStatus,
     WebsiteAllocation,
@@ -48,6 +55,32 @@ LIFECYCLE = {
     "reserved": frozenset({"published", "failed", "cancelled"}),
 }
 _PLATFORM_KEYS = {"twitter": "x", "x_twitter": "x", "custom_social": "custom"}
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def _strip_html_excerpt(raw: str | None, max_len: int = 220) -> str:
+    cleaned = html.unescape(_HTML_TAG_RE.sub(" ", raw or ""))
+    collapsed = " ".join(cleaned.split())
+    if len(collapsed) <= max_len:
+        return collapsed
+    return collapsed[: max_len - 1].rstrip() + "…"
+
+
+def _first_line_title(raw: str | None, fallback: str, max_len: int = 120) -> str:
+    for line in (raw or "").splitlines():
+        cleaned = " ".join(html.unescape(_HTML_TAG_RE.sub(" ", line)).split())
+        if cleaned:
+            if len(cleaned) <= max_len:
+                return cleaned
+            return cleaned[: max_len - 1].rstrip() + "…"
+    return fallback
+
+
+def _normalize_social_platform_key(key: str) -> str:
+    lowered = key.strip().lower()
+    return {"custom_social": "custom", "x": "twitter", "x_twitter": "twitter"}.get(
+        lowered, lowered
+    )
 
 
 def _utc_naive(dt: datetime) -> datetime:
@@ -240,6 +273,7 @@ class MediumService:
         platform: MediumPlatform,
         *,
         active_site_ids: list[int] | None = None,
+        published_count: int = 0,
     ) -> MediumResponse:
         assigned = self.repo.assignments(medium.id)
         site_ids = (
@@ -289,6 +323,7 @@ class MediumService:
                 for profile in editorial
             ],
             telegraph=telegraph,
+            published_count=published_count,
             backlink_posts_per_day=medium.backlink_posts_per_day,
             backlink_posts_per_week=medium.backlink_posts_per_week,
             backlink_posts_per_month=medium.backlink_posts_per_month,
@@ -352,8 +387,14 @@ class MediumService:
         is_active: bool | None = None,
     ) -> list[MediumResponse]:
         active_site_ids = self.repo.active_website_ids()
+        published_counts = Counter(item.medium_id for item in self._collect_published_items())
         return [
-            self._response(medium, platform, active_site_ids=active_site_ids)
+            self._response(
+                medium,
+                platform,
+                active_site_ids=active_site_ids,
+                published_count=published_counts.get(medium.id, 0),
+            )
             for medium, platform in self.repo.mediums(
                 category=category,
                 website_id=website_id,
@@ -364,7 +405,9 @@ class MediumService:
         ]
 
     def get_medium(self, medium_id: int) -> MediumResponse:
-        return self._response(*self._medium(medium_id))
+        medium, platform = self._medium(medium_id)
+        published_count = len(self._collect_published_items(medium_id=medium.id))
+        return self._response(medium, platform, published_count=published_count)
 
     @staticmethod
     def _clean_ai_instructions(value: str | None) -> str | None:
@@ -669,6 +712,16 @@ class MediumService:
         # caller's planner opened an earlier consistent-read snapshot.
         medium, platform = self._medium(medium_id, lock=True)
         existing = self.repo.reservation_by_key(medium_id, idempotency_key, lock=True)
+        if (
+            existing is not None
+            and not allow_existing
+            and existing.status == "cancelled"
+            and idempotency_key.startswith(("weekly_social:", "weekly_manual:"))
+            and self.repo.manual_task_by_reservation(existing.id) is None
+        ):
+            self.db.delete(existing)
+            self.db.flush()
+            existing = None
         if existing is not None:
             if not allow_existing:
                 raise ConflictError(
@@ -846,6 +899,53 @@ class MediumService:
         self.db.delete(row)
         self.db.flush()
 
+    def reschedule_reservation(
+        self,
+        medium_id: int,
+        reservation_id: int,
+        scheduled_at: datetime,
+        *,
+        commit: bool = False,
+    ) -> MediumReservation:
+        """Move an unpublished reservation to another date/time while respecting limits."""
+        instant = _utc_naive(scheduled_at)
+        medium, platform = self._medium(medium_id, lock=True)
+        row = self.repo.reservation(medium_id, reservation_id, lock=True)
+        if row is None:
+            raise NotFoundError("Posting reservation not found.")
+        if row.status not in {"planned", "reserved"}:
+            raise ConflictError(f"Cannot reschedule a {row.status} posting slot.")
+        if row.scheduled_at == instant:
+            return row
+        if not medium.is_active or medium.is_archived or not platform.is_active:
+            raise ConflictError("This medium account or its platform is disabled.")
+        self._validate_active_site(row.website_id)
+        allocation = self.repo.assignment(medium_id, row.website_id, lock=True)
+
+        day = instant.replace(tzinfo=UTC).astimezone(MANILA).date()
+        bounds = _bounds(day)
+        win_start, win_end = _reservation_window(bounds)
+        rows = self.repo.reservations_for_window(
+            medium_id,
+            win_start,
+            win_end,
+            lock=True,
+            exclude_reservation_id=row.id,
+        )
+        self._ensure_quota_available(
+            medium=medium,
+            allocation=allocation,
+            website_id=row.website_id,
+            post_type=row.post_type,
+            day=day,
+            rows=rows,
+        )
+        row.scheduled_at = instant
+        self.db.flush()
+        if commit:
+            self.db.commit()
+        return row
+
     @staticmethod
     def _manual_response(
         task: MediumManualTask,
@@ -1014,3 +1114,366 @@ class MediumService:
             task.completed_at = task.completed_at or row.published_at
         self.db.commit()
         return self._manual_response(task, row, medium)
+
+    def _collect_published_items(
+        self,
+        *,
+        medium_id: int | None = None,
+    ) -> list[MediumPublishedItem]:
+        medium_pairs = self.repo.all_mediums_with_platforms()
+        medium_map: dict[int, tuple[Medium, MediumPlatform]] = {
+            med.id: (med, plat) for med, plat in medium_pairs
+        }
+        website_names = self.repo.website_names()
+
+        def resolve_social_medium(
+            profile: SocialProfile | None,
+            platform_key: str,
+        ) -> tuple[Medium, MediumPlatform] | None:
+            if profile is None:
+                return None
+            if profile.medium_id is not None and profile.medium_id in medium_map:
+                return medium_map[profile.medium_id]
+            norm_key = _normalize_social_platform_key(platform_key)
+            prof_name = profile.profile_name.strip().lower()
+            prof_url = (profile.profile_url or "").strip().rstrip("/").lower()
+            for med, plat in medium_pairs:
+                if plat.category != "social" or plat.key != norm_key:
+                    continue
+                med_url = (med.profile_url or "").strip().rstrip("/").lower()
+                if med.account_name.strip().lower() == prof_name or (
+                    prof_url and med_url and med_url == prof_url
+                ):
+                    return med, plat
+            return None
+
+        items: list[MediumPublishedItem] = []
+
+        # 1. Published editorial articles (WordPress, Blogger, Telegraph, etc.)
+        seen_article_ids: set[int] = set()
+        seen_article_mediums: set[tuple[int, int]] = set()
+        for pub, article, topic, profile in self.repo.published_article_records():
+            seen_article_ids.add(article.id)
+            mid = pub.medium_id or (profile.medium_id if profile else None) or topic.medium_id
+            if mid is None or mid not in medium_map:
+                continue
+            if medium_id is not None and mid != medium_id:
+                continue
+            if (article.id, mid) in seen_article_mediums:
+                continue
+            seen_article_mediums.add((article.id, mid))
+            med, mplat = medium_map[mid]
+            post_type: PostType = (
+                "random_post" if topic.post_type == "random_post" else "backlink_post"
+            )
+            is_random = post_type == "random_post"
+            title = (article.title or topic.title or f"Article #{article.id}").strip()
+            excerpt = (
+                _strip_html_excerpt(article.body_html)
+                or _strip_html_excerpt(article.meta_description)
+                or _strip_html_excerpt(article.body_markdown)
+            )
+            items.append(
+                MediumPublishedItem(
+                    id=f"article-pub:{pub.id}",
+                    source_kind="article",
+                    medium_id=med.id,
+                    medium_name=med.account_name,
+                    medium_category=mplat.category,
+                    platform_key=mplat.key,
+                    platform_name=mplat.name,
+                    website_id=None if is_random else article.website_id,
+                    website_name=(
+                        None
+                        if is_random
+                        else website_names.get(article.website_id, f"Website #{article.website_id}")
+                    ),
+                    post_type=post_type,
+                    title=title,
+                    excerpt=excerpt,
+                    published_url=pub.published_url,
+                    target_url=None if is_random else ((topic.target_url or "").strip() or None),
+                    status="published",
+                    api_verified=bool(pub.api_verified),
+                    administrator_reported=bool(pub.administrator_reported),
+                    published_at=ensure_utc(pub.published_at or pub.created_at),
+                    article_id=article.id,
+                    editor_path=f"/articles?id={article.id}&website_id={article.website_id}",
+                )
+            )
+
+        for article, topic, reservation in self.repo.published_articles_without_records(
+            seen_article_ids
+        ):
+            mid = (reservation.medium_id if reservation else None) or topic.medium_id
+            if mid is None or mid not in medium_map:
+                continue
+            if medium_id is not None and mid != medium_id:
+                continue
+            med, mplat = medium_map[mid]
+            post_type = "random_post" if topic.post_type == "random_post" else "backlink_post"
+            is_random = post_type == "random_post"
+            title = (article.title or topic.title or f"Article #{article.id}").strip()
+            excerpt = (
+                _strip_html_excerpt(article.body_html)
+                or _strip_html_excerpt(article.meta_description)
+                or _strip_html_excerpt(article.body_markdown)
+            )
+            items.append(
+                MediumPublishedItem(
+                    id=f"article:{article.id}",
+                    source_kind="article",
+                    medium_id=med.id,
+                    medium_name=med.account_name,
+                    medium_category=mplat.category,
+                    platform_key=mplat.key,
+                    platform_name=mplat.name,
+                    website_id=None if is_random else article.website_id,
+                    website_name=(
+                        None
+                        if is_random
+                        else website_names.get(article.website_id, f"Website #{article.website_id}")
+                    ),
+                    post_type=post_type,
+                    title=title,
+                    excerpt=excerpt,
+                    published_url=reservation.published_url if reservation else None,
+                    target_url=None if is_random else ((topic.target_url or "").strip() or None),
+                    status="published",
+                    api_verified=False,
+                    administrator_reported=True,
+                    published_at=ensure_utc(
+                        (reservation.published_at if reservation else None) or article.updated_at
+                    ),
+                    article_id=article.id,
+                    editor_path=f"/articles?id={article.id}&website_id={article.website_id}",
+                )
+            )
+
+        # 2. Published social posts (Facebook, X / Twitter, etc.)
+        latest_record_by_post: dict[int, Any] = {}
+        orphan_records: list[tuple[Any, SocialProfile | None]] = []
+        for rec, profile in self.repo.published_social_records():
+            if rec.social_post_id is None:
+                orphan_records.append((rec, profile))
+            elif rec.social_post_id not in latest_record_by_post:
+                latest_record_by_post[rec.social_post_id] = rec
+
+        for post, profile, platform in self.repo.published_social_posts():
+            resolved = resolve_social_medium(profile, platform.platform_key)
+            if resolved is None:
+                continue
+            med, mplat = resolved
+            if medium_id is not None and med.id != medium_id:
+                continue
+            pub_rec = latest_record_by_post.get(post.id)
+            dest_url = (
+                post.target_url_with_utm
+                or post.source_url
+                or (pub_rec.source_url if pub_rec else None)
+                or ""
+            ).strip() or None
+            is_random = (post.website_content_id is None) and (dest_url is None)
+            post_type = "random_post" if is_random else "backlink_post"
+            title = (post.title or "").strip() or _first_line_title(
+                post.caption or post.assembled_content, f"Social post #{post.id}"
+            )
+            excerpt = _strip_html_excerpt(post.assembled_content or post.caption)
+            pub_url = (
+                pub_rec.published_url if pub_rec and pub_rec.published_url else None
+            ) or post.published_url
+            is_manual = (post.publishing_status == "manually_published") or (
+                pub_rec is not None
+                and (
+                    pub_rec.outcome == "manually_published"
+                    or pub_rec.publishing_method == "manual"
+                    or pub_rec.verification_status == "self_reported"
+                )
+            )
+            api_verified = (not is_manual) and (
+                post.verification_status in {"verified", "api_verified"}
+                or (
+                    pub_rec is not None
+                    and pub_rec.outcome == "published"
+                    and pub_rec.publishing_method == "api"
+                )
+            )
+            pub_at = (
+                (pub_rec.published_at if pub_rec else None)
+                or post.published_at
+                or post.updated_at
+            )
+            items.append(
+                MediumPublishedItem(
+                    id=f"social:{post.id}",
+                    source_kind="social_post",
+                    medium_id=med.id,
+                    medium_name=med.account_name,
+                    medium_category=mplat.category,
+                    platform_key=mplat.key,
+                    platform_name=mplat.name,
+                    website_id=None if is_random else post.website_id,
+                    website_name=(
+                        None
+                        if is_random
+                        else website_names.get(post.website_id, f"Website #{post.website_id}")
+                    ),
+                    post_type=post_type,
+                    title=title,
+                    excerpt=excerpt,
+                    published_url=pub_url,
+                    target_url=None if is_random else dest_url,
+                    status="published",
+                    api_verified=api_verified,
+                    administrator_reported=is_manual,
+                    published_at=ensure_utc(pub_at),
+                    social_post_id=post.id,
+                    editor_path=f"/social-media?post_id={post.id}",
+                )
+            )
+
+        for rec, profile in orphan_records:
+            resolved = resolve_social_medium(profile, rec.platform_key)
+            if resolved is None:
+                continue
+            med, mplat = resolved
+            if medium_id is not None and med.id != medium_id:
+                continue
+            dest_url = (rec.source_url or "").strip() or None
+            is_random = (rec.website_content_id is None) and (dest_url is None)
+            post_type = "random_post" if is_random else "backlink_post"
+            title = (rec.source_title_snapshot or "").strip() or _first_line_title(
+                rec.caption_snapshot, f"Published post #{rec.id}"
+            )
+            excerpt = _strip_html_excerpt(rec.caption_snapshot)
+            is_manual = (
+                rec.outcome == "manually_published"
+                or rec.publishing_method == "manual"
+                or rec.verification_status == "self_reported"
+            )
+            api_verified = (not is_manual) and (
+                rec.outcome == "published" and rec.publishing_method == "api"
+            )
+            items.append(
+                MediumPublishedItem(
+                    id=f"pub-record:{rec.id}",
+                    source_kind="social_post",
+                    medium_id=med.id,
+                    medium_name=med.account_name,
+                    medium_category=mplat.category,
+                    platform_key=mplat.key,
+                    platform_name=mplat.name,
+                    website_id=None if is_random else rec.website_id,
+                    website_name=(
+                        None
+                        if is_random
+                        else (website_names.get(rec.website_id) or rec.website_name_snapshot)
+                    ),
+                    post_type=post_type,
+                    title=title,
+                    excerpt=excerpt,
+                    published_url=rec.published_url,
+                    target_url=None if is_random else dest_url,
+                    status="published",
+                    api_verified=api_verified,
+                    administrator_reported=is_manual,
+                    published_at=ensure_utc(rec.published_at or rec.created_at),
+                    editor_path="/social-media",
+                )
+            )
+
+        # 3. Completed manual posting tasks
+        for task, reservation, med, mplat in self.repo.completed_manual_tasks():
+            if medium_id is not None and med.id != medium_id:
+                continue
+            post_type = (
+                "random_post" if reservation.post_type == "random_post" else "backlink_post"
+            )
+            is_random = post_type == "random_post"
+            title = _first_line_title(task.caption, f"Manual post #{task.id}")
+            excerpt = _strip_html_excerpt(task.caption)
+            items.append(
+                MediumPublishedItem(
+                    id=f"manual:{task.id}",
+                    source_kind="manual_task",
+                    medium_id=med.id,
+                    medium_name=med.account_name,
+                    medium_category=mplat.category,
+                    platform_key=mplat.key,
+                    platform_name=mplat.name,
+                    website_id=None if is_random else reservation.website_id,
+                    website_name=(
+                        None
+                        if is_random
+                        else website_names.get(
+                            reservation.website_id, f"Website #{reservation.website_id}"
+                        )
+                    ),
+                    post_type=post_type,
+                    title=title,
+                    excerpt=excerpt,
+                    published_url=reservation.published_url,
+                    target_url=None if is_random else ((task.target_url or "").strip() or None),
+                    status="published",
+                    api_verified=False,
+                    administrator_reported=True,
+                    published_at=ensure_utc(
+                        reservation.published_at or task.completed_at or reservation.scheduled_at
+                    ),
+                    manual_task_id=task.id,
+                )
+            )
+
+        epoch = datetime.min.replace(tzinfo=UTC)
+        items.sort(key=lambda item: (item.published_at or epoch, item.id), reverse=True)
+        return items
+
+    def list_published(
+        self,
+        *,
+        medium_id: int | None = None,
+        ensure_medium_exists: bool = False,
+        category: str | None = None,
+        source_kind: str | None = None,
+        website_id: int | None = None,
+        post_type: str | None = None,
+        search: str | None = None,
+        page: int = 1,
+        page_size: int = 25,
+    ) -> MediumPublishedList:
+        if ensure_medium_exists and medium_id is not None:
+            self._medium(medium_id)
+        items = self._collect_published_items(medium_id=medium_id)
+        if category is not None:
+            items = [item for item in items if item.medium_category == category]
+        if source_kind is not None:
+            items = [item for item in items if item.source_kind == source_kind]
+        if website_id is not None:
+            items = [item for item in items if item.website_id == website_id]
+        if post_type is not None:
+            items = [item for item in items if item.post_type == post_type]
+        if search:
+            needle = search.strip().lower()
+            if needle:
+                items = [
+                    item
+                    for item in items
+                    if needle in item.title.lower()
+                    or needle in item.excerpt.lower()
+                    or needle in item.medium_name.lower()
+                    or needle in item.platform_name.lower()
+                    or needle in (item.website_name or "random").lower()
+                    or needle in (item.published_url or "").lower()
+                    or needle in (item.target_url or "").lower()
+                ]
+        total = len(items)
+        total_pages = math.ceil(total / page_size) if total > 0 else 0
+        start = (page - 1) * page_size
+        page_items = items[start : start + page_size]
+        return MediumPublishedList(
+            items=page_items,
+            total=total,
+            page=page,
+            page_size=page_size,
+            total_pages=total_pages,
+        )

@@ -6,6 +6,7 @@ import {
   ChevronRight,
   Copy,
   ExternalLink,
+  GripVertical,
   RefreshCw,
   Sparkles,
   Trash2,
@@ -16,10 +17,12 @@ import { extractErrorMessage, formatDateTime } from '~/utils/format'
 import { publicHttpLink } from '~/utils/mediums'
 import {
   groupCardsByDay,
+  isCardMovable,
   isCardRemovable,
   mapManualTaskToPlannerCard,
   mapSocialPostToPlannerCard,
   mapTopicToPlannerCard,
+  moveCardToDateInList,
   PLANNER_TIMEZONE,
   summarizeCardCounts,
   getWeekBounds,
@@ -67,9 +70,16 @@ const showUnscheduled = ref(false)
 const loading = ref(true)
 const generating = ref(false)
 const approving = ref(false)
+const clearing = ref(false)
+const clearConfirmOpen = ref(false)
 const actionBusy = ref(false)
 const removingCardUid = ref<string | null>(null)
+const draggingCardUid = ref<string | null>(null)
+const dragOverDateKey = ref<string | null>(null)
+const reschedulingCardUid = ref<string | null>(null)
+const topicRescheduleDate = ref('')
 const errorMessage = ref('')
+let wasDraggingRecently = false
 
 const websites = ref<Website[]>([])
 const mediums = ref<Medium[]>([])
@@ -92,6 +102,7 @@ const activeWebsites = computed(() =>
 
 const websiteOptions = computed(() => [
   { label: 'All websites', value: 'all' },
+  { label: 'Random (no website)', value: 'random' },
   ...activeWebsites.value.map(site => ({
     label: site.name,
     value: String(site.id),
@@ -112,7 +123,12 @@ const mediumOptions = computed(() => [
 
 const baseFilteredCards = computed(() =>
   allCards.value.filter((card) => {
-    if (websiteFilter.value !== 'all' && String(card.websiteId) !== websiteFilter.value) return false
+    if (websiteFilter.value === 'random') {
+      if (card.contentType !== 'random') return false
+    }
+    else if (websiteFilter.value !== 'all') {
+      if (card.contentType === 'random' || String(card.websiteId) !== websiteFilter.value) return false
+    }
     if (mediumFilter.value !== 'all' && String(card.mediumId ?? '') !== mediumFilter.value) return false
     if (categoryFilter.value !== 'all' && card.category !== categoryFilter.value) return false
     if (contentTypeFilter.value !== 'all' && card.contentType !== contentTypeFilter.value) return false
@@ -148,6 +164,26 @@ const approvableCards = computed(() =>
   visibleWeekCards.value.filter(card => card.approvable),
 )
 
+const clearableWeekCards = computed(() =>
+  baseFilteredCards.value.filter(card =>
+    isCardRemovable(card) && (card.dateKey === null || weekDateKeys.value.has(card.dateKey)),
+  ),
+)
+
+const hasClearScopeFilter = computed(() =>
+  websiteFilter.value !== 'all'
+  || mediumFilter.value !== 'all'
+  || categoryFilter.value !== 'all'
+  || contentTypeFilter.value !== 'all',
+)
+
+const clearConfirmDescription = computed(() => {
+  const scopeNote = hasClearScopeFilter.value
+    ? 'matching your active website, medium, category, or content type filters '
+    : ''
+  return `Remove all unpublished editorial, social, and manual items ${scopeNote}for ${weekBounds.value.dateRangeLabel}? Published items are preserved, and active scheduled jobs for unpublished posts will be cancelled.`
+})
+
 async function fetchAllSocialPostsForWeek(
   startIso: string,
   endIso: string,
@@ -181,7 +217,9 @@ async function loadWeekData() {
   errorMessage.value = ''
 
   const bounds = weekBounds.value
-  const selectedSiteId = websiteFilter.value !== 'all' ? Number(websiteFilter.value) : undefined
+  const selectedSiteId = websiteFilter.value !== 'all' && websiteFilter.value !== 'random'
+    ? Number(websiteFilter.value)
+    : undefined
 
   try {
     const [sitesRes, mediumsRes] = await Promise.all([
@@ -266,9 +304,10 @@ async function loadWeekData() {
 async function generateWeeklyPlan() {
   if (generating.value || loading.value) return
   const bounds = weekBounds.value
+  const isSpecificWebsite = websiteFilter.value !== 'all' && websiteFilter.value !== 'random'
   const targetSites = activeWebsites.value.filter(site =>
     site.status === 'active'
-    && (websiteFilter.value === 'all' || String(site.id) === websiteFilter.value),
+    && (!isSpecificWebsite || String(site.id) === websiteFilter.value),
   )
 
   if (!targetSites.length) {
@@ -297,7 +336,7 @@ async function generateWeeklyPlan() {
       body: {
         starts_at: bounds.startUtcIso,
         ends_at: bounds.endUtcIso,
-        ...(websiteFilter.value !== 'all' ? { website_id: Number(websiteFilter.value) } : {}),
+        ...(isSpecificWebsite ? { website_id: Number(websiteFilter.value) } : {}),
       },
     })
 
@@ -360,19 +399,27 @@ async function approveWeeklyPlan() {
 
     const approvedCount = results.filter(r => r.status === 'fulfilled').length
     const failedCount = results.length - approvedCount
+    const approvedBlogTopics = targets.filter((card, index) =>
+      results[index]?.status === 'fulfilled'
+      && card.sourceKind === 'editorial_topic'
+      && card.mediumId === null,
+    ).length
+    const generationMessage = approvedBlogTopics
+      ? ` Article generation started for ${approvedBlogTopics} Blog Planner topic${approvedBlogTopics === 1 ? '' : 's'}; each draft will include up to two images.`
+      : ''
     await loadWeekData()
 
     if (approvedCount > 0 && failedCount === 0) {
       toast.add({
         title: 'Weekly plan approved',
-        description: `Approved ${approvedCount} planned item${approvedCount === 1 ? '' : 's'}.`,
+        description: `Approved ${approvedCount} planned item${approvedCount === 1 ? '' : 's'}.${generationMessage}`,
         color: 'success',
       })
     }
     else if (approvedCount > 0) {
       toast.add({
         title: 'Weekly plan partially approved',
-        description: `Approved ${approvedCount} item${approvedCount === 1 ? '' : 's'}; ${failedCount} failed.`,
+        description: `Approved ${approvedCount} item${approvedCount === 1 ? '' : 's'}; ${failedCount} failed.${generationMessage}`,
         color: 'warning',
       })
     }
@@ -389,9 +436,81 @@ async function approveWeeklyPlan() {
   }
 }
 
+interface WeeklyPlanClearResult {
+  starts_at: string
+  ends_at: string
+  editorial_deleted: number
+  social_removed: number
+  manual_removed: number
+  total_cleared: number
+  skipped_published: number
+}
+
+function openClearConfirm() {
+  if (!clearableWeekCards.value.length || loading.value || generating.value || approving.value || clearing.value) return
+  clearConfirmOpen.value = true
+}
+
+async function clearWeeklyPlan() {
+  if (clearing.value) return
+  clearing.value = true
+  try {
+    const isSpecificWebsite = websiteFilter.value !== 'all' && websiteFilter.value !== 'random'
+    const resolvedContentType = websiteFilter.value === 'random'
+      ? (contentTypeFilter.value !== 'all' ? contentTypeFilter.value : 'random')
+      : isSpecificWebsite
+        ? (contentTypeFilter.value !== 'all' ? contentTypeFilter.value : 'backlink')
+        : (contentTypeFilter.value !== 'all' ? contentTypeFilter.value : undefined)
+
+    const res = await request<WeeklyPlanClearResult>('/api/v1/editorial/weekly-plans/clear', {
+      method: 'POST',
+      body: {
+        starts_at: weekBounds.value.startUtcIso,
+        ends_at: weekBounds.value.endUtcIso,
+        website_id: isSpecificWebsite ? Number(websiteFilter.value) : undefined,
+        medium_id: mediumFilter.value !== 'all' ? Number(mediumFilter.value) : undefined,
+        category: categoryFilter.value !== 'all' ? categoryFilter.value : undefined,
+        content_type: resolvedContentType,
+      },
+    })
+    clearConfirmOpen.value = false
+    await loadWeekData()
+
+    const preservedNote = res.skipped_published > 0
+      ? ` Kept ${res.skipped_published} published item${res.skipped_published === 1 ? '' : 's'}.`
+      : ''
+
+    if (res.total_cleared > 0) {
+      toast.add({
+        title: 'Weekly plan cleared',
+        description: `Removed ${res.total_cleared} planned item${res.total_cleared === 1 ? '' : 's'} (${res.editorial_deleted} editorial, ${res.social_removed} social, ${res.manual_removed} manual).${preservedNote}`,
+        color: 'success',
+      })
+    }
+    else {
+      toast.add({
+        title: 'No planned items cleared',
+        description: `No removable items matched the selected week filters.${preservedNote}`,
+        color: 'neutral',
+      })
+    }
+  }
+  catch (error) {
+    toast.add({
+      title: 'Failed to clear weekly plan',
+      description: extractErrorMessage(error, 'Could not clear the weekly plan.'),
+      color: 'error',
+    })
+  }
+  finally {
+    clearing.value = false
+  }
+}
+
 async function handleCardClick(card: WeeklyPlannerCard) {
+  if (wasDraggingRecently || draggingCardUid.value) return
   if (card.sourceKind === 'social_post') {
-    uiStore.setWebsiteFilter(card.websiteId)
+    uiStore.setWebsiteFilter(card.contentType === 'backlink' ? card.websiteId : null)
     await router.push({
       path: '/social-media',
       query: { post_id: String(card.sourceId) },
@@ -417,7 +536,117 @@ async function handleCardClick(card: WeeklyPlannerCard) {
   }
 
   selectedTopicCard.value = card
+  topicRescheduleDate.value = card.dateKey ?? weekBounds.value.days[0]?.dateKey ?? ''
   topicModalOpen.value = true
+}
+
+function onCardDragStart(event: DragEvent, card: WeeklyPlannerCard) {
+  if (!isCardMovable(card) || reschedulingCardUid.value === card.uid) {
+    event.preventDefault()
+    return
+  }
+  draggingCardUid.value = card.uid
+  if (event.dataTransfer) {
+    event.dataTransfer.effectAllowed = 'move'
+    event.dataTransfer.setData('text/plain', card.uid)
+  }
+}
+
+function onCardDragEnd() {
+  draggingCardUid.value = null
+  dragOverDateKey.value = null
+  wasDraggingRecently = true
+  setTimeout(() => {
+    wasDraggingRecently = false
+  }, 150)
+}
+
+function onDayDragOver(event: DragEvent, dateKey: string) {
+  if (!draggingCardUid.value) return
+  event.preventDefault()
+  if (event.dataTransfer) {
+    event.dataTransfer.dropEffect = 'move'
+  }
+  dragOverDateKey.value = dateKey
+}
+
+function onDayDragLeave(event: DragEvent, dateKey: string) {
+  const current = event.currentTarget as HTMLElement | null
+  const related = event.relatedTarget as Node | null
+  if (current && related && current.contains(related)) return
+  if (dragOverDateKey.value === dateKey) {
+    dragOverDateKey.value = null
+  }
+}
+
+async function rescheduleCardToDate(card: WeeklyPlannerCard, targetDateKey: string) {
+  if (!isCardMovable(card) || reschedulingCardUid.value === card.uid) return false
+  if (card.dateKey === targetDateKey) return false
+
+  const previousCards = allCards.value
+  allCards.value = moveCardToDateInList(allCards.value, card.uid, targetDateKey)
+  reschedulingCardUid.value = card.uid
+  try {
+    const res = await request<{
+      source_kind: WeeklyPlannerCard['sourceKind']
+      source_id: number
+      scheduled_at: string
+      display_timezone: string
+    }>('/api/v1/editorial/weekly-plans/reschedule', {
+      method: 'POST',
+      body: {
+        source_kind: card.sourceKind,
+        source_id: card.sourceId,
+        target_date: targetDateKey,
+        display_timezone: PLANNER_TIMEZONE,
+      },
+    })
+    allCards.value = moveCardToDateInList(
+      allCards.value,
+      card.uid,
+      targetDateKey,
+      res.scheduled_at,
+    )
+    toast.add({
+      title: 'Posting date updated',
+      description: `Moved "${card.title}" to ${formatDateTime(res.scheduled_at, PLANNER_TIMEZONE)}.`,
+      color: 'success',
+    })
+    await loadWeekData()
+    return true
+  }
+  catch (error) {
+    allCards.value = previousCards
+    toast.add({
+      title: 'Could not move post',
+      description: extractErrorMessage(error, 'This post could not be moved to that date.'),
+      color: 'error',
+    })
+    return false
+  }
+  finally {
+    reschedulingCardUid.value = null
+  }
+}
+
+async function onDayDrop(event: DragEvent, targetDateKey: string) {
+  event.preventDefault()
+  const droppedUid = draggingCardUid.value || event.dataTransfer?.getData('text/plain') || ''
+  draggingCardUid.value = null
+  dragOverDateKey.value = null
+  if (!droppedUid) return
+  const card = allCards.value.find(item => item.uid === droppedUid)
+  if (!card) return
+  await rescheduleCardToDate(card, targetDateKey)
+}
+
+async function saveTopicModalReschedule() {
+  const card = selectedTopicCard.value
+  if (!card || !topicRescheduleDate.value) return
+  const moved = await rescheduleCardToDate(card, topicRescheduleDate.value)
+  if (moved) {
+    topicModalOpen.value = false
+  }
 }
 
 async function openOrCreateArticleForTopic() {
@@ -458,7 +687,13 @@ async function approveSingleTopic() {
       body: { status: 'approved' },
     })
     topicModalOpen.value = false
-    toast.add({ title: 'Topic approved', color: 'success' })
+    toast.add({
+      title: 'Topic approved',
+      description: card.mediumId === null
+        ? 'Article generation started. The draft will include up to two images.'
+        : undefined,
+      color: 'success',
+    })
     await loadWeekData()
   }
   catch (error) {
@@ -598,7 +833,7 @@ onMounted(() => {
       <div>
         <h1 class="text-2xl font-semibold text-slate-900 dark:text-slate-100">Editorial Planner</h1>
         <p class="mt-1 text-sm text-slate-600 dark:text-slate-400">
-          Weekly Monday–Sunday content plan across active websites and mediums ({{ PLANNER_TIMEZONE }}).
+          Weekly Monday–Sunday content plan across active websites and mediums ({{ PLANNER_TIMEZONE }}). Drag any planned post onto another day to change its posting date.
         </p>
       </div>
 
@@ -607,7 +842,7 @@ onMounted(() => {
           color="primary"
           size="sm"
           :loading="generating"
-          :disabled="loading || approving"
+          :disabled="loading || approving || clearing"
           @click="generateWeeklyPlan"
         >
           <Sparkles class="h-4 w-4" />
@@ -618,18 +853,29 @@ onMounted(() => {
           variant="outline"
           size="sm"
           :loading="approving"
-          :disabled="!approvableCards.length || loading || generating"
+          :disabled="!approvableCards.length || loading || generating || clearing"
           @click="approveWeeklyPlan"
         >
           <CalendarCheck2 class="h-4 w-4" />
           Approve Weekly Plan{{ approvableCards.length ? ` (${approvableCards.length})` : '' }}
         </UButton>
         <UButton
+          color="error"
+          variant="outline"
+          size="sm"
+          :loading="clearing"
+          :disabled="!clearableWeekCards.length || loading || generating || approving || clearing"
+          @click="openClearConfirm"
+        >
+          <Trash2 class="h-4 w-4" />
+          Clear Plan
+        </UButton>
+        <UButton
           color="neutral"
           variant="ghost"
           size="sm"
           aria-label="Refresh weekly plan"
-          :disabled="loading || generating || approving"
+          :disabled="loading || generating || approving || clearing"
           @click="loadWeekData"
         >
           <RefreshCw class="h-4 w-4" />
@@ -778,8 +1024,15 @@ onMounted(() => {
         v-for="day in groupedCalendar.columns"
         :key="day.dateKey"
         :aria-label="`${day.fullLabel} ${day.displayDate}`"
-        class="flex min-h-64 flex-col rounded-xl border border-default bg-default p-2.5"
-        :class="day.isToday ? 'ring-1 ring-primary/60' : ''"
+        class="flex min-h-64 flex-col rounded-xl border border-default bg-default p-2.5 transition"
+        :class="[
+          day.isToday && dragOverDateKey !== day.dateKey ? 'ring-1 ring-primary/60' : '',
+          dragOverDateKey === day.dateKey ? 'ring-2 ring-primary bg-primary/5' : '',
+        ]"
+        @dragover="onDayDragOver($event, day.dateKey)"
+        @dragenter="onDayDragOver($event, day.dateKey)"
+        @dragleave="onDayDragLeave($event, day.dateKey)"
+        @drop="onDayDrop($event, day.dateKey)"
       >
         <header class="mb-2.5 flex items-center justify-between border-b border-default pb-2">
           <div class="flex items-baseline gap-1.5">
@@ -789,8 +1042,12 @@ onMounted(() => {
           <UBadge color="neutral" variant="soft" size="xs">{{ day.cards.length }}</UBadge>
         </header>
 
-        <div v-if="!day.cards.length" class="flex flex-1 items-center justify-center py-6 text-center text-xs text-muted">
-          No scheduled items
+        <div
+          v-if="!day.cards.length"
+          class="flex flex-1 items-center justify-center rounded-lg py-6 text-center text-xs text-muted"
+          :class="draggingCardUid ? 'border border-dashed border-primary/40' : ''"
+        >
+          {{ dragOverDateKey === day.dateKey ? 'Drop to schedule here' : 'No scheduled items' }}
         </div>
 
         <div v-else class="flex flex-col gap-2">
@@ -799,14 +1056,27 @@ onMounted(() => {
             :key="card.uid"
             role="button"
             tabindex="0"
-            class="w-full cursor-pointer rounded-lg border p-2.5 text-left transition focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
-            :class="CATEGORY_CARD_CLASSES[card.category]"
+            :draggable="isCardMovable(card) && reschedulingCardUid !== card.uid"
+            :title="isCardMovable(card) ? 'Drag to change posting date or click to open' : 'Click to view post'"
+            class="w-full rounded-lg border p-2.5 text-left transition focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+            :class="[
+              CATEGORY_CARD_CLASSES[card.category],
+              isCardMovable(card) ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer',
+              draggingCardUid === card.uid ? 'opacity-50 scale-[0.98]' : '',
+              reschedulingCardUid === card.uid ? 'opacity-70 pointer-events-none' : '',
+            ]"
+            @dragstart="onCardDragStart($event, card)"
+            @dragend="onCardDragEnd"
             @click="handleCardClick(card)"
             @keydown.enter.prevent="handleCardClick(card)"
             @keydown.space.prevent="handleCardClick(card)"
           >
             <div class="flex items-start justify-between gap-1">
               <div class="flex flex-wrap items-center gap-1">
+                <GripVertical
+                  v-if="isCardMovable(card)"
+                  class="h-3.5 w-3.5 shrink-0 text-slate-400"
+                />
                 <UBadge :color="CATEGORY_BADGE_COLORS[card.category]" variant="soft" size="xs">
                   {{ card.categoryLabel }}
                 </UBadge>
@@ -853,7 +1123,7 @@ onMounted(() => {
 
             <div class="mt-2 flex items-center justify-between border-t border-black/5 pt-1.5 text-[11px] text-slate-600 dark:border-white/10 dark:text-slate-400">
               <span>{{ card.timeLabel }}</span>
-              <span class="truncate pl-2">{{ card.websiteName }}</span>
+              <span class="truncate pl-2">{{ card.contentType === 'random' ? 'Random' : card.websiteName }}</span>
             </div>
           </div>
         </div>
@@ -874,8 +1144,15 @@ onMounted(() => {
           :key="card.uid"
           role="button"
           tabindex="0"
-          class="cursor-pointer rounded-lg border p-2.5 text-left transition focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
-          :class="CATEGORY_CARD_CLASSES[card.category]"
+          :draggable="isCardMovable(card) && reschedulingCardUid !== card.uid"
+          class="rounded-lg border p-2.5 text-left transition focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+          :class="[
+            CATEGORY_CARD_CLASSES[card.category],
+            isCardMovable(card) ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer',
+            draggingCardUid === card.uid ? 'opacity-50' : '',
+          ]"
+          @dragstart="onCardDragStart($event, card)"
+          @dragend="onCardDragEnd"
           @click="handleCardClick(card)"
           @keydown.enter.prevent="handleCardClick(card)"
           @keydown.space.prevent="handleCardClick(card)"
@@ -920,7 +1197,7 @@ onMounted(() => {
             <UBadge :color="STATUS_BADGE_COLORS[selectedTopicCard.statusBucket]" variant="subtle" class="capitalize">
               {{ selectedTopicCard.statusLabel }}
             </UBadge>
-            <span class="text-xs text-muted">{{ selectedTopicCard.websiteName }}</span>
+            <span class="text-xs text-muted">{{ selectedTopicCard.contentType === 'random' ? 'Random' : selectedTopicCard.websiteName }}</span>
           </div>
 
           <dl class="grid grid-cols-2 gap-3 rounded-lg border border-default p-3 text-xs">
@@ -955,6 +1232,30 @@ onMounted(() => {
             {{ selectedTopicCard.targetUrl }}
             <ExternalLink class="h-3 w-3 shrink-0" />
           </a>
+
+          <div
+            v-if="isCardMovable(selectedTopicCard)"
+            class="flex flex-wrap items-end gap-2 rounded-lg border border-default p-3"
+          >
+            <div class="flex-1 min-w-[160px]">
+              <label class="block text-xs font-medium text-muted">Move posting date ({{ PLANNER_TIMEZONE }})</label>
+              <input
+                v-model="topicRescheduleDate"
+                type="date"
+                class="mt-1 h-8 w-full rounded-md border border-slate-200 bg-white px-2 text-xs dark:border-slate-700 dark:bg-slate-950"
+              >
+            </div>
+            <UButton
+              color="neutral"
+              variant="outline"
+              size="xs"
+              :loading="reschedulingCardUid === selectedTopicCard.uid"
+              :disabled="!topicRescheduleDate || topicRescheduleDate === selectedTopicCard.dateKey"
+              @click="saveTopicModalReschedule"
+            >
+              Update Date
+            </UButton>
+          </div>
 
           <div class="flex flex-wrap gap-2 pt-2">
             <UButton color="primary" size="sm" :loading="actionBusy" @click="openOrCreateArticleForTopic">
@@ -1001,7 +1302,7 @@ onMounted(() => {
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div>
               <p class="font-medium">
-                {{ selectedManualCard.websiteName }} · {{ mediumPostTypes[selectedManualCard.manualTask.post_type] }}
+                {{ selectedManualCard.contentType === 'random' ? 'Random' : selectedManualCard.websiteName }} · {{ mediumPostTypes[selectedManualCard.manualTask.post_type] }}
               </p>
               <p class="text-xs text-muted">
                 {{ formatDateTime(selectedManualCard.manualTask.scheduled_at) }} ({{ PLANNER_TIMEZONE }})
@@ -1101,5 +1402,15 @@ onMounted(() => {
         </div>
       </template>
     </UModal>
+
+    <AppConfirmDialog
+      v-model:open="clearConfirmOpen"
+      title="Clear weekly plan?"
+      :description="clearConfirmDescription"
+      confirm-label="Clear Plan"
+      confirm-color="error"
+      :loading="clearing"
+      @confirm="clearWeeklyPlan"
+    />
   </div>
 </template>

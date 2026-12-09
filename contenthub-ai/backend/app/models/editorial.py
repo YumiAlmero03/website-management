@@ -20,11 +20,18 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.dialects import mysql
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.models.base import MYSQL_TABLE_ARGS, Base, TimestampMixin
 
 ARTICLE_LONG_TEXT = Text().with_variant(mysql.LONGTEXT(), "mysql")
+
+
+def is_blog_planner_topic(topic: Any) -> bool:
+    return not any(
+        getattr(topic, field, None)
+        for field in ("medium_id", "post_type", "content_source_id", "source_item_id")
+    )
 
 
 class WebsiteEditorialSettings(TimestampMixin, Base):
@@ -254,6 +261,7 @@ class EditorialArticle(TimestampMixin, Base):
         ForeignKey("editorial_topics.id", name="fk_editorial_articles_topic", ondelete="RESTRICT"),
         nullable=False,
     )
+    topic: Mapped[EditorialTopic] = relationship(lazy="selectin")
     featured_media_id: Mapped[int | None] = mapped_column(
         BigInteger,
         ForeignKey("media_assets.id", name="fk_editorial_articles_media", ondelete="SET NULL"),
@@ -267,6 +275,10 @@ class EditorialArticle(TimestampMixin, Base):
     meta_description: Mapped[str] = mapped_column(String(500), nullable=False, default="")
     body_html: Mapped[str] = mapped_column(ARTICLE_LONG_TEXT, nullable=False, default="")
     body_markdown: Mapped[str] = mapped_column(ARTICLE_LONG_TEXT, nullable=False, default="")
+    blog_generation_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    banned_word_violations_json: Mapped[list[dict[str, Any]] | None] = mapped_column(
+        JSON, nullable=True,
+    )
     status: Mapped[str] = mapped_column(
         String(24), nullable=False, default="draft", server_default="draft"
     )
@@ -275,6 +287,26 @@ class EditorialArticle(TimestampMixin, Base):
         ForeignKey("users.id", name="fk_editorial_articles_user", ondelete="SET NULL"),
         nullable=True,
     )
+
+    @property
+    def blog_planner(self) -> bool:
+        return self.topic is not None and is_blog_planner_topic(self.topic)
+
+    @property
+    def generation_issues(self) -> list[str]:
+        return (self.blog_generation_json or {}).get("issues", [])
+
+    @property
+    def generation_ending_section(self) -> str:
+        return (self.blog_generation_json or {}).get("ending_section", "conclusion")
+
+    @property
+    def generation_missing_information(self) -> list[str]:
+        return (self.blog_generation_json or {}).get("missing_information", [])
+
+    @property
+    def banned_word_violations(self) -> list[dict[str, Any]]:
+        return self.banned_word_violations_json or []
 
 
 class EditorialArticleRevision(Base):

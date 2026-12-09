@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from app.core.exceptions import AppError
+from app.services.ai.provider import ProviderGenerationResult
 
 
 class AiError(AppError):
@@ -45,8 +46,15 @@ class AiPermanentError(AiError):
 
 
 class AiResponseValidationError(AiError):
-    def __init__(self, detail: str, code: str = "AI_RESPONSE_VALIDATION_ERROR") -> None:
+    def __init__(
+        self,
+        detail: str,
+        code: str = "AI_RESPONSE_VALIDATION_ERROR",
+        *,
+        provider_result: ProviderGenerationResult | None = None,
+    ) -> None:
         super().__init__(detail, status_code=422, code=code)
+        self.provider_result = provider_result
 
 
 class PromptSecurityError(AiError):

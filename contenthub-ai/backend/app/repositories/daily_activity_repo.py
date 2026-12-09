@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import ColumnElement, Select, func, select
+from sqlalchemy import ColumnElement, Select, and_, func, or_, select
 from sqlalchemy.orm import Session, aliased
 
 from app.models.ai_generation_log import AiGenerationLog
@@ -56,8 +56,17 @@ def get_daily_counts(
             func.coalesce(func.sum(AiGenerationLog.measured_input_tokens), 0),
             func.coalesce(func.sum(AiGenerationLog.measured_output_tokens), 0),
         )
-        .join(AiProvider, AiProvider.id == AiGenerationLog.ai_provider_id)
-        .where(AiProvider.provider_type == "gemini", AiGenerationLog.cache_hit.is_(False))
+        .outerjoin(AiProvider, AiProvider.id == AiGenerationLog.ai_provider_id)
+        .where(
+            or_(
+                AiProvider.provider_type == "gemini",
+                and_(
+                    AiGenerationLog.ai_provider_id.is_(None),
+                    AiGenerationLog.model_name.ilike("gemini%"),
+                ),
+            ),
+            AiGenerationLog.cache_hit.is_(False),
+        )
         .where(today(AiGenerationLog.created_at))
     )
 
@@ -110,7 +119,9 @@ def get_daily_counts(
             SocialPost.website_id,
         ),
         "pending_social_approvals": scope(
-            select(func.count(SocialPost.id)).where(SocialPost.status == "pending_review"),
+            select(func.count(SocialPost.id)).where(
+                SocialPost.status.in_(("pending_review", "needs_review")),
+            ),
             SocialPost.website_id,
         ),
         "published_posts": scope(

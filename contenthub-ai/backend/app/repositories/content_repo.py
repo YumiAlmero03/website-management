@@ -162,7 +162,13 @@ class SQLAlchemyContentRepository:
             filters.append(WebsiteContent.status.in_(["discovered", "extracted", "optimized"]))
         if google_index_status:
             if google_index_status == "not_indexed":
-                filters.append(WebsiteContent.google_index_status != "indexed")
+                filters.extend(
+                    [
+                        WebsiteContent.google_index_status.in_(("not_indexed", "ready_to_request")),
+                        WebsiteContent.google_index_verdict.in_(("NEUTRAL", "FAIL")),
+                        WebsiteContent.google_index_coverage_state != "",
+                    ]
+                )
             else:
                 filters.append(WebsiteContent.google_index_status == google_index_status)
         if date_from is not None:

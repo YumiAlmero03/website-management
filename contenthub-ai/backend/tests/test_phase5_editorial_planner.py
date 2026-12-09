@@ -1,6 +1,7 @@
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -117,6 +118,32 @@ def _fixture(app: Any) -> PlannerRepository:
     )
     app.dependency_overrides[get_editorial_service] = lambda: service
     return repo
+
+
+def test_approved_blog_generation_creates_workspace_and_queues_article() -> None:
+    generation = SimpleNamespace(
+        _article_has_body=lambda _article: False,
+        enqueue_article_generation=Mock(),
+    )
+    service = EditorialService.__new__(EditorialService)
+    service.ai_generation_service = generation
+    article = SimpleNamespace(id=42)
+    service.create_article = Mock(return_value=article)
+    topic = SimpleNamespace(id=11, website_id=7)
+
+    service._trigger_approved_blog_generation(topic, user_id=3)
+
+    service.create_article.assert_called_once_with(7, 11, user_id=3)
+    generation.enqueue_article_generation.assert_called_once_with(
+        7,
+        42,
+        provider_id=None,
+        user_id=3,
+        ip_address=None,
+        dispatch=True,
+        trigger_type="editorial_approval",
+        allow_localai_fallback=True,
+    )
 
 
 def test_manual_topic_persists_details_and_has_direct_approval_with_csrf(
@@ -278,3 +305,75 @@ def test_plan_works_offline_and_avoids_duplicate_existing_content(
     duplicate_plan = client.post(url, headers=headers, json=window)
     assert duplicate_plan.status_code == 422
     assert len(repo.plans) == len(repo.topics) == 1
+
+
+def test_random_candidates_require_content_sources_and_ignore_website_context() -> None:
+    empty_repo = SimpleNamespace(
+        medium_sources=lambda _site_id, _medium_id: [],
+        available_source_items=lambda _source_ids, _medium_id, _cutoff: [],
+        list_banned_words=lambda enabled_only=True: [],
+    )
+    site = SimpleNamespace(
+        id=1,
+        name="SecretCasinoBrand",
+        brand_name="SecretCasinoBrand",
+        domain="secret-brand.example.test",
+        target_keywords=["slots bonus", "sportsbook odds"],
+    )
+    medium = SimpleNamespace(
+        id=10,
+        account_name="Curious Pad",
+        platform_name="Curious Pad",
+        category="editorial",
+        ai_instructions="Write neutral analytical essays.",
+    )
+    no_source_service = EditorialService(
+        settings=SimpleNamespace(app_timezone="Asia/Manila"),
+        website_repo=SimpleNamespace(),
+        content_repo=SimpleNamespace(),
+        keyword_repo=SimpleNamespace(),
+        editorial_repo=empty_repo,
+        fetcher=SimpleNamespace(),
+    )
+    assert (
+        no_source_service._gather_random_candidates(
+            site.id, site, medium, 3, {}, week_tag="2026-W50"
+        )
+        == []
+    )
+
+    source = SimpleNamespace(
+        id=44,
+        name="Tech Systems Journal",
+        source_type="rss_feed",
+        source_url="https://journal.example.org/feed.xml",
+        instructions="Discuss distributed database patterns and incident postmortems.",
+        usage_modes=["use_reference"],
+        is_active=True,
+        archived_at=None,
+    )
+    metadata_only_repo = SimpleNamespace(
+        medium_sources=lambda _site_id, _medium_id: [source],
+        available_source_items=lambda _source_ids, _medium_id, _cutoff: [],
+        list_banned_words=lambda enabled_only=True: [],
+    )
+    source_service = EditorialService(
+        settings=SimpleNamespace(app_timezone="Asia/Manila"),
+        website_repo=SimpleNamespace(),
+        content_repo=SimpleNamespace(),
+        keyword_repo=SimpleNamespace(),
+        editorial_repo=metadata_only_repo,
+        fetcher=SimpleNamespace(),
+    )
+    candidates = source_service._gather_random_candidates(
+        site.id, site, medium, 2, {}, week_tag="2026-W50"
+    )
+    assert len(candidates) == 2
+    for cand in candidates:
+        assert cand["content_source_id"] == 44
+        assert cand["source_item_id"] is None
+        assert source.name in cand["title"] or source.name in cand["caption"]
+        combined = f"{cand['title']} {cand['caption']}".lower()
+        assert "secretcasinobrand" not in combined
+        assert "secret-brand.example.test" not in combined
+        assert "slots bonus" not in combined

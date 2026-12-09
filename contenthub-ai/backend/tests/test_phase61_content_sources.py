@@ -7,7 +7,7 @@ from pydantic import ValidationError
 
 from app.config import Settings
 from app.models.content_source import ContentSource
-from app.schemas.content_source import ManualSportsItem, SourceValues
+from app.schemas.content_source import ManualSportsItem, SourceUpdate, SourceValues
 from app.services.content_source import ContentSourceService
 from app.services.content_source_extract import extract_feed, extract_sports
 from app.services.scanner.robots import RobotsPolicyChecker
@@ -324,12 +324,11 @@ def test_robots_rate_limit_defers_without_fetching_source(test_settings: Setting
     assert [call.args[0] for call in fetcher.fetch.call_args_list] == [robots_url]
 
 
-def test_content_source_applies_globally_without_website_or_medium_assignments(
+def test_content_source_medium_assignments_are_saved_and_updated(
     test_settings: Settings,
 ) -> None:
     service, repo, _ = _stub_service(test_settings)
     repo.active_website_ids.return_value = [11, 12]
-    repo.active_medium_ids.return_value = [21]
 
     def _save(source: ContentSource, website_ids: list[int], medium_ids: list[int]) -> None:
         source.id = 99
@@ -337,7 +336,7 @@ def test_content_source_applies_globally_without_website_or_medium_assignments(
         source.created_at = datetime(2026, 12, 4, 8, 0)
         source.updated_at = datetime(2026, 12, 4, 8, 0)
         repo.get.return_value = source
-        repo.assignments.return_value = ({99: [11, 12]}, {99: [21]})
+        repo.assignments.return_value = ({99: [11, 12]}, {99: medium_ids})
 
     repo.save_assignments.side_effect = _save
 
@@ -347,6 +346,7 @@ def test_content_source_applies_globally_without_website_or_medium_assignments(
             source_type="rss_feed",
             source_url="https://example.com/global-feed.xml",
             usage_modes=["use_reference"],
+            medium_ids=[21],
         )
     )
     assert created.id == 99
@@ -354,4 +354,8 @@ def test_content_source_applies_globally_without_website_or_medium_assignments(
     assert created.medium_ids == [21]
     assert service.resolve_refresh_website(None) == 11
     repo.save_assignments.assert_called_once()
-    assert repo.save_assignments.call_args.args[1:] == ([], [])
+    assert repo.save_assignments.call_args.args[1:] == ([], [21])
+
+    updated = service.update_source(99, SourceUpdate(medium_ids=[22]))
+    assert updated.medium_ids == [22]
+    assert repo.save_assignments.call_args.args[1:] == ([11, 12], [22])

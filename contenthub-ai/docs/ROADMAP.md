@@ -95,6 +95,24 @@ separately from individual integration readiness.
 - Public source retrieval, sports schedule verification, and new disabled
   Automation rules. Phase 5 dependencies remain deferred.
 
+## Phase 6.2 — Backlink Indexing Manager *(Implemented — Ready for Review)*
+
+- Unified **Backlink Bank** (`backlink_records`) synchronizing published WordPress,
+  WordPress.com, Blogger, Telegraph, Facebook, Twitter/X, and manual medium URLs with
+  Tier 1 / Tier 2 / Tier 3 support and profile-permalink rejection.
+- Sidebar **Backlink Indexing** page (`/backlink-indexing`) with single **Run Indexing**
+  action, live job progress, 8 summary metrics, 6 filters, 13-column paginated table,
+  and full inspection/history modal (no manual URL checkboxes).
+- Centralized **Settings → Indexing Integrations** supporting multi-host IndexNow
+  (key generation, `.txt` download, live ownership verification, strict host-scoped batch
+  submission), multi-property Google Search Console (Website credential reuse, Service
+  Account JSON, OAuth refresh tokens, URL Inspection API, Sitemaps API, Search Console
+  deep-links, and manual Request Indexing tracking), and General Indexing Settings.
+- Background CLI worker (`run-backlink-indexing-job`), Resource Guardian pressure
+  deferrals, and 5 default-disabled Automation Engine handlers (`backlink_detect`,
+  `backlink_verify`, `backlink_indexnow`, `backlink_google_inspect`,
+  `backlink_index_recheck`) with zero Gemini/LocalAI calls. See [Backlink Indexing](BACKLINK_INDEXING.md).
+
 ## Phase 7 — QA, Security and Deployment
 - Expanded automated, security, SSRF, and resource-pressure test suites
 - Production `deploy/` configs (`nginx.conf`, `supervisor.conf`, `ecosystem.config.cjs`)

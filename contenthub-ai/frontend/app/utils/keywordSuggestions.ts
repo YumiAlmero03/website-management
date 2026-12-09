@@ -1,4 +1,7 @@
-import type { ContentKeywordMapping } from '~/types/api'
+import type {
+  ContentKeywordMapping,
+  SecondaryKeywordCannibalizationMatch,
+} from '~/types/api'
 
 export interface GameSuggestionWebsiteContext {
   name?: string | null
@@ -600,5 +603,67 @@ export function resolveInitialKeywordSuggestion(options: {
     secondaryKeywords,
     anchorTextVariations,
     shouldSyncAnchors,
+  }
+}
+
+export interface SecondaryKeywordCannibalizationSummary {
+  hasConflict: boolean
+  severity: 'high' | 'medium' | null
+  tagLabel: string
+  tooltip: string
+  matches: SecondaryKeywordCannibalizationMatch[]
+}
+
+export function normalizeKeywordKey(value: string | null | undefined): string {
+  if (!value) {
+    return ''
+  }
+  return value.replace(/\s+/g, ' ').trim().toLowerCase().slice(0, 255)
+}
+
+export function getSecondaryKeywordCannibalization(
+  keyword: string,
+  warnings: SecondaryKeywordCannibalizationMatch[] | null | undefined,
+): SecondaryKeywordCannibalizationMatch[] {
+  const norm = normalizeKeywordKey(keyword)
+  if (!norm || !warnings?.length) {
+    return []
+  }
+  return warnings.filter(
+    (match) => normalizeKeywordKey(match.secondary_keyword) === norm,
+  )
+}
+
+export function getSecondaryKeywordCannibalizationSummary(
+  keyword: string,
+  warnings: SecondaryKeywordCannibalizationMatch[] | null | undefined,
+): SecondaryKeywordCannibalizationSummary {
+  const matches = getSecondaryKeywordCannibalization(keyword, warnings)
+  if (!matches.length) {
+    return {
+      hasConflict: false,
+      severity: null,
+      tagLabel: '',
+      tooltip: '',
+      matches: [],
+    }
+  }
+  const hasHigh = matches.some((match) => match.severity === 'high')
+  const severity: 'high' | 'medium' = hasHigh ? 'high' : 'medium'
+  const tagLabel = hasHigh ? 'Cannibalization' : 'Possible cannibalization'
+  const details = matches
+    .slice(0, 3)
+    .map((match) => {
+      const targetKind = match.matched_field === 'focus' ? 'focus' : 'secondary'
+      return `${match.title} (${targetKind}: "${match.matched_keyword}", ${match.similarity_score}%)`
+    })
+    .join('; ')
+  const extra = matches.length > 3 ? ` +${matches.length - 3} more` : ''
+  return {
+    hasConflict: true,
+    severity,
+    tagLabel,
+    tooltip: `${tagLabel}: overlaps with ${details}${extra}`,
+    matches,
   }
 }

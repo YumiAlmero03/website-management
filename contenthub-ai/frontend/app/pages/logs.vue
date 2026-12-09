@@ -23,6 +23,13 @@ let backgroundPoll: ReturnType<typeof setInterval> | null = null
 
 const categoryItems = [
   { label: 'All Categories', value: 'all' },
+  { label: 'Indexing', value: 'indexing' },
+  { label: 'Content', value: 'content' },
+  { label: 'AI', value: 'ai' },
+  { label: 'Publishing', value: 'publishing' },
+  { label: 'Editorial', value: 'editorial' },
+  { label: 'Automation', value: 'automation' },
+  { label: 'Website', value: 'website' },
   { label: 'Authentication', value: 'auth' },
   { label: 'Settings', value: 'settings' },
   { label: 'System', value: 'system' },

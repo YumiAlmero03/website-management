@@ -1,6 +1,14 @@
 import { Editor } from '@tiptap/vue-3'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { articleEditorExtensions, hasArticleBody, hydrateArticleEditor, serializeArticleBody } from '~/utils/articleEditor'
+import {
+  analyzeArticleStructure,
+  articleEditorExtensions,
+  hasArticleBody,
+  hydrateArticleEditor,
+  isSafeHttpUrl,
+  serializeArticleBody,
+} from '~/utils/articleEditor'
+import { BannedWordHighlights, highlightBannedWords } from '~/utils/bannedWordHighlights'
 
 let editor: Editor | undefined
 
@@ -30,5 +38,99 @@ describe('Article editor persistence', () => {
     expect(serializeArticleBody(editor)).toContain('href="https://example.test/guide"')
     expect(serializeArticleBody(editor)).toContain('src="https://example.test/guide.png"')
     expect(serializeArticleBody(editor)).toContain('alt="Guide image"')
+  })
+
+  it('highlights reported prose across formatting without saving highlight marks', () => {
+    const update = vi.fn()
+    editor = new Editor({ extensions: [...articleEditorExtensions, BannedWordHighlights], onUpdate: update })
+    const body = '<p><code>High risk</code> <a href="https://example.test/high-risk">HIGH <strong>risk</strong></a>.</p>'
+      + '<h2>Analysis</h2><p>Riskier. risk_flag. riskFlag. https://example.test/risk. A risk.</p>'
+    hydrateArticleEditor(editor, { body_html: body, body_markdown: '' })
+
+    highlightBannedWords(editor, [
+      { phrase: 'high risk', section: 'Introduction', count: 1 },
+      { phrase: 'risk', section: 'Body (Analysis)', count: 1 },
+    ])
+
+    const view = editor.view.dom
+    const linkedHighlights = view.querySelectorAll('a [data-banned-word="high risk"]')
+    expect(Array.from(linkedHighlights, item => item.textContent).join('')).toBe('HIGH risk')
+    expect(view.querySelector('code [data-banned-word]')).toBeNull()
+    expect(Array.from(view.querySelectorAll('[data-banned-word="risk"]'), item => item.textContent)).toEqual(['risk'])
+    expect(serializeArticleBody(editor)).not.toContain('data-banned-word')
+    expect(update).not.toHaveBeenCalled()
+
+    highlightBannedWords(editor, [])
+    expect(view.querySelector('[data-banned-word]')).toBeNull()
+  })
+
+  it('highlights nested FAQ paragraphs in their reported ending section', () => {
+    editor = new Editor({ extensions: [...articleEditorExtensions, BannedWordHighlights] })
+    hydrateArticleEditor(editor, {
+      body_html: '<h2>FAQs</h2><h3>What is allowed?</h3><p>A risky claim.</p>'
+        + '<h2>Other notes</h2><p>A risky claim.</p>',
+      body_markdown: '',
+    })
+
+    highlightBannedWords(editor, [{ phrase: 'risky claim', section: 'Ending (FAQs)', count: 1 }])
+
+    const matches = editor.view.dom.querySelectorAll('[data-banned-word="risky claim"]')
+    expect(matches).toHaveLength(1)
+    expect(matches[0]?.closest('p')?.previousElementSibling?.textContent).toBe('What is allowed?')
+  })
+
+  it('keeps editor offsets for normalized prose and skips technical identifiers', () => {
+    editor = new Editor({ extensions: [...articleEditorExtensions, BannedWordHighlights] })
+    hydrateArticleEditor(editor, {
+      body_html: '<p>BigPromise. BigPromise::label. Risk::label. Risk. Un goût&nbsp;rare.</p>',
+      body_markdown: '',
+    })
+
+    highlightBannedWords(editor, [
+      { phrase: 'bigpromise', section: 'Introduction', count: 1 },
+      { phrase: 'risk', section: 'Introduction', count: 1 },
+      { phrase: 'goût rare', section: 'Introduction', count: 1 },
+    ])
+
+    const highlights = Array.from(editor.view.dom.querySelectorAll('[data-banned-word]'))
+    expect(highlights.map(item => item.textContent)).toEqual(['BigPromise', 'Risk', 'goût\u00a0rare'])
+  })
+
+  it('analyzes headings, word count, and internal vs external links in WYSIWYG HTML', () => {
+    const html = [
+      '<h1>Main Guide</h1>',
+      '<p>Explore <a href="https://bygame.ph/">ByGame Home</a> and <a href="https://www.bygame.ph/slots">Slots</a>.</p>',
+      '<h2>Key Features</h2>',
+      '<h3>Mobile Play</h3>',
+      '<p>Read external docs on <a href="https://example.org/docs">Example Docs</a>.</p>',
+    ].join('')
+
+    const stats = analyzeArticleStructure(html, 'bygame.ph')
+    expect(stats.headingCount).toBe(3)
+    expect(stats.headings).toEqual([
+      { level: 1, text: 'Main Guide' },
+      { level: 2, text: 'Key Features' },
+      { level: 3, text: 'Mobile Play' },
+    ])
+    expect(stats.linkCount).toBe(3)
+    expect(stats.internalLinkCount).toBe(2)
+    expect(stats.wordCount).toBeGreaterThan(10)
+    expect(isSafeHttpUrl('https://bygame.ph/slots')).toBe(true)
+    expect(isSafeHttpUrl('javascript:alert(1)')).toBe(false)
+  })
+
+  it('supports H1-H4 headings, ordered lists, blockquotes, and internal link insertion', () => {
+    editor = new Editor({ extensions: articleEditorExtensions })
+    editor.chain().focus().insertContent('Section Heading').toggleHeading({ level: 2 }).run()
+    editor.chain().focus().enter().insertContent({
+      type: 'text',
+      text: 'ByGame Homepage',
+      marks: [{ type: 'link', attrs: { href: 'https://bygame.ph/' } }],
+    }).run()
+
+    const html = serializeArticleBody(editor)
+    expect(html).toContain('<h2>Section Heading</h2>')
+    expect(html).toContain('href="https://bygame.ph/"')
+    expect(html).toContain('ByGame Homepage')
   })
 })

@@ -4,8 +4,10 @@ from datetime import datetime, timedelta
 from typing import Any, Protocol
 
 from sqlalchemy import func, or_, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.core.exceptions import ConflictError
 from app.models.ai_generation_job import AiGenerationJob
 from app.models.ai_generation_log import AiGenerationLog
 from app.models.ai_provider import AiProvider
@@ -26,6 +28,7 @@ class AiRepositoryProtocol(Protocol):
     def get_default_provider(self) -> AiProvider | None: ...
     def create_provider(self, data: dict[str, Any]) -> AiProvider: ...
     def update_provider(self, provider_id: int, data: dict[str, Any]) -> AiProvider | None: ...
+    def delete_provider(self, provider_id: int) -> bool: ...
     def clear_default_providers(self, *, except_id: int | None = None) -> None: ...
 
     # Knowledge profiles
@@ -72,6 +75,7 @@ class AiRepositoryProtocol(Protocol):
         user_id: int | None,
         change_note: str | None = None,
     ) -> PromptTemplate | None: ...
+    def delete_prompt(self, prompt_id: int) -> bool: ...
     def list_prompt_revisions(self, prompt_id: int) -> list[PromptTemplateRevision]: ...
 
     # Cache
@@ -97,7 +101,7 @@ class AiRepositoryProtocol(Protocol):
     def create_job(self, data: dict[str, Any]) -> AiGenerationJob: ...
     def get_job_by_id(self, job_id: int, *, for_update: bool = False) -> AiGenerationJob | None: ...
     def get_latest_article_job(
-        self, website_id: int, article_id: int
+        self, website_id: int, article_id: int, *, for_update: bool = False
     ) -> AiGenerationJob | None: ...
     def rollback(self) -> None: ...
     def get_job_by_idempotency_key(self, idempotency_key: str) -> AiGenerationJob | None: ...
@@ -189,6 +193,26 @@ class SQLAlchemyAiRepository:
             stmt = stmt.where(AiProvider.id != except_id)
         self.db.execute(stmt)
         self.db.commit()
+
+    def delete_provider(self, provider_id: int) -> bool:
+        row = self.db.get(AiProvider, provider_id)
+        if row is None:
+            return False
+        try:
+            self.db.execute(
+                update(AiGenerationLog)
+                .where(AiGenerationLog.ai_provider_id == provider_id)
+                .values(ai_provider_id=None)
+            )
+            self.db.delete(row)
+            self.db.commit()
+        except IntegrityError as exc:
+            self.db.rollback()
+            raise ConflictError(
+                "Cannot remove this AI configuration while historical AI logs still reference "
+                "it under an older database schema. Run `alembic upgrade head` and try again."
+            ) from exc
+        return True
 
     # --------------------------------------------------------------------------
     # Website Knowledge Profiles
@@ -434,6 +458,14 @@ class SQLAlchemyAiRepository:
         self.db.refresh(row)
         return row
 
+    def delete_prompt(self, prompt_id: int) -> bool:
+        row = self.db.get(PromptTemplate, prompt_id)
+        if row is None:
+            return False
+        self.db.delete(row)
+        self.db.commit()
+        return True
+
     def list_prompt_revisions(self, prompt_id: int) -> list[PromptTemplateRevision]:
         stmt = (
             select(PromptTemplateRevision)
@@ -549,7 +581,9 @@ class SQLAlchemyAiRepository:
             )
         return self.db.get(AiGenerationJob, job_id)
 
-    def get_latest_article_job(self, website_id: int, article_id: int) -> AiGenerationJob | None:
+    def get_latest_article_job(
+        self, website_id: int, article_id: int, *, for_update: bool = False,
+    ) -> AiGenerationJob | None:
         stmt = (
             select(AiGenerationJob)
             .where(
@@ -560,6 +594,8 @@ class SQLAlchemyAiRepository:
             .order_by(AiGenerationJob.id.desc())
             .limit(1)
         )
+        if for_update:
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
         return self.db.execute(stmt).scalar_one_or_none()
 
     def rollback(self) -> None:
@@ -658,7 +694,12 @@ class SQLAlchemyAiRepository:
         )
         stale = list(self.db.execute(stmt).scalars().all())
         for job in stale:
-            if job.attempt_count < job.max_attempts:
+            summary = job.result_summary_json or {}
+            article_request_started = (
+                job.job_type == "article_generation"
+                and (summary.get("gemini_requests") or summary.get("correction_request_started"))
+            )
+            if article_request_started or job.attempt_count < job.max_attempts:
                 job.status = "deferred"
                 job.defer_reason = (
                     f"Recovered stale job after {stale_minutes}m worker heartbeat timeout."

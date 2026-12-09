@@ -5,7 +5,7 @@ from pathlib import Path
 from urllib.parse import quote_plus
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import Field, field_validator
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -132,6 +132,8 @@ class Settings(BaseSettings):
     indexing_daily_schedule_enabled: bool = True
     indexing_daily_run_hour: int = Field(default=11, ge=0, le=23)
     indexing_daily_run_minute: int = Field(default=0, ge=0, le=59)
+    two_index_enabled: bool = False
+    two_index_api_token: SecretStr = SecretStr("")
 
     # Phase 6 — managed automation
     automation_managed_schedules: bool = True

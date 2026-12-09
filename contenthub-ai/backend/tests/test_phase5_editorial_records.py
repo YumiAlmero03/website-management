@@ -5,7 +5,9 @@ from typing import Any
 import pytest
 
 from app.core.dependencies import get_editorial_service
-from app.core.exceptions import ConflictError
+from app.core.exceptions import ConflictError, ValidationAppError
+from app.services.ai.banned_word_matching import BannedWordMatcher
+from app.services.editorial import editorial_service
 from app.services.editorial.editorial_service import EditorialService
 
 
@@ -143,3 +145,35 @@ def test_article_editor_save_and_reopen_preserves_document_and_metadata(
     assert "## Updated section" in article["body_markdown"]
     assert "[Read the guide](https://example.test/guide)" in article["body_markdown"]
     assert "![Guide image](https://example.test/guide.png)" in article["body_markdown"]
+
+
+def test_article_manual_edit_rechecks_banned_words_and_allows_approval(monkeypatch) -> None:
+    repo = _EditorialRepo()
+    service = _service(repo)
+    matcher = BannedWordMatcher(["limited offer"])
+    monkeypatch.setattr(editorial_service, "banned_words_for_repository", lambda _repo: matcher)
+    draft = {
+        "title": "A test article",
+        "body_html": (
+            '<h2>Conclusion</h2><p>A <strong>limited</strong> offer appears here.</p>'
+            '<p><a href="https://example.test/limited-offer">Reference link</a></p>'
+        ),
+        "status": "draft",
+    }
+
+    saved = service.save_article(7, 3, draft, user_id=11)
+
+    assert saved.status == "needs_review"
+    assert saved.banned_word_violations_json == [
+        {"phrase": "limited offer", "section": "Ending (Conclusion)", "count": 1},
+    ]
+    with pytest.raises(ValidationAppError, match="Banned wording"):
+        service.approve_article(7, 3, user_id=11)
+
+    draft["body_html"] = draft["body_html"].replace("<strong>limited</strong> offer", "new example")
+    draft["status"] = "needs_review"
+    saved = service.save_article(7, 3, draft, user_id=11)
+
+    assert saved.status == "draft"
+    assert saved.banned_word_violations_json == []
+    assert service.approve_article(7, 3, user_id=11).status == "approved"

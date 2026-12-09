@@ -161,6 +161,16 @@ export const SIDEBAR_MODULES: readonly NavModuleItem[] = [
     ],
   },
   {
+    id: 'backlink-indexing',
+    label: 'Backlink Indexing',
+    to: '/backlink-indexing',
+    icon: 'Link2',
+    phase: 6,
+    implemented: true,
+    section: 'publishing',
+    description: 'Search engine discovery, IndexNow batches, Search Console URL Inspection, and backlink verification.',
+  },
+  {
     id: 'ai-management',
     label: 'AI Management',
     to: '/ai-management',

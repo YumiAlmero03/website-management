@@ -33,6 +33,11 @@ export const automationLabels: Record<AutomationKind, string> = {
   medium_targets: 'Medium posting targets',
   medium_editorial_plan: 'Medium editorial planning',
   manual_task_creation: 'Manual task creation',
+  backlink_detect: 'New backlink detection',
+  backlink_verify: 'Backlink verification',
+  backlink_indexnow: 'IndexNow submission',
+  backlink_google_inspect: 'Backlink Google inspection',
+  backlink_index_recheck: 'Backlink index rechecks',
 }
 
 type StatusColor = 'neutral' | 'primary' | 'info' | 'success' | 'warning' | 'error'

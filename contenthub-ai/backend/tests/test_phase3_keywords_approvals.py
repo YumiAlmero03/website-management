@@ -29,6 +29,7 @@ from app.models.website_content import WebsiteContent
 from app.services.ai.generation_service import AiGenerationService
 from app.services.content.keyword_suggester import (
     detect_cannibalization_warnings,
+    detect_secondary_cannibalization_warnings,
     suggest_keywords_for_content,
 )
 from app.services.content_approval_service import ContentApprovalService
@@ -76,6 +77,163 @@ def test_game_keyword_overlap_distinguishes_related_titles() -> None:
         content_id=2, focus_keyphrase=phrases[1], sibling_records=pairs
     )
     assert any(w.content_id == 5 and w.severity == "high" for w in warnings)
+
+
+def test_secondary_keyword_cannibalization_detects_focus_and_secondary_overlaps() -> None:
+    pairs = [
+        (
+            ContentKeyword(
+                website_content_id=1,
+                focus_keyphrase="Online Slots Philippines",
+                secondary_keywords_json=[
+                    "Live Casino Guide",
+                    "slot bonus tips",
+                    "free spins promo",
+                    "pending overlap phrase",
+                    "completely unique term",
+                ],
+                approval_status="approved",
+            ),
+            WebsiteContent(
+                id=1,
+                content_type="page",
+                title="Slots Hub",
+                canonical_url="https://example.com/slots",
+                is_excluded=False,
+            ),
+        ),
+        (
+            ContentKeyword(
+                website_content_id=2,
+                focus_keyphrase="Live Casino Guide",
+                secondary_keywords_json=["dealer tables"],
+                approval_status="approved",
+            ),
+            WebsiteContent(
+                id=2,
+                content_type="page",
+                title="Live Casino",
+                canonical_url="https://example.com/live-casino",
+                is_excluded=False,
+            ),
+        ),
+        (
+            ContentKeyword(
+                website_content_id=3,
+                focus_keyphrase="VIP Rewards",
+                secondary_keywords_json=["Slot Bonus Tips", "free spins promo guide"],
+                approval_status="approved",
+            ),
+            WebsiteContent(
+                id=3,
+                content_type="blog_post",
+                title="Promotions",
+                canonical_url="https://example.com/promos",
+                is_excluded=False,
+            ),
+        ),
+        (
+            ContentKeyword(
+                website_content_id=4,
+                focus_keyphrase="completely unique term",
+                secondary_keywords_json=[],
+                approval_status="rejected",
+            ),
+            WebsiteContent(
+                id=4,
+                content_type="page",
+                title="Rejected Page",
+                canonical_url="https://example.com/rejected",
+                is_excluded=False,
+            ),
+        ),
+        (
+            ContentKeyword(
+                website_content_id=5,
+                focus_keyphrase="completely unique term",
+                secondary_keywords_json=[],
+                approval_status="approved",
+            ),
+            WebsiteContent(
+                id=5,
+                content_type="page",
+                title="Excluded Page",
+                canonical_url="https://example.com/excluded",
+                is_excluded=True,
+            ),
+        ),
+        (
+            ContentKeyword(
+                website_content_id=6,
+                focus_keyphrase="Online Slots Philippines",
+                secondary_keywords_json=["pending overlap phrase"],
+                approval_status="pending_review",
+            ),
+            WebsiteContent(
+                id=6,
+                content_type="page",
+                title="Pending Review Page",
+                canonical_url="https://example.com/pending",
+                is_excluded=False,
+            ),
+        ),
+        (
+            ContentKeyword(
+                website_content_id=7,
+                focus_keyphrase="pending overlap phrase",
+                secondary_keywords_json=["pending overlap phrase"],
+                approval_status="needs_rereview",
+            ),
+            WebsiteContent(
+                id=7,
+                content_type="page",
+                title="Needs Re-review Page",
+                canonical_url="https://example.com/rereview",
+                is_excluded=False,
+            ),
+        ),
+    ]
+
+    # Focus cannibalization ignores waiting-to-approve siblings (pending_review / needs_rereview)
+    focus_warnings = detect_cannibalization_warnings(
+        content_id=1,
+        focus_keyphrase="Online Slots Philippines",
+        sibling_records=pairs,
+    )
+    assert focus_warnings == []
+
+    warnings = detect_secondary_cannibalization_warnings(
+        content_id=1,
+        secondary_keywords=[
+            "Live Casino Guide",
+            "slot bonus tips",
+            "free spins promo",
+            "pending overlap phrase",
+            "completely unique term",
+        ],
+        sibling_records=pairs,
+    )
+
+    by_kw = {w.secondary_keyword: w for w in warnings}
+    assert "Live Casino Guide" in by_kw
+    assert by_kw["Live Casino Guide"].content_id == 2
+    assert by_kw["Live Casino Guide"].severity == "high"
+    assert by_kw["Live Casino Guide"].matched_field == "focus"
+    assert by_kw["Live Casino Guide"].matched_keyword == "Live Casino Guide"
+
+    assert "slot bonus tips" in by_kw
+    assert by_kw["slot bonus tips"].content_id == 3
+    assert by_kw["slot bonus tips"].severity == "high"
+    assert by_kw["slot bonus tips"].matched_field == "secondary"
+    assert by_kw["slot bonus tips"].matched_keyword == "Slot Bonus Tips"
+
+    assert "free spins promo" in by_kw
+    assert by_kw["free spins promo"].content_id == 3
+    assert by_kw["free spins promo"].severity == "medium"
+    assert by_kw["free spins promo"].matched_field == "secondary"
+
+    assert "pending overlap phrase" not in by_kw
+    assert "completely unique term" not in by_kw
 
 
 def _create_website(client: TestClient, csrf: str, *, name: str, domain: str) -> dict[str, Any]:
@@ -650,7 +808,85 @@ def test_full_approval_workflow_inline_editing_preservation_and_ai_gating(
         "secondary_keywords",
         "anchor_text_variations",
         "approval_status",
+        "secondary_cannibalization_warnings",
     }.issubset(first_entry.keys())
+
+    # 8. Waiting-to-approve content is excluded from overlap warnings; approved content is shown.
+    waiting_c = content_repo.create(
+        {
+            "website_id": site["id"],
+            "content_type": "page",
+            "classification_method": "path",
+            "title": "Waiting To Approve Page",
+            "url": f"https://{site['domain']}/waiting-approval",
+            "canonical_url": f"https://{site['domain']}/waiting-approval",
+            "url_hash": "w" * 64,
+            "markdown_content": "# Waiting To Approve Page",
+            "optimized_context": "Title: Waiting To Approve Page",
+            "keywords": ["waiting"],
+            "discovery_sources": ["manual"],
+            "content_hash": "hash-w",
+            "word_count": 4,
+            "extraction_status": "extracted",
+            "status": "extracted",
+        }
+    )
+    waiting_save = client.patch(
+        f"/api/v1/content-approvals/{waiting_c.id}/keywords",
+        headers={"X-CSRF-Token": csrf},
+        json={
+            "focus_keyphrase": "Unique Homepage Phrase",
+            "secondary_keywords": ["Fresh Secondary Term"],
+            "anchor_text_variations": ["Unique Homepage Phrase"],
+            "image_alt_suggestions": [],
+        },
+    )
+    assert waiting_save.status_code == 200, waiting_save.text
+    assert waiting_save.json()["status"] == "pending_review"
+
+    sec_overlap = client.patch(
+        f"/api/v1/content-approvals/{home_item['content_id']}/keywords",
+        headers={"X-CSRF-Token": csrf},
+        json={
+            "focus_keyphrase": "Unique Homepage Phrase",
+            "secondary_keywords": ["Fixed vs Dynamic Betting Odds", "Fresh Secondary Term"],
+            "anchor_text_variations": ["Unique Homepage Phrase"],
+            "image_alt_suggestions": [],
+        },
+    )
+    assert sec_overlap.status_code == 200, sec_overlap.text
+    sec_data = sec_overlap.json()
+    # Must NOT flag waiting_c (pending_review) for either focus or secondary overlap!
+    assert sec_data["cannibalization_warnings"] == []
+    sec_warns = sec_data["secondary_cannibalization_warnings"]
+    assert all(w["content_id"] != waiting_c.id for w in sec_warns)
+    assert any(
+        w["secondary_keyword"] == "Fixed vs Dynamic Betting Odds"
+        and w["severity"] == "high"
+        and w["matched_field"] == "focus"
+        for w in sec_warns
+    )
+    assert all(w["secondary_keyword"] != "Fresh Secondary Term" for w in sec_warns)
+
+    content_detail_res = client.get(f"/api/v1/contents/{home_item['content_id']}")
+    assert content_detail_res.status_code == 200
+    assert any(
+        w["secondary_keyword"] == "Fixed vs Dynamic Betting Odds"
+        for w in content_detail_res.json()["keyword_mapping"]["secondary_cannibalization_warnings"]
+    )
+
+    kmap_sec_res = client.get(
+        "/api/v1/content-approvals/keyword-map",
+        params={"website_id": site["id"], "approved_only": False},
+    )
+    assert kmap_sec_res.status_code == 200
+    home_kmap = next(
+        row for row in kmap_sec_res.json()["items"] if row["content_id"] == home_item["content_id"]
+    )
+    assert any(
+        w["secondary_keyword"] == "Fixed vs Dynamic Betting Odds"
+        for w in home_kmap["secondary_cannibalization_warnings"]
+    )
 
 
 def test_historical_baseline_approval_never_triggers_auto_generation_and_bulk_approve(

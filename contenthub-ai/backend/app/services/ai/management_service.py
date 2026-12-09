@@ -33,7 +33,7 @@ from app.schemas.ai import (
     CacheInvalidateRequest,
     CacheStatsResponse,
 )
-from app.schemas.common import PaginationMeta
+from app.schemas.common import MessageResponse, PaginationMeta
 from app.services.ai.exceptions import AiProviderNotConfiguredError
 from app.services.ai.localai import LocalAiProvider
 from app.services.ai.model_registry import normalize_model_name, sort_models_free_first
@@ -292,6 +292,51 @@ class AiManagementService:
         )
         return self._to_provider_response(updated)
 
+    def delete_provider(
+        self,
+        provider_id: int,
+        *,
+        user_id: int | None,
+        ip_address: str | None,
+    ) -> MessageResponse:
+        existing = self.ai_repo.get_provider_by_id(provider_id)
+        if existing is None:
+            raise NotFoundError(f"AI configuration #{provider_id} not found.")
+        removed_name = existing.name
+        removed_type = existing.provider_type
+        removed_model = existing.selected_model
+        was_default = bool(existing.is_default)
+
+        deleted = self.ai_repo.delete_provider(provider_id)
+        if not deleted:
+            raise NotFoundError(f"AI configuration #{provider_id} not found.")
+
+        promoted_default_id: int | None = None
+        if was_default:
+            remaining = self.ai_repo.list_providers()
+            if not any(item.is_default for item in remaining):
+                next_default = next((item for item in remaining if item.is_active), None)
+                if next_default is not None:
+                    self.ai_repo.update_provider(next_default.id, {"is_default": True})
+                    promoted_default_id = next_default.id
+
+        self.activity_repo.create(
+            user_id=user_id,
+            actor_type="admin",
+            category="ai",
+            action="ai_provider.deleted",
+            level="warning",
+            message=f"Removed AI configuration '{removed_name}' ({removed_type}).",
+            metadata={
+                "provider_id": provider_id,
+                "provider_type": removed_type,
+                "model": removed_model,
+                "promoted_default_provider_id": promoted_default_id,
+            },
+            ip_address=ip_address,
+        )
+        return MessageResponse(message=f"Removed AI configuration '{removed_name}'.")
+
     def test_provider(
         self,
         provider_id: int,
@@ -464,7 +509,11 @@ class AiManagementService:
     # Logs, Usage, CSV Export & Cache Management
     # --------------------------------------------------------------------------
     def _to_log_response(self, row: AiGenerationLog) -> AiGenerationLogResponse:
-        provider = self.ai_repo.get_provider_by_id(row.ai_provider_id)
+        provider = (
+            self.ai_repo.get_provider_by_id(row.ai_provider_id)
+            if row.ai_provider_id is not None
+            else None
+        )
         site = self.website_repo.get_by_id(row.website_id) if row.website_id else None
         return AiGenerationLogResponse(
             id=row.id,
@@ -587,7 +636,12 @@ class AiManagementService:
                 [
                     item.id,
                     item.created_at.isoformat(),
-                    item.provider_name or item.ai_provider_id,
+                    item.provider_name
+                    or (
+                        str(item.ai_provider_id)
+                        if item.ai_provider_id is not None
+                        else "Removed Provider"
+                    ),
                     item.website_name or "",
                     item.task_type,
                     item.model_name,

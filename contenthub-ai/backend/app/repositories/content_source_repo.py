@@ -51,22 +51,19 @@ class SQLAlchemyContentSourceRepository:
             )
         )
 
-    def active_medium_ids(self) -> list[int]:
-        return list(
-            self.db.scalars(
-                select(Medium.id)
-                .where(Medium.is_archived.is_(False), Medium.is_active.is_(True))
-                .order_by(Medium.id)
-            )
-        )
-
     def assignments(
         self, source_ids: list[int]
     ) -> tuple[dict[int, list[int]], dict[int, list[int]]]:
         site_ids = self.active_website_ids()
-        medium_ids = self.active_medium_ids()
         websites = {source_id: list(site_ids) for source_id in source_ids}
-        mediums = {source_id: list(medium_ids) for source_id in source_ids}
+        mediums = {source_id: [] for source_id in source_ids}
+        if source_ids:
+            for source_id, medium_id in self.db.execute(
+                select(ContentSourceMedium.source_id, ContentSourceMedium.medium_id)
+                .where(ContentSourceMedium.source_id.in_(source_ids))
+                .order_by(ContentSourceMedium.source_id, ContentSourceMedium.medium_id)
+            ).tuples():
+                mediums[source_id].append(medium_id)
         return websites, mediums
 
     def website_ids_exist(self, website_ids: list[int]) -> bool:
@@ -89,6 +86,11 @@ class SQLAlchemyContentSourceRepository:
         for model in (ContentSourceWebsite, ContentSourceMedium):
             for row in self.db.scalars(select(model).where(model.source_id == source.id)):
                 self.db.delete(row)
+        self.db.flush()
+        self.db.add_all(
+            ContentSourceMedium(source_id=source.id, medium_id=medium_id)
+            for medium_id in medium_ids
+        )
 
     def assigned(self, source_id: int, website_id: int, *, lock: bool = False) -> bool:
         site_status = self.db.scalar(select(Website.status).where(Website.id == website_id))

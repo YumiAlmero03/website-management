@@ -1,4 +1,4 @@
-import type { Medium, MediumCategory, MediumLimits, MediumPostingLimitInput, MediumPostType, PostingFrequency, PostingPeriodUnit } from '~/types/mediums'
+import type { Medium, MediumCategory, MediumLimits, MediumPostingLimitInput, MediumPostType, MediumPublishedItem, PostingFrequency, PostingPeriodUnit, PublishedSourceKind } from '~/types/mediums'
 
 export const mediumCategories: Record<MediumCategory, string> = {
   editorial: 'Editorial',
@@ -9,6 +9,28 @@ export const mediumCategories: Record<MediumCategory, string> = {
 export const mediumPostTypes: Record<MediumPostType, string> = {
   backlink_post: 'Backlink post',
   random_post: 'Random post',
+}
+
+export const publishedSourceKindLabels: Record<PublishedSourceKind, string> = {
+  article: 'Article',
+  social_post: 'Social post',
+  manual_task: 'Manual post',
+}
+
+export function formatPublishedVerification(
+  item: Pick<MediumPublishedItem, 'api_verified' | 'administrator_reported'>,
+): { label: string; color: 'success' | 'neutral' } {
+  if (item.api_verified) return { label: 'API verified', color: 'success' }
+  if (item.administrator_reported) return { label: 'Admin reported', color: 'neutral' }
+  return { label: 'Published', color: 'neutral' }
+}
+
+export function formatPublishedWebsiteLabel(
+  item: Pick<MediumPublishedItem, 'post_type' | 'website_name' | 'website_id'>,
+): string {
+  if (item.post_type === 'random_post') return 'Random'
+  if (item.website_name) return item.website_name
+  return item.website_id ? `Website #${item.website_id}` : '—'
 }
 
 export const postingPeriodOptions: ReadonlyArray<{ value: PostingPeriodUnit; label: string }> = [

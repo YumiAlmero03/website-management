@@ -140,3 +140,68 @@ def test_daily_slot_can_use_remaining_time_on_start_day() -> None:
         )
         is None
     )
+
+
+def test_publication_slot_falls_back_to_finer_intervals_when_45m_grid_is_occupied() -> None:
+    day = datetime(2026, 12, 8, tzinfo=MANILA)
+    start = datetime(2026, 12, 8, 0, 0)
+    end = datetime(2026, 12, 8, 15, 59, 59)  # Full Manila day 08:00..23:59:59
+    # Occupy every 45-minute slot from 22:00 Manila (14:00 UTC) until midnight
+    occupied = {
+        datetime(2026, 12, 8, 14, 0),
+        datetime(2026, 12, 8, 14, 45),
+        datetime(2026, 12, 8, 15, 30),
+    }
+    fallback = publication_slot(day, 0, start, end, ["22:00"], occupied=occupied)
+    assert fallback is not None
+    assert fallback not in occupied
+    # 15-minute fallback from 14:00 UTC selects 14:15 UTC (22:15 Manila)
+    assert fallback == datetime(2026, 12, 8, 14, 15)
+
+
+def test_editorial_max_one_per_day_separates_backlink_and_random_across_days() -> None:
+    start, end = datetime(2026, 12, 6, 16), datetime(2026, 12, 13, 15, 59)
+    backlink_slots = cadence_slots(
+        2,
+        "weekly",
+        start,
+        end,
+        [],
+        "backlink_post",
+        max_per_day=1,
+        respect_all_post_types_per_day=True,
+    )
+    assert len(backlink_slots) == 2
+    assert all(offset == 0 for _, offset in backlink_slots)
+
+    existing = [
+        ("backlink_post", "planned", publication_slot(day, offset, start, end), offset)
+        for day, offset in backlink_slots
+    ]
+    random_slots = cadence_slots(
+        3,
+        "weekly",
+        start,
+        end,
+        existing,
+        "random_post",
+        max_per_day=1,
+        respect_all_post_types_per_day=True,
+    )
+    assert len(random_slots) == 3
+    assert all(offset == 0 for _, offset in random_slots)
+    combined_days = {day.date() for day, _ in backlink_slots + random_slots}
+    assert len(combined_days) == 5
+
+    # Even a daily 3/day editorial medium caps at 1 post per Manila day.
+    daily_slots = cadence_slots(
+        3,
+        "daily",
+        datetime(2026, 12, 7, 16),
+        datetime(2026, 12, 9, 15, 59),
+        [("backlink_post", "planned", datetime(2026, 12, 8, 1), 0)],
+        "random_post",
+        max_per_day=1,
+        respect_all_post_types_per_day=True,
+    )
+    assert daily_slots == [(datetime(2026, 12, 9, tzinfo=MANILA), 0)]

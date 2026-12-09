@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 from app.config import Settings
 from app.core.dependencies import get_db_session
 from app.core.security import decrypt_secret
+from app.services.settings_service import TWOINDEX_PROJECT_ID_KEY
 
 
 def test_settings_require_auth_and_csrf_and_encrypt_secrets(
@@ -129,4 +130,34 @@ def test_activity_logs_pagination_filtering_and_redaction(
         "AI content generation",
         "Social publishing",
         "Google indexing",
+        "Website Google submission schedule",
     }
+
+
+def test_twoindex_project_setting_can_be_set_and_cleared(
+    auth_client: tuple[TestClient, str], memory_repos: dict[str, Any],
+) -> None:
+    authed, csrf = auth_client
+    headers = {"X-CSRF-Token": csrf}
+
+    for invalid in (False, 0, -1, "123", 1 << 53):
+        response = authed.put(
+            "/api/v1/settings", headers=headers,
+            json={"items": [{"key": TWOINDEX_PROJECT_ID_KEY, "value": invalid}]},
+        )
+        assert response.status_code == 422
+
+    for value in (123, None):
+        response = authed.put(
+            "/api/v1/settings", headers=headers,
+            json={"items": [{"key": TWOINDEX_PROJECT_ID_KEY, "value": value}]},
+        )
+        assert response.status_code == 200
+        item = next(
+            row for row in response.json()["items"]
+            if row["key"] == TWOINDEX_PROJECT_ID_KEY
+        )
+        assert item["value"] == value
+        assert item["has_value"] is (value is not None)
+        stored = memory_repos["settings"].get_by_key(TWOINDEX_PROJECT_ID_KEY)
+        assert stored.value_json == value

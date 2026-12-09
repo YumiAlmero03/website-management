@@ -24,6 +24,11 @@ export type AutomationKind =
   | 'medium_targets'
   | 'medium_editorial_plan'
   | 'manual_task_creation'
+  | 'backlink_detect'
+  | 'backlink_verify'
+  | 'backlink_indexnow'
+  | 'backlink_google_inspect'
+  | 'backlink_index_recheck'
 
 export type AutomationFrequency = 'hourly' | 'daily' | 'weekly' | 'monthly' | 'interval' | 'specific_days'
 

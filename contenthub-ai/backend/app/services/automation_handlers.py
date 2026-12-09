@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from app.config import Settings
 from app.core.exceptions import ConflictError, ValidationAppError
 from app.models.ai_provider import AiProvider
+from app.models.backlink_indexing import IndexingProviderConfiguration
 from app.models.base import ensure_utc, utc_now_naive
 from app.models.website import Website
 from app.models.website_content import WebsiteContent
@@ -23,9 +24,14 @@ from app.repositories.media_repo import SQLAlchemyMediaRepository
 from app.repositories.social_profile_repo import SQLAlchemySocialProfileRepository
 from app.repositories.website_repo import SQLAlchemyWebsiteRepository
 from app.schemas.ai import GenerateSocialRequest
+from app.schemas.backlink_indexing import RunBacklinkIndexingRequest
 from app.schemas.keyword_approval import AiKeywordRefineRequest
 from app.schemas.medium import ManualTaskCreate, MediumResponse
 from app.services.ai.exceptions import AiProviderNotConfiguredError
+from app.services.backlink_indexing.backlink_bank_sync import (
+    sync_backlink_bank_from_publications,
+)
+from app.services.backlink_indexing.service import BacklinkIndexingManagerService
 from app.services.content.keyword_suggester import suggest_keywords_for_content
 from app.services.content_approval_service import ContentApprovalService
 from app.services.content_source import ContentSourceService
@@ -160,10 +166,37 @@ HANDLER_CATALOG = {
         "Manual posting task creation",
         "Prepare source links and posting instructions for Manual accounts.",
     ),
+    "backlink_detect": HandlerDefinition(
+        "New backlink detection",
+        "Synchronize new published backlinks into Website Backlink Bank.",
+    ),
+    "backlink_verify": HandlerDefinition(
+        "Backlink accessibility verification",
+        "Inspect HTTP accessibility, robots directives, and backlink presence.",
+    ),
+    "backlink_indexnow": HandlerDefinition(
+        "Eligible IndexNow submission",
+        "Submit new or materially updated verified-host URLs to IndexNow.",
+    ),
+    "backlink_google_inspect": HandlerDefinition(
+        "Google index inspection",
+        "Inspect authorized backlinks via the Search Console URL Inspection API.",
+    ),
+    "backlink_index_recheck": HandlerDefinition(
+        "Scheduled backlink index rechecks",
+        "Recheck unindexed monitored backlinks within configured monitoring duration.",
+    ),
 }
 
 _SOURCE_JOBS = {"content_source_refresh", "sports_schedule_sync"}
 _MEDIUM_JOBS = {"backlink_prepare", "random_prepare", "medium_targets", "manual_task_creation"}
+_BACKLINK_INDEXING_JOBS = {
+    "backlink_detect",
+    "backlink_verify",
+    "backlink_indexnow",
+    "backlink_google_inspect",
+    "backlink_index_recheck",
+}
 
 _BULK_PREPARATION_LIMIT = 20
 
@@ -291,6 +324,40 @@ class HandlerRegistry:
                 }
         if kind in _MEDIUM_JOBS and not self._medium_accounts(kind, website_id):
             return {"ready": False, "reason": "Assign an active medium in the required category."}
+        if kind == "backlink_indexnow":
+            from sqlalchemy import select
+
+            verified_inow = self.db.scalar(
+                select(IndexingProviderConfiguration.id).where(
+                    IndexingProviderConfiguration.provider_type == "indexnow",
+                    IndexingProviderConfiguration.is_enabled.is_(True),
+                    IndexingProviderConfiguration.host_verification_status == "verified",
+                )
+            )
+            if verified_inow is None:
+                return {
+                    "ready": False,
+                    "reason": "Configure and verify an IndexNow host integration first.",
+                }
+        if kind == "backlink_google_inspect":
+            from sqlalchemy import select
+
+            has_gsc = self.db.scalar(
+                select(IndexingProviderConfiguration.id).where(
+                    IndexingProviderConfiguration.provider_type == "google_search_console",
+                    IndexingProviderConfiguration.is_enabled.is_(True),
+                    IndexingProviderConfiguration.connection_status == "connected",
+                )
+            )
+            site_has_gsc = bool(
+                site.gsc_property_verified_at
+                and (site.gsc_property_url or "").strip()
+            )
+            if has_gsc is None and not site_has_gsc:
+                return {
+                    "ready": False,
+                    "reason": "Verify a Google Search Console property integration first.",
+                }
         return {"ready": True, "reason": None}
 
     def dry_run(self, kind: str, website_id: int) -> dict[str, Any]:
@@ -340,6 +407,8 @@ class HandlerRegistry:
                 return result
             if kind in _MEDIUM_JOBS:
                 return self._medium_work(kind, site)
+            if kind in _BACKLINK_INDEXING_JOBS:
+                return self._backlink_indexing_work(kind, site)
         except ConflictError as exc:
             raise HandlerError(
                 "An existing worker still owns this resource.", retryable=True
@@ -472,7 +541,9 @@ class HandlerRegistry:
             for item in candidates
             if not mediums.repo.reservation_by_key(medium.id, f"manual:reference:{item.id}")
         )
-        occupied = set(planner.planned_medium_times(medium.id, "random_post", start, end))
+        occupied = planner.planner_occupied_times(start, end) | set(
+            planner.planned_medium_times(medium.id, "random_post", start, end)
+        )
         preferred = planner.get_settings(website_id)["publication_times"]
         prepared = 0
         item = next(pending, None)
@@ -992,3 +1063,77 @@ class HandlerRegistry:
             succeeded=1,
             activity=summary.model_dump(mode="json"),
         )
+
+    def _backlink_indexing_work(self, kind: str, site: Website) -> dict[str, Any]:
+        if kind == "backlink_detect":
+            synced = sync_backlink_bank_from_publications(self.db, website_id=site.id)
+            return _result(
+                f"Synchronized {synced['created']} new and {synced['updated']} updated "
+                f"backlink record(s) for {site.name}.",
+                processed=synced["created"] + synced["updated"],
+                succeeded=synced["created"] + synced["updated"],
+                **synced,
+            )
+
+        fetcher = SafeHttpFetcher(settings=self.settings)
+        try:
+            service = BacklinkIndexingManagerService(
+                db=self.db,
+                settings=self.settings,
+                health_service=HealthService(settings=self.settings),
+                fetcher=fetcher,
+            )
+            general = service.get_general_settings()
+            if not general.auto_processing_enabled:
+                return _result(
+                    "Automatic backlink indexing processing is disabled in Settings.",
+                    processed=0,
+                    succeeded=0,
+                    skipped=0,
+                )
+            req = RunBacklinkIndexingRequest(website_id=site.id)
+            mode_kwargs: dict[str, Any] = {
+                "backlink_verify": {
+                    "only_unverified": True,
+                    "filters_override": {"mode": "verify_only"},
+                },
+                "backlink_indexnow": {
+                    "only_indexnow_eligible": True,
+                    "filters_override": {"mode": "indexnow_only"},
+                },
+                "backlink_google_inspect": {
+                    "only_google_authorized": True,
+                    "filters_override": {"mode": "google_only"},
+                },
+                "backlink_index_recheck": {
+                    "due_rechecks_only": True,
+                    "filters_override": {"mode": "full"},
+                },
+            }[kind]
+            job = service.start_run(
+                req,
+                trigger="automation",
+                execute_inline=True,
+                **mode_kwargs,
+            )
+            if job.status == "deferred":
+                raise HandlerError(
+                    job.deferred_reason or "Backlink indexing deferred.",
+                    retryable=True,
+                    retry_after_seconds=300,
+                )
+            return _result(
+                f"{HANDLER_CATALOG[kind].label} processed {job.processed_count} backlink(s).",
+                processed=job.processed_count,
+                succeeded=max(
+                    job.verified_count,
+                    job.google_indexed_count,
+                    job.indexnow_accepted_count,
+                ),
+                skipped=job.skipped_count,
+                failed=job.failed_count,
+                api_calls=job.processed_count,
+                job_id=job.id,
+            )
+        finally:
+            fetcher.close()

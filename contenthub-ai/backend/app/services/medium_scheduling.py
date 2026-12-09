@@ -62,6 +62,8 @@ def cadence_slots(
     post_type: str,
     *,
     limit: int = 100,
+    max_per_day: int | None = None,
+    respect_all_post_types_per_day: bool = False,
 ) -> list[tuple[datetime, int]]:
     """Return Philippine midnights and per-day offsets for unused publishing slots.
 
@@ -75,9 +77,13 @@ def cadence_slots(
         return []
 
     day_usage: Counter[date] = Counter()
+    all_day_usage: Counter[date] = Counter()
     for kind, status, instant, _website_id in rows:
-        if kind == post_type and status in _ACTIVE_STATUSES:
-            day_usage[_local_day(instant)] += 1
+        if status in _ACTIVE_STATUSES:
+            local_d = _local_day(instant)
+            all_day_usage[local_d] += 1
+            if kind == post_type:
+                day_usage[local_d] += 1
 
     slots: list[tuple[datetime, int]] = []
     while period_start <= last_day and len(slots) < limit:
@@ -86,23 +92,74 @@ def cadence_slots(
         remaining = min(max(0, count - used), limit - len(slots))
         first_index = (max(first_day, period_start) - period_start).days
         last_index = (min(last_day, period_end - DAY) - period_start).days
-        for index in range(first_index, last_index + 1):
-            if not remaining:
-                break
-            day = period_start + DAY * index
-            # Rounded cumulative targets place one slot near each interval's midpoint.
-            before = (index * count + days_in_period // 2) // days_in_period
-            after = ((index + 1) * count + days_in_period // 2) // days_in_period
-            used_today = day_usage[day]
-            available = min(max(0, after - before - used_today), remaining)
-            if available:
-                midnight = _local_midnight(day)
-                slots.extend((midnight, used_today + offset) for offset in range(available))
-                remaining -= available
+        if max_per_day is not None or respect_all_post_types_per_day:
+            cap = max_per_day if max_per_day is not None else count
+            eligible_days = [
+                period_start + DAY * index
+                for index in range(first_index, last_index + 1)
+                if (all_day_usage if respect_all_post_types_per_day else day_usage)[
+                    period_start + DAY * index
+                ]
+                < cap
+            ]
+            total_eligible = len(eligible_days)
+            if total_eligible and remaining > 0:
+                target = min(remaining, total_eligible * cap) if frequency != "daily" else remaining
+                for pos, day in enumerate(eligible_days):
+                    if not remaining:
+                        break
+                    used_for_day = (
+                        all_day_usage[day] if respect_all_post_types_per_day else day_usage[day]
+                    )
+                    if frequency == "daily":
+                        wanted = min(max(0, cap - used_for_day), remaining)
+                    else:
+                        before = (pos * target + total_eligible // 2) // total_eligible
+                        after = ((pos + 1) * target + total_eligible // 2) // total_eligible
+                        wanted = min(max(0, after - before), max(0, cap - used_for_day), remaining)
+                    if wanted:
+                        midnight = _local_midnight(day)
+                        offset_base = (
+                            all_day_usage[day]
+                            if respect_all_post_types_per_day
+                            else day_usage[day]
+                        )
+                        slots.extend((midnight, offset_base + offset) for offset in range(wanted))
+                        day_usage[day] += wanted
+                        all_day_usage[day] += wanted
+                        remaining -= wanted
+        else:
+            for index in range(first_index, last_index + 1):
+                if not remaining:
+                    break
+                day = period_start + DAY * index
+                # Rounded cumulative targets place one slot near each interval's midpoint.
+                before = (index * count + days_in_period // 2) // days_in_period
+                after = ((index + 1) * count + days_in_period // 2) // days_in_period
+                used_today = day_usage[day]
+                available = min(max(0, after - before - used_today), remaining)
+                if available:
+                    midnight = _local_midnight(day)
+                    slots.extend((midnight, used_today + offset) for offset in range(available))
+                    remaining -= available
         if period_end > last_day:
             break
         period_start, period_end = _calendar_days(period_end, frequency)
     return slots
+
+
+def _first_unoccupied_interval(
+    floor: datetime,
+    deadline: datetime,
+    occupied_utc: set[datetime],
+) -> datetime | None:
+    for step in (timedelta(minutes=15), timedelta(minutes=5), timedelta(minutes=1)):
+        probe = floor
+        while probe <= deadline:
+            if probe not in occupied_utc:
+                return probe
+            probe += step
+    return None
 
 
 def publication_slot(
@@ -135,7 +192,9 @@ def publication_slot(
         instant += _SLOT_INTERVAL
         candidates.append(instant)
     start, end = _utc_naive(start), _utc_naive(end)
+    deadline = min(end, _utc_naive(_local_midnight(local_day + DAY)) - timedelta(seconds=1))
     occupied_utc = {_utc_naive(instant) for instant in occupied}
+    skipped_occupied = False
     for index, local in enumerate(candidates[offset:], start=offset):
         instant_utc = _utc_naive(local)
         if instant_utc < start:
@@ -147,19 +206,38 @@ def publication_slot(
             break
         if instant_utc not in occupied_utc:
             return instant_utc
+        skipped_occupied = True
+
+    if skipped_occupied and not (allow_later_same_day and _local_day(start) == local_day):
+        first_valid = next(
+            (
+                _utc_naive(local)
+                for local in candidates
+                if start <= _utc_naive(local) <= deadline
+            ),
+            None,
+        )
+        if first_valid is not None:
+            return _first_unoccupied_interval(first_valid, deadline, occupied_utc)
+        return None
+
     if not allow_later_same_day or _local_day(start) != local_day:
         return None
 
-    candidate = start.replace(second=0, microsecond=0)
-    if candidate < start:
-        candidate += timedelta(minutes=1)
+    candidate_floor = start.replace(second=0, microsecond=0)
+    if candidate_floor < start:
+        candidate_floor += timedelta(minutes=1)
     # The next Philippine midnight belongs to the next day's target.
-    deadline = min(end, _utc_naive(_local_midnight(local_day + DAY)) - timedelta(seconds=1))
-    if offset > (deadline - candidate) // _SLOT_INTERVAL:
+    if offset > (deadline - candidate_floor) // _SLOT_INTERVAL:
+        if skipped_occupied:
+            return _first_unoccupied_interval(candidate_floor, deadline, occupied_utc)
         return None
-    candidate += offset * _SLOT_INTERVAL
+    candidate = candidate_floor + offset * _SLOT_INTERVAL
     while candidate <= deadline:
         if candidate not in occupied_utc:
             return candidate
+        skipped_occupied = True
         candidate += _SLOT_INTERVAL
+    if skipped_occupied:
+        return _first_unoccupied_interval(candidate_floor, deadline, occupied_utc)
     return None

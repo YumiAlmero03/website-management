@@ -154,14 +154,18 @@ def test_unified_weekly_plan_generates_random_and_backlink_across_mediums(
     medium_ids: list[int] = []
     platform_ids: list[int] = []
     ai_provider_id: int | None = None
+    source_id: int | None = None
+    source_tag = f"src-{uuid4().hex[:8]}"
 
-    def _fake_localai(self, **_kwargs):
+    def _fake_localai(self, **kwargs):
+        count = max(1, int(kwargs.get("count") or 1))
         return [
             LocalAiRandomTopicItem(
-                title=f"AI Tip: Mastering {label}",
-                caption=f"Practical weekly insights for {label}.",
+                title=f"Source Insight {idx + 1}: {source_tag}",
+                caption=f"Practical workflow digest from {source_tag}.",
                 angle="Educational spotlight",
             )
+            for idx in range(count)
         ]
 
     def _fake_localai_topics(self, **_kwargs):
@@ -192,41 +196,48 @@ def test_unified_weekly_plan_generates_random_and_backlink_across_mediums(
         website_id = site.id
 
         page_url = f"https://{label}.example.test/guides/cloud"
-        page_text = "Cloud architecture guide for engineering teams " * 20
-        page_hash = hashlib.sha256(page_text.encode("utf-8")).hexdigest()[:64]
-        content = WebsiteContent(
-            website_id=site.id,
-            url=page_url,
-            canonical_url=page_url,
-            url_hash=hashlib.sha256(page_url.encode("utf-8")).hexdigest()[:64],
-            title="Cloud Architecture Guide",
-            content_type="article",
-            word_count=140,
-            extracted_content=page_text,
-            content_hash=page_hash,
-            extraction_status="extracted",
-        )
-        db.add(content)
-        db.flush()
-        db.add(
-            ContentApproval(
+        page_url_2 = f"https://{label}.example.test/guides/mesh"
+        contents_created: list[WebsiteContent] = []
+        for u, t, kw in [
+            (page_url, "Cloud Architecture Guide", "cloud architecture guide"),
+            (page_url_2, "Service Mesh Observability", "service mesh observability"),
+        ]:
+            page_text = f"{t} for engineering teams " * 20
+            page_hash = hashlib.sha256(page_text.encode("utf-8")).hexdigest()[:64]
+            row_c = WebsiteContent(
                 website_id=site.id,
-                website_content_id=content.id,
-                submitted_content_hash=page_hash,
-                status="approved",
+                url=u,
+                canonical_url=u,
+                url_hash=hashlib.sha256(u.encode("utf-8")).hexdigest()[:64],
+                title=t,
+                content_type="article",
+                word_count=140,
+                extracted_content=page_text,
+                content_hash=page_hash,
+                extraction_status="extracted",
             )
-        )
-        db.add(
-            ContentKeyword(
-                website_id=site.id,
-                website_content_id=content.id,
-                focus_keyphrase="cloud architecture guide",
-                focus_keyphrase_norm=normalize_keyword("cloud architecture guide"),
-                secondary_keywords_json=["api design"],
-                anchor_text_variations_json=["cloud architecture guide"],
-                approval_status="approved",
+            db.add(row_c)
+            db.flush()
+            contents_created.append(row_c)
+            db.add(
+                ContentApproval(
+                    website_id=site.id,
+                    website_content_id=row_c.id,
+                    submitted_content_hash=page_hash,
+                    status="approved",
+                )
             )
-        )
+            db.add(
+                ContentKeyword(
+                    website_id=site.id,
+                    website_content_id=row_c.id,
+                    focus_keyphrase=kw,
+                    focus_keyphrase_norm=normalize_keyword(kw),
+                    secondary_keywords_json=["api design"],
+                    anchor_text_variations_json=[kw],
+                    approval_status="approved",
+                )
+            )
 
         provider = AiProvider(
             name=f"localai-{label}",
@@ -239,6 +250,30 @@ def test_unified_weekly_plan_generates_random_and_backlink_across_mediums(
         db.add(provider)
         db.flush()
         ai_provider_id = provider.id
+
+        source = ContentSource(
+            name=f"Engineering Digest {source_tag}",
+            source_type="manual_reference",
+            usage_modes=["use_reference"],
+            instructions="Summarize developer reliability patterns and team postmortems.",
+        )
+        db.add(source)
+        db.flush()
+        source_id = source.id
+        for idx in range(6):
+            db.add(
+                ContentSourceItem(
+                    source_id=source.id,
+                    source_url=f"https://digest.example.test/{source_tag}/{idx}",
+                    original_id=f"{source_tag}-{idx}",
+                    identity_hash=hashlib.sha256(f"{source_tag}-{idx}".encode()).hexdigest()[:64],
+                    title=f"Reference Release Note {idx + 1} ({source_tag})",
+                    extracted_text="Concise reliability takeaway without brand tie-ins.",
+                    published_at=utc_now_naive(),
+                    content_hash=hashlib.sha256(f"body-{source_tag}-{idx}".encode()).hexdigest()[:64],
+                    retrieval_method="manual",
+                )
+            )
 
         wp_plat = db.scalar(
             select(MediumPlatform).where(
@@ -349,7 +384,10 @@ def test_unified_weekly_plan_generates_random_and_backlink_across_mediums(
             assert result["social_backlink_created"] >= 2
             assert result["social_random_created"] >= 3
             assert result["manual_backlink_created"] == 0
-            assert result["manual_random_created"] >= 2
+            assert result["manual_random_created"] == 0
+            assert "Manual mediums are ignored during weekly plan generation." in result[
+                "skipped_reasons"
+            ]
 
             topics = list(
                 db.scalars(
@@ -359,9 +397,22 @@ def test_unified_weekly_plan_generates_random_and_backlink_across_mediums(
                     )
                 )
             )
+            ed_days = [
+                t.target_publish_at.replace(tzinfo=UTC).astimezone(MANILA).date()
+                for t in topics
+                if t.target_publish_at is not None
+            ]
+            assert len(ed_days) == len(set(ed_days)), (
+                f"Editorial medium must have at most 1 post per day: {ed_days}"
+            )
             random_topics = [t for t in topics if t.post_type == "random_post"]
             assert len(random_topics) == 2
-            assert any(f"AI Tip: Mastering {label}" in t.title for t in random_topics)
+            assert all(t.content_source_id is not None for t in random_topics)
+            assert all(label not in t.title and site.domain not in t.title for t in random_topics)
+            assert any(
+                "Source Insight" in t.title or "Reference Release Note" in t.title
+                for t in random_topics
+            )
             repo = SQLAlchemyEditorialRepository(db)
             assert repo.topic_reference_is_current(random_topics[0])
             approved_random = service.update_topic(
@@ -374,7 +425,7 @@ def test_unified_weekly_plan_generates_random_and_backlink_across_mediums(
                 db.scalars(select(SocialPost).where(SocialPost.website_id == site.id))
             )
             social_random = [p for p in social_posts if p.website_content_id is None]
-            social_backlink = [p for p in social_posts if p.website_content_id == content.id]
+            social_backlink = [p for p in social_posts if p.website_content_id is not None]
             assert len(social_random) >= 3
             assert all(p.source_url is None for p in social_random)
             assert sorted(
@@ -384,13 +435,14 @@ def test_unified_weekly_plan_generates_random_and_backlink_across_mediums(
                 }
             ) == [1, 3, 5]
             assert len(social_backlink) >= 2
-            assert all(p.source_url == page_url for p in social_backlink)
+            assert {p.website_content_id for p in social_backlink} == {
+                row_c.id for row_c in contents_created
+            }
 
             manual_tasks = medium_service.list_manual_tasks(
                 medium_id=man_medium.id, website_id=site.id
             )
-            assert len(manual_tasks) == 2
-            assert all(t.post_type == "random_post" and t.target_url is None for t in manual_tasks)
+            assert len(manual_tasks) == 0
 
             # Re-running the same week for only this site creates 0 duplicates across mediums
             ed_res_before = len(medium_service.list_reservations(ed_medium.id, website_id=site.id))
@@ -508,6 +560,11 @@ def test_unified_weekly_plan_generates_random_and_backlink_across_mediums(
                 db.execute(delete(Medium).where(Medium.id.in_(medium_ids)))
             if ai_provider_id is not None:
                 db.execute(delete(AiProvider).where(AiProvider.id == ai_provider_id))
+            if source_id is not None:
+                db.execute(
+                    delete(ContentSourceItem).where(ContentSourceItem.source_id == source_id)
+                )
+                db.execute(delete(ContentSource).where(ContentSource.id == source_id))
             if platform_ids:
                 db.execute(delete(MediumPlatform).where(MediumPlatform.id.in_(platform_ids)))
             if website_id is not None:

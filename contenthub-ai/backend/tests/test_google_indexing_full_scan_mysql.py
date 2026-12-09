@@ -5,8 +5,11 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 from urllib.parse import unquote
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
@@ -74,8 +77,11 @@ def test_full_scan_checks_google_index_and_daily_schedule_submits_urls_and_sitem
     domain = f"gsc-{suffix}.example.test"
     indexed_url = f"https://{domain}/already-indexed"
     unindexed_url = f"https://{domain}/needs-submission"
+    inconclusive_url = f"https://{domain}/inconclusive-inspection"
     sitemap_url = f"https://{domain}/sitemap_index.xml"
     sa_json = _make_service_account_json(suffix)
+    health_service = Mock(spec=HealthService)
+    health_service.get_system_resources.return_value = SimpleNamespace(guardian_status="normal")
 
     website_id: int | None = None
     unverified_website_id: int | None = None
@@ -107,7 +113,7 @@ def test_full_scan_checks_google_index_and_daily_schedule_submits_urls_and_sitem
                         }
                     }
                 }
-            else:
+            elif target == unindexed_url:
                 result = {
                     "inspectionResult": {
                         "indexStatusResult": {
@@ -116,6 +122,8 @@ def test_full_scan_checks_google_index_and_daily_schedule_submits_urls_and_sitem
                         }
                     }
                 }
+            else:
+                result = {"inspectionResult": {}}
             return httpx.Response(200, json=result, request=httpx.Request("POST", url))
         if url == IndexingService.INDEXING_PUBLISH_URL:
             if not allow_indexing_api:
@@ -226,7 +234,8 @@ def test_full_scan_checks_google_index_and_daily_schedule_submits_urls_and_sitem
             website_id = site.id
             unverified_website_id = unverified.id
 
-            # Pre-seed discovered content rows extracted cleanly by a full scan
+            # Previously checked pages need a fresh result after the next full scan.
+            prior_check = verified_at - timedelta(days=1)
             c_idx = WebsiteContent(
                 website_id=site.id,
                 url=indexed_url,
@@ -237,7 +246,8 @@ def test_full_scan_checks_google_index_and_daily_schedule_submits_urls_and_sitem
                 extracted_content="Indexed article content body.",
                 extraction_status="extracted",
                 content_type="blog_post",
-                google_index_status="uninspected",
+                google_index_status="failed",
+                google_index_last_attempt_at=prior_check,
             )
             c_unidx = WebsiteContent(
                 website_id=site.id,
@@ -249,9 +259,22 @@ def test_full_scan_checks_google_index_and_daily_schedule_submits_urls_and_sitem
                 extracted_content="Unindexed article content body.",
                 extraction_status="extracted",
                 content_type="blog_post",
+                google_index_status="indexed",
+                google_index_last_attempt_at=prior_check,
+                google_index_verified_at=prior_check,
+            )
+            c_inconclusive = WebsiteContent(
+                website_id=site.id,
+                url=inconclusive_url,
+                canonical_url=inconclusive_url,
+                url_hash="unknown-" + uuid4().hex[:52],
+                content_hash="unknown-" + uuid4().hex[:52],
+                title="Inconclusive Inspection",
+                extraction_status="extracted",
+                content_type="blog_post",
                 google_index_status="uninspected",
             )
-            db.add_all([c_idx, c_unidx])
+            db.add_all([c_idx, c_unidx, c_inconclusive])
             db.commit()
 
             fetcher = FakeFetcher(settings=settings)
@@ -259,7 +282,7 @@ def test_full_scan_checks_google_index_and_daily_schedule_submits_urls_and_sitem
             idx_service = IndexingService(
                 db=db,
                 settings=settings,
-                health_service=HealthService(settings=settings),
+                health_service=health_service,
                 dispatcher=dispatched_index_jobs.append,
                 fetcher=fetcher,
             )
@@ -272,7 +295,7 @@ def test_full_scan_checks_google_index_and_daily_schedule_submits_urls_and_sitem
                 scan_log_repo=SQLAlchemyScanLogRepository(db),
                 media_repo=SQLAlchemyMediaRepository(db),
                 activity_repo=activity_repo,
-                health_service=HealthService(settings=settings),
+                health_service=health_service,
                 settings_service=SettingsService(
                     settings=settings,
                     settings_repo=SQLAlchemySettingsRepository(db),
@@ -283,7 +306,7 @@ def test_full_scan_checks_google_index_and_daily_schedule_submits_urls_and_sitem
                 indexing_service=idx_service,
             )
 
-            # 1. Finalize a full scan -> automatically queues Google Index check for uninspected
+            # 1. Full scan queues first checks and rechecks through the same worker.
             scan = scan_service.enqueue_scan(
                 site.id, scan_mode="full", trigger_type="manual", dispatch=False
             )
@@ -302,30 +325,46 @@ def test_full_scan_checks_google_index_and_daily_schedule_submits_urls_and_sitem
                 candidate_content_ids=[c_idx.id, c_unidx.id],
             )
             assert len(dispatched_index_jobs) == 1
+            db.refresh(c_unidx)
+            assert c_unidx.google_index_status == "indexed"
 
             # Execute queued IndexingJob -> marks already-indexed as 'indexed', clean as 'ready'
             done_job = idx_service.execute_job(dispatched_index_jobs[0], verify_backlinks=False)
             assert done_job.status == "completed"
-            assert set(inspected_urls) == {indexed_url, unindexed_url}
+            assert set(inspected_urls) == {indexed_url, unindexed_url, inconclusive_url}
             db.refresh(c_idx)
             db.refresh(c_unidx)
             assert c_idx.google_index_status == "indexed"
             assert c_idx.google_index_verified_at is not None
             assert c_unidx.google_index_status == "ready_to_request"
+            db.refresh(c_inconclusive)
+            assert c_inconclusive.google_index_status == "failed"
+            not_indexed, total = SQLAlchemyContentRepository(db).list_paginated(
+                page=1, page_size=10, website_id=site.id, google_index_status="not_indexed",
+            )
+            assert total == 1
+            assert [content.id for content in not_indexed] == [c_unidx.id]
+
+            # Repeated scans on the same day reuse the results.
+            assert idx_service.inspect_after_full_scan(site.id)["started"] is False
+            assert len(dispatched_index_jobs) == 1
 
             # Unverified site skips post-full-scan Google Index check cleanly
             skip_res = idx_service.inspect_after_full_scan(unverified.id)
             assert skip_res["started"] is False
 
             # 2. Daily submission schedule BEFORE 11:30 Manila skips
-            before_utc = datetime(2026, 12, 3, 3, 29, tzinfo=UTC)  # 11:29 Asia/Manila
+            manila = ZoneInfo("Asia/Manila")
+            before_utc = datetime.now(manila).replace(
+                hour=11, minute=29, second=0, microsecond=0,
+            ).astimezone(UTC)
             res_before = idx_service.run_scheduled_google_submissions(now_utc=before_utc)
             assert res_before["ran"] == 0
 
             # Due at 11:30 Manila -> submits ONLY non-indexed URL + sitemap
-            due_utc = datetime(2026, 12, 3, 3, 30, tzinfo=UTC)  # 11:30 Asia/Manila
+            due_utc = before_utc + timedelta(minutes=1)
             res_due = idx_service.run_scheduled_google_submissions(now_utc=due_utc)
-            assert res_due["ran"] >= 1
+            assert res_due["ran"] == 1, res_due
             assert res_due["total_urls_submitted"] == 1
             assert res_due["total_sitemaps_submitted"] == 1
             assert submitted_urls == [unindexed_url]
@@ -340,7 +379,7 @@ def test_full_scan_checks_google_index_and_daily_schedule_submits_urls_and_sitem
             assert site.google_index_last_submit_summary_json["urls_submitted"] == 1
 
             # Second run same Manila calendar day skips duplicate submission
-            later_same_day = datetime(2026, 12, 3, 8, 0, tzinfo=UTC)  # 16:00 Asia/Manila
+            later_same_day = due_utc + timedelta(hours=4, minutes=30)
             res_dup = idx_service.run_scheduled_google_submissions(now_utc=later_same_day)
             assert res_dup["total_urls_submitted"] == 0
             assert len(submitted_urls) == 1

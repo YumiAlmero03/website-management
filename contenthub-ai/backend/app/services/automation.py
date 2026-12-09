@@ -43,6 +43,11 @@ REPLAY_SAFE = {
     "random_prepare",
     "medium_targets",
     "manual_task_creation",
+    "backlink_detect",
+    "backlink_verify",
+    "backlink_indexnow",
+    "backlink_google_inspect",
+    "backlink_index_recheck",
 }
 ACTIVE = {"pending", "scheduled", "queued", "running", "deferred", "needs_verification"}
 
@@ -131,7 +136,11 @@ def _active_key(kind: str, website_id: int, dry_run: bool) -> str:
 def _resource_key(job: AutomationJob) -> str:
     if not job.dry_run and job.kind in {"content_source_refresh", "sports_schedule_sync"}:
         return "content-source-refresh"
-    if not job.dry_run and job.kind == "index_recheck":
+    if not job.dry_run and job.kind in {
+        "index_recheck",
+        "backlink_google_inspect",
+        "backlink_index_recheck",
+    }:
         return "shared-index-inspection"
     if not job.dry_run and job.kind == "index_recheck":
         return "google-inspection-budget"

@@ -7,6 +7,8 @@ import { sourceTypes, sourceUsageModes } from '~/utils/contentSources'
 const props = defineProps<{
   source: ContentSource | null
   mediums?: Medium[]
+  mediumLoading?: boolean
+  mediumError?: string
   saving: boolean
   error: string
 }>()
@@ -17,6 +19,7 @@ const name = ref('')
 const type = ref<ContentSourceType>('rss_feed')
 const url = ref('')
 const usage = ref<ContentSourceUsageMode[]>([])
+const selectedMediumIds = ref<number[]>([])
 const instructions = ref('')
 const platformInstructions = ref<{ key: string; instructions: string }[]>([])
 const interval = ref('1440')
@@ -34,6 +37,7 @@ watch(() => [open.value, props.source] as const, ([visible, source]) => {
   type.value = source?.source_type ?? 'rss_feed'
   url.value = source?.source_url ?? ''
   usage.value = [...(source?.usage_modes ?? ['use_reference'])]
+  selectedMediumIds.value = [...(source?.medium_ids ?? [])]
   instructions.value = source?.instructions ?? ''
   platformInstructions.value = Object.entries(source?.platform_instructions ?? {})
     .map(([key, instructions]) => ({ key, instructions }))
@@ -81,6 +85,7 @@ function submit() {
     source_type: type.value,
     source_url: url.value.trim() || null,
     usage_modes: [...usage.value],
+    medium_ids: [...selectedMediumIds.value],
     instructions: instructions.value.trim() || null,
     platform_instructions: perPlatform,
     refresh_interval_minutes: frequency,
@@ -118,6 +123,19 @@ function addInstruction() {
           <div class="grid gap-2 sm:grid-cols-2">
             <label v-for="(label, value) in sourceUsageModes" :key="value" class="flex items-center gap-2 text-xs">
               <input v-model="usage" type="checkbox" :value="value" class="accent-primary"> {{ label }}
+            </label>
+          </div>
+        </fieldset>
+        <fieldset :disabled="mediumLoading || !!mediumError" class="space-y-2 rounded-md border border-default p-3 disabled:opacity-60">
+          <legend class="px-1 text-sm font-medium">Medium accounts</legend>
+          <p class="text-xs text-muted">Choose which accounts may use this source. Leave all unchecked to allow every active account.</p>
+          <p v-if="mediumLoading" class="text-xs text-muted">Loading medium accounts...</p>
+          <UAlert v-if="mediumError" color="error" variant="soft" :description="mediumError" />
+          <p v-else-if="!mediumLoading && !mediums?.length" class="text-xs text-muted">No active medium accounts are available.</p>
+          <div v-else class="grid gap-2 sm:grid-cols-2">
+            <label v-for="medium in mediums" :key="medium.id" class="flex items-center gap-2 text-xs">
+              <input v-model="selectedMediumIds" type="checkbox" :value="medium.id" class="accent-primary">
+              {{ medium.account_name }} · {{ medium.platform_name }}
             </label>
           </div>
         </fieldset>
@@ -166,7 +184,7 @@ function addInstruction() {
         <UAlert v-if="invalid || error" color="error" variant="soft" :description="invalid || error" />
         <div class="flex justify-end gap-2">
           <UButton type="button" color="neutral" variant="outline" :disabled="saving" @click="open = false">Cancel</UButton>
-          <UButton type="submit" :loading="saving">Save source</UButton>
+          <UButton type="submit" :loading="saving" :disabled="mediumLoading || !!mediumError">Save source</UButton>
         </div>
       </form>
     </template>

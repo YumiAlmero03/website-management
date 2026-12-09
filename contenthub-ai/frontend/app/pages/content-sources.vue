@@ -16,6 +16,8 @@ const type = ref<ContentSourceType | ''>('')
 const status = ref<'all' | 'active' | 'disabled' | 'archived'>('all')
 const loading = ref(false)
 const error = ref('')
+const mediumLoading = ref(true)
+const mediumError = ref('')
 const editorOpen = ref(false)
 const itemsOpen = ref(false)
 const archiveOpen = ref(false)
@@ -56,12 +58,20 @@ async function load() {
 }
 
 async function loadMediums() {
+  mediumLoading.value = true
+  mediumError.value = ''
   try {
     mediums.value = (await mediumApi.list({ include_archived: false })).items
+  } catch (err) {
+    mediumError.value = extractErrorMessage(err, 'Could not load medium accounts.')
+  } finally {
+    mediumLoading.value = false
   }
-  catch {
-    mediums.value = []
-  }
+}
+
+function mediumName(id: number) {
+  const medium = mediums.value.find(item => item.id === id)
+  return medium ? `${medium.account_name} · ${medium.platform_name}` : `Medium #${id}`
 }
 
 function openEditor(source: ContentSource | null = null) {
@@ -198,6 +208,10 @@ onMounted(() => {
         <div class="flex flex-wrap gap-1">
           <UBadge v-for="mode in source.usage_modes" :key="mode" color="neutral" variant="outline" size="sm">{{ sourceUsageModes[mode] }}</UBadge>
         </div>
+        <div class="flex flex-wrap gap-1">
+          <UBadge v-if="!source.medium_ids.length" color="neutral" variant="soft" size="sm">All active mediums</UBadge>
+          <UBadge v-for="mediumId in source.medium_ids" :key="mediumId" color="primary" variant="outline" size="sm">{{ mediumName(mediumId) }}</UBadge>
+        </div>
         <dl class="space-y-1 rounded-md border border-default p-2.5 text-xs">
           <div class="flex justify-between gap-2"><dt class="text-muted">Retrieval</dt><dd>{{ humanizeCategory(source.retrieval_status) }}</dd></div>
           <div class="flex justify-between gap-2"><dt class="text-muted">Last checked</dt><dd>{{ formatDateTime(source.last_checked_at) }}</dd></div>
@@ -222,6 +236,8 @@ onMounted(() => {
       v-model:open="editorOpen"
       :source="editing"
       :mediums="mediums"
+      :medium-loading="mediumLoading"
+      :medium-error="mediumError"
       :saving="saving"
       :error="actionError"
       @save="saveSource"

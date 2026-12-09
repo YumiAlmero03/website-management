@@ -920,7 +920,7 @@ export interface AiGenerationJobListResponse {
 export interface AiGenerationLogItem {
   id: number
   job_id: number | null
-  ai_provider_id: number
+  ai_provider_id: number | null
   provider_name: string | null
   provider_type: string | null
   prompt_template_id: number | null
@@ -1049,6 +1049,12 @@ export interface SocialPostMediaPreviewItem {
   role: string
 }
 
+export interface BannedWordViolation {
+  phrase: string
+  section: string
+  count: number
+}
+
 export interface SocialPostItem {
   id: number
   website_id: number
@@ -1084,6 +1090,7 @@ export interface SocialPostItem {
   character_count: number
   character_limit: number | null
   validation_warnings: string[]
+  banned_word_violations?: BannedWordViolation[]
   status: 'pending_review' | 'approved' | 'rejected' | 'generation_failed' | 'archived' | string
   publishing_status: string
   approved_revision_id: number | null
@@ -1165,6 +1172,12 @@ export interface CannibalizationMatch {
   reason: string
 }
 
+export interface SecondaryKeywordCannibalizationMatch extends CannibalizationMatch {
+  secondary_keyword: string
+  matched_keyword: string
+  matched_field: 'focus' | 'secondary'
+}
+
 export interface ContentKeywordMapping {
   id: number
   website_id: number
@@ -1187,6 +1200,7 @@ export interface ContentKeywordMapping {
   is_admin_locked: boolean
   version: number
   cannibalization_warnings: CannibalizationMatch[]
+  secondary_cannibalization_warnings?: SecondaryKeywordCannibalizationMatch[]
   last_reviewed_at: string | null
   approved_by: number | null
   approved_at: string | null
@@ -1258,6 +1272,7 @@ export interface ContentApprovalItem {
   rejected_at: string | null
   keyword_mapping: ContentKeywordMapping | null
   cannibalization_warnings: CannibalizationMatch[]
+  secondary_cannibalization_warnings?: SecondaryKeywordCannibalizationMatch[]
   updated_at: string
   created_at: string
 }
@@ -1291,6 +1306,7 @@ export interface ApproveContentResult {
   auto_generation_job_id: number | null
   auto_generation_note: string | null
   cannibalization_warnings: CannibalizationMatch[]
+  secondary_cannibalization_warnings?: SecondaryKeywordCannibalizationMatch[]
 }
 
 export interface BulkApproveResult {
@@ -1310,6 +1326,8 @@ export interface AiKeywordSuggestionPreview {
   suggestion_source: string
   provider_name: string | null
   applied: boolean
+  cannibalization_warnings?: CannibalizationMatch[]
+  secondary_cannibalization_warnings?: SecondaryKeywordCannibalizationMatch[]
 }
 
 export interface ApprovedKeywordMapEntry {
@@ -1328,6 +1346,7 @@ export interface ApprovedKeywordMapEntry {
   keyword_version: number
   last_reviewed_at: string | null
   cannibalization_warnings: CannibalizationMatch[]
+  secondary_cannibalization_warnings?: SecondaryKeywordCannibalizationMatch[]
 }
 
 export interface KeywordMapListResponse {
@@ -1573,4 +1592,233 @@ export interface CalendarResponse {
 export interface PublishingStatisticsResponse extends Phase4Metrics {
   timezone: string
   upcoming_scheduled: CalendarEventItem[]
+}
+
+// ---------------------------------------------------------------------------
+// Phase 6.2 — Backlink Indexing Manager & Centralized Indexing Integrations
+// ---------------------------------------------------------------------------
+
+export type BacklinkTier = 'tier_1' | 'tier_2' | 'tier_3'
+
+export interface BacklinkIndexingSummary {
+  total_published_backlinks: number
+  google_indexed: number
+  google_not_indexed: number
+  google_not_verifiable: number
+  pending_verification: number
+  indexnow_accepted: number
+  failed_submissions: number
+  non_indexable_pages: number
+}
+
+export interface BacklinkIndexingItem {
+  id: number
+  root_website_id: number
+  root_website_name: string
+  backlink_tier: BacklinkTier | string
+  parent_backlink_id: number | null
+  medium_id: number | null
+  medium_account_name: string | null
+  platform_key: string
+  referring_url: string
+  referring_host: string
+  destination_url: string | null
+  target_content_id: number | null
+  anchor_text: string | null
+  link_rel: string | null
+  source_kind: string
+  published_at: string | null
+  backlink_verification_status: string
+  http_status: number | null
+  http_accessible: boolean | null
+  is_indexable: boolean | null
+  non_indexable_reason: string | null
+  google_index_status: string
+  google_request_status: string
+  indexnow_status: string
+  twoindex_status: string
+  twoindex_project_id: number | null
+  twoindex_provider_status: string | null
+  twoindex_last_http_status: number | null
+  twoindex_last_response: string | null
+  twoindex_retry_after_at: string | null
+  twoindex_submitted_at: string | null
+  last_checked_at: string | null
+  last_submitted_at: string | null
+  next_scheduled_check_at: string | null
+  google_property_url: string | null
+  gsc_verdict: string | null
+  gsc_coverage_state: string | null
+  gsc_indexing_state: string | null
+  gsc_robots_txt_state: string | null
+  gsc_page_fetch_state: string | null
+  gsc_google_canonical: string | null
+  gsc_user_canonical: string | null
+  gsc_last_crawl_time: string | null
+  gsc_inspection_result_url: string | null
+  gsc_search_console_url: string | null
+  google_requested_at: string | null
+  indexnow_last_http_status: number | null
+  indexnow_last_response: string | null
+  fetch_method: string | null
+  login_required: boolean
+  robots_txt_allowed: boolean | null
+  meta_robots: string | null
+  x_robots_tag: string | null
+  html_canonical_url: string | null
+  found_destination_url: string | null
+  found_anchor_text: string | null
+  found_link_rel: string | null
+  last_error: string | null
+}
+
+export interface IndexingSubmissionHistoryItem {
+  id: number
+  job_id: number | null
+  backlink_record_id: number
+  provider: string
+  action: string
+  url: string
+  host: string | null
+  outcome: string
+  http_status: number | null
+  retry_after_seconds: number | null
+  request_payload_json: Record<string, unknown> | null
+  response_payload_json: Record<string, unknown> | null
+  error_message: string | null
+  created_at: string
+}
+
+export interface BacklinkIndexingJob {
+  id: number
+  job_uuid: string
+  trigger: string
+  mode: 'standard' | 'twoindex'
+  status: 'queued' | 'processing' | 'deferred' | 'completed' | 'failed' | 'cancelled' | string
+  requested_count: number
+  processed_count: number
+  progress_count: number
+  verified_count: number
+  google_indexed_count: number
+  indexnow_accepted_count: number
+  twoindex_accepted_count: number
+  skipped_count: number
+  failed_count: number
+  attempt_count: number
+  max_attempts: number
+  deferred_reason: string | null
+  error_message: string | null
+  started_at: string | null
+  completed_at: string | null
+  created_at: string | null
+}
+
+export interface BacklinkIndexingFiltersMeta {
+  websites: Array<{ id: number; name: string }>
+  mediums: Array<{ id: number; account_name: string }>
+  platforms: Array<{ value: string; label: string }>
+  tiers: Array<{ value: string; label: string }>
+}
+
+export interface BacklinkIndexingListResponse {
+  items: BacklinkIndexingItem[]
+  meta: PaginationMeta
+  summary: BacklinkIndexingSummary
+  filters: BacklinkIndexingFiltersMeta
+  active_job: BacklinkIndexingJob | null
+  twoindex_available: boolean
+}
+
+export interface BacklinkIndexingDetailResponse {
+  item: BacklinkIndexingItem
+  history: IndexingSubmissionHistoryItem[]
+}
+
+export interface BacklinkBankListResponse {
+  items: BacklinkIndexingItem[]
+  meta: PaginationMeta
+}
+
+export interface IndexNowConfig {
+  id: number
+  name: string
+  hostname: string
+  indexnow_key: string
+  key_location: string
+  api_endpoint: string
+  is_enabled: boolean
+  host_verification_status: string
+  last_verified_at: string | null
+  last_verification_message: string | null
+  instructions: string[]
+}
+
+export interface HostVerificationResult {
+  id: number
+  provider_config_id: number
+  hostname: string
+  verification_method: string
+  key_location: string | null
+  expected_key: string | null
+  status: string
+  http_status: number | null
+  response_excerpt: string | null
+  error_message: string | null
+  checked_at: string
+}
+
+export interface GooglePropertyOption {
+  siteUrl: string
+  propertyType: 'domain' | 'url_prefix' | string
+  permissionLevel: string
+}
+
+export interface GoogleIndexingConfig {
+  id: number
+  name: string
+  auth_mode: 'service_account' | 'oauth' | 'website_reuse' | string
+  source_website_id: number | null
+  source_website_name: string | null
+  has_credentials: boolean
+  account_label: string | null
+  property_url: string | null
+  property_type: string | null
+  available_properties: GooglePropertyOption[]
+  connection_status: string
+  is_enabled: boolean
+  last_verified_at: string | null
+  last_verification_message: string | null
+}
+
+export interface GeneralIndexingSettings {
+  max_urls_per_run: number
+  requests_per_day: number
+  background_concurrency: number
+  recheck_frequency_hours: number
+  max_monitoring_days: number
+  auto_processing_enabled: boolean
+  skip_already_indexed: boolean
+  retry_limit: number
+}
+
+export interface TwoindexIntegrationSettings {
+  environment_enabled: boolean
+  token_configured: boolean
+  project_id: number | null
+  ready: boolean
+}
+
+export interface IndexingIntegrationsOverview {
+  indexnow_configs: IndexNowConfig[]
+  google_configs: GoogleIndexingConfig[]
+  twoindex: TwoindexIntegrationSettings
+  general: GeneralIndexingSettings
+  reusable_websites: Array<{
+    id: number
+    name: string
+    domain: string
+    gsc_property_url: string | null
+    gsc_property_verified_at: string | null
+    gsc_service_account_configured: boolean
+  }>
 }

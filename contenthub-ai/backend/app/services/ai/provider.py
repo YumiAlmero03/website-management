@@ -38,6 +38,7 @@ class ProviderGenerationResult:
     measured_output_tokens: int | None = None
     total_measured_tokens: int | None = None
     raw_usage_available: bool = False
+    completion_status: str | None = None
 
 
 class AiProviderClientProtocol(Protocol):
@@ -78,5 +79,6 @@ class AiProviderClientProtocol(Protocol):
         temperature: float = 0.4,
         max_output_tokens: int = 1500,
         timeout_seconds: int = 45,
+        allow_retries: bool = True,
     ) -> ProviderGenerationResult:
         ...

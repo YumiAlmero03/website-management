@@ -38,3 +38,26 @@ Reviewed the current working tree, project instructions, roadmap, current APIs a
 - The older offline Alembic SQL generation limitation at `20261127_0003` remains. Online upgrade and the dedicated MySQL migration tests provide the evidence for this work.
 
 Use [the Phase 5 manual QA guide](./PHASE_5_MANUAL_QA.md) for exact retest steps.
+
+## Blog Planner verification, December 7, 2026
+
+The current Blog Planner workflow and administrator retest steps are in [Blog Planner](./BLOG_PLANNER.md). This refinement applies to website articles opened from Keyword Research or Editorial Planner.
+
+| Acceptance check | Evidence |
+|---|---|
+| The homepage, two page or game links, and two existing blog links come from the registered website | Link tests cover eligible records, exact Markdown destinations, self-exclusion, duplicate URLs, and LocalAI response caching. |
+| Missing links and missing research block Gemini | Worker and research tests cover zero-request preflight failures, approval state, manual link replacement, evergreen topics, and current evidence. |
+| Sports predictions use traceable evidence | Research tests exercise verified fixture timestamps, PBA and NBA source relevance, missing fixture data, and original reference URLs. |
+| One structured response supplies the full draft and usage | Worker tests verify title, keyword, links, ending, measured usage, one provider call, disabled SDK retries, and draft reuse. |
+| Failed output is available for manual review | Worker tests verify preserved invalid Markdown, exact issues, incomplete responses, and explicit correction. Authenticated Chrome with a loopback fixture exercised link selection, the current validation results, and the confirmation before changing a draft. |
+
+- Ruff and 244 non-MySQL backend tests passed. The isolated MySQL schema upgraded from `20261203_0020` to `20261207_0021`, and the SQL for that migration generated successfully. A rollback-protected worker run with fixture providers persisted all five links, logged one generation call and measured token usage, and returned the eligible Content Library records. Five isolated MySQL regression tests passed for editorial planning, backlink exclusions, scheduling, and Telegraph.
+- All 47 Vitest tests, Nuxt type checking, and a production build passed. A FastAPI and built Nuxt smoke run verified liveness, SSR login, and HTTP 401 for anonymous access to the replacement link and Fix with AI endpoints.
+- The provider and sports tests used fixtures. Live Gemini, LocalAI, and sports source behavior remain to be verified with configured accounts and sources.
+
+## Banned words and phrases verification, December 9, 2026
+
+- Authenticated Settings API tests cover search, add, edit, disable, delete, normalized duplicates, and atomic bulk import. CSRF and administrator authorization checks cover writes.
+- Generation tests exercise one-pass Blog Planner review, zero-request primary keyword preflight, authorized Blog Planner and Editorial corrections, and social captions. Python validation tests cover case, whitespace, whole phrases, Markdown formatting, section counts, URL destinations, and technical identifiers.
+- The isolated MySQL schema at revision `20261207_0023` contains the global-list table from `20261207_0022` and the nullable article and social violation columns. Rollback-protected checks exercised CRUD, database uniqueness, and reopening article and social review details across sessions. Offline upgrade and downgrade SQL also rendered for `20261207_0022`.
+- Ruff, 268 non-MySQL backend tests, five isolated MySQL regressions, 54 Vitest tests, Nuxt type checking, and the production build passed. Authenticated Chrome exercised Settings persistence on reload, article highlights and the correction confirmation, and social review details against a loopback fixture. AI responses used fixtures.

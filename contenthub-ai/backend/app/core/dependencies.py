@@ -16,6 +16,7 @@ from app.repositories.activity_log_repo import (
     SQLAlchemyActivityLogRepository,
 )
 from app.repositories.ai_repo import AiRepositoryProtocol, SQLAlchemyAiRepository
+from app.repositories.banned_word_repo import SQLAlchemyBannedWordRepository
 from app.repositories.category_repo import (
     SQLAlchemyWebsiteCategoryRepository,
     WebsiteCategoryRepositoryProtocol,
@@ -65,6 +66,8 @@ from app.services.ai.management_service import AiManagementService
 from app.services.ai.prompt_service import PromptManagerService
 from app.services.ai.provider import AiProviderClientProtocol
 from app.services.auth_service import AuthenticatedSession, AuthService
+from app.services.backlink_indexing.service import BacklinkIndexingManagerService
+from app.services.banned_word_service import BannedWordService
 from app.services.category_service import WebsiteCategoryService
 from app.services.content_approval_service import ContentApprovalService
 from app.services.content_service import ContentService
@@ -286,6 +289,12 @@ def get_settings_service(
     )
 
 
+def get_banned_word_service(
+    db: Annotated[Session, Depends(get_db_session)],
+) -> BannedWordService:
+    return BannedWordService(SQLAlchemyBannedWordRepository(db))
+
+
 def get_health_service(
     settings: Annotated[Settings, Depends(get_app_settings)],
     db_checker: Annotated[Callable[[], DatabaseDiagnostic], Depends(get_db_health_checker)],
@@ -480,6 +489,9 @@ def get_ai_generation_service(
     settings_service: Annotated[SettingsService, Depends(get_settings_service)],
     provider_client: Annotated[AiProviderClientProtocol, Depends(get_ai_provider_client)],
     dispatcher: Annotated[AiJobDispatcher, Depends(get_ai_job_dispatcher)],
+    image_generation_service: Annotated[
+        SocialImageGenerationService, Depends(get_social_image_generation_service)
+    ],
     keyword_approval_repo: Annotated[
         KeywordApprovalRepositoryProtocol, Depends(get_keyword_approval_repo)
     ],
@@ -498,6 +510,7 @@ def get_ai_generation_service(
         settings_service=settings_service,
         provider_client=provider_client,
         dispatcher=dispatcher,
+        image_generation_service=image_generation_service,
         keyword_approval_repo=keyword_approval_repo,
         editorial_repo=editorial_repo,
     )
@@ -671,6 +684,19 @@ def get_indexing_service(
     fetcher: Annotated[SafeHttpFetcher, Depends(get_http_fetcher)],
 ) -> IndexingService:
     return IndexingService(
+        db=db,
+        settings=settings,
+        health_service=HealthService(settings=settings),
+        fetcher=fetcher,
+    )
+
+
+def get_backlink_indexing_service(
+    db: Annotated[Session, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_app_settings)],
+    fetcher: Annotated[SafeHttpFetcher, Depends(get_http_fetcher)],
+) -> BacklinkIndexingManagerService:
+    return BacklinkIndexingManagerService(
         db=db,
         settings=settings,
         health_service=HealthService(settings=settings),

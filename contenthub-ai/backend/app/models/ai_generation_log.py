@@ -36,10 +36,10 @@ class AiGenerationLog(Base):
         ForeignKey("ai_generation_jobs.id", name="fk_ai_logs_job_id", ondelete="SET NULL"),
         nullable=True,
     )
-    ai_provider_id: Mapped[int] = mapped_column(
+    ai_provider_id: Mapped[int | None] = mapped_column(
         BigInteger,
-        ForeignKey("ai_providers.id", name="fk_ai_logs_provider_id", ondelete="RESTRICT"),
-        nullable=False,
+        ForeignKey("ai_providers.id", name="fk_ai_logs_provider_id", ondelete="SET NULL"),
+        nullable=True,
     )
     prompt_template_id: Mapped[int | None] = mapped_column(
         BigInteger,

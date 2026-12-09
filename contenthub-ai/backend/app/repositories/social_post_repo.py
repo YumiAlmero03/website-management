@@ -110,7 +110,7 @@ class SQLAlchemySocialPostRepository:
             if view == "drafts":
                 filters.append(SocialPost.status != "archived")
             elif view == "pending_review":
-                filters.append(SocialPost.status == "pending_review")
+                filters.append(SocialPost.status.in_(("pending_review", "needs_review")))
             elif view == "approved":
                 filters.append(
                     (SocialPost.status == "approved")
@@ -210,7 +210,7 @@ class SQLAlchemySocialPostRepository:
         return {
             "total_drafts": total,
             "drafts": total - archived,
-            "pending_review": counts.get("pending_review", 0),
+            "pending_review": counts.get("pending_review", 0) + counts.get("needs_review", 0),
             "approved": counts.get("approved", 0),
             "rejected": counts.get("rejected", 0),
             "generation_failed": counts.get("generation_failed", 0),

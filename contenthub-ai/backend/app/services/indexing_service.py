@@ -17,11 +17,12 @@ import httpx
 from bs4 import BeautifulSoup
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding
-from sqlalchemy import LargeBinary, cast, func, literal, or_, select
+from sqlalchemy import LargeBinary, and_, cast, func, literal, or_, select
 from sqlalchemy.orm import Session
 
 from app.config import BACKEND_ROOT, Settings
 from app.core.exceptions import ConflictError, NotFoundError, ValidationAppError
+from app.core.logging import get_logger
 from app.core.security import decrypt_secret
 from app.models.activity_log import ActivityLog
 from app.models.base import utc_now_naive
@@ -46,6 +47,66 @@ from app.services.publishers.backlinks import (
 )
 from app.services.scanner.exceptions import ScannerError, SSRFBlockedError
 from app.services.scanner.security import SafeHttpFetcher
+
+logger = get_logger("indexing")
+
+_GOOGLE_UNINDEXED_COVERAGE = {
+    "crawled - currently not indexed",
+    "discovered - currently not indexed",
+    "url is unknown to google",
+}
+_GOOGLE_INELIGIBLE_COVERAGE_MARKERS = (
+    "blocked",
+    "canonical",
+    "duplicate",
+    "noindex",
+    "not found",
+    "redirect",
+    "server error",
+    "soft 404",
+)
+
+
+def google_index_classification(
+    index_result: dict[str, Any], *, inspection_url: str | None = None,
+) -> str:
+    verdict = str(index_result.get("verdict") or "").strip().upper()
+    coverage = str(index_result.get("coverageState") or "").casefold()
+    coverage = " ".join(coverage.replace("–", "-").replace("—", "-").split())
+    indexed = verdict == "PASS" and "not indexed" not in coverage and (
+        coverage == "submitted and indexed" or coverage.startswith(("indexed", "url is on google"))
+    )
+    if inspection_url:
+        canonical_fields = ("googleCanonical",) if indexed else ("googleCanonical", "userCanonical")
+        try:
+            target = IndexingService._normalized_url(inspection_url)
+            for field in canonical_fields:
+                canonical = index_result.get(field)
+                if (
+                    isinstance(canonical, str)
+                    and canonical.strip()
+                    and IndexingService._normalized_url(canonical) != target
+                ):
+                    return "ineligible"
+        except ValueError:
+            return "ineligible"
+
+    if indexed:
+        return "indexed"
+    if verdict not in {"NEUTRAL", "FAIL"} or not coverage:
+        return "unknown"
+
+    indexing_state = index_result.get("indexingState")
+    robots_state = index_result.get("robotsTxtState")
+    fetch_state = index_result.get("pageFetchState")
+    if (
+        any(marker in coverage for marker in _GOOGLE_INELIGIBLE_COVERAGE_MARKERS)
+        or str(indexing_state or "").startswith("BLOCKED_")
+        or robots_state == "DISALLOWED"
+        or (fetch_state and fetch_state not in ("SUCCESSFUL", "PAGE_FETCH_STATE_UNSPECIFIED"))
+    ):
+        return "ineligible"
+    return "not_indexed" if coverage in _GOOGLE_UNINDEXED_COVERAGE else "unknown"
 
 
 class IndexingQuotaExceeded(RuntimeError):
@@ -213,6 +274,18 @@ class IndexingService:
         verified_at = utc_now_naive()
         website.gsc_property_verified_at = verified_at
         self.db.commit()
+        logger.info(
+            "Google account verified for website #%s (%s)",
+            website.id,
+            property_url,
+            extra={
+                "structured_extra": {
+                    "website_id": website.id,
+                    "property_url": property_url,
+                    "account_email": account_email,
+                }
+            },
+        )
         return {
             "connected": True,
             "account_email": account_email,
@@ -672,6 +745,7 @@ class IndexingService:
         service_account_json: str | None = None,
         *,
         scope: str | None = None,
+        transport: httpx.BaseTransport | None = None,
     ) -> str:
         raw = (
             (service_account_json or "").strip()
@@ -712,11 +786,24 @@ class IndexingService:
         key = serialization.load_pem_private_key(key_data.encode(), password=None)
         signature = key.sign(signing_input.encode(), padding.PKCS1v15(), hashes.SHA256())
         jwt = f"{signing_input}.{base64.urlsafe_b64encode(signature).rstrip(b'=').decode()}"
-        response = httpx.post(
-            token_uri,
-            data={"grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer", "assertion": jwt},
-            timeout=30,
-        )
+        if transport is not None:
+            with httpx.Client(transport=transport, timeout=30.0) as client:
+                response = client.post(
+                    token_uri,
+                    data={
+                        "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+                        "assertion": jwt,
+                    },
+                )
+        else:
+            response = httpx.post(
+                token_uri,
+                data={
+                    "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+                    "assertion": jwt,
+                },
+                timeout=30,
+            )
         response.raise_for_status()
         token = str(response.json().get("access_token") or "").strip()
         if not token:
@@ -728,9 +815,10 @@ class IndexingService:
         service_account_json: str,
         *,
         scope: str | None = None,
+        transport: httpx.BaseTransport | None = None,
     ) -> str:
         """Return an OAuth access token for a verified service account and scope."""
-        return self._get_access_token(service_account_json, scope=scope)
+        return self._get_access_token(service_account_json, scope=scope, transport=transport)
 
     @staticmethod
     def _parse_google_error_details(response: httpx.Response) -> tuple[str, list[str]]:
@@ -874,6 +962,7 @@ class IndexingService:
         if job is None:
             raise NotFoundError(f"Indexing job #{job_id} not found.")
         managed = job.job_uuid.startswith(MANAGED_RECHECK_PREFIX)
+        full_scan = job.job_uuid.startswith("fullscan-")
         if managed and job.job_uuid != f"{MANAGED_RECHECK_PREFIX}{automation_run_id}":
             raise ConflictError("Run this managed indexing job through its Automation owner.")
         if job.status not in {"queued", "deferred"}:
@@ -892,6 +981,21 @@ class IndexingService:
         job.started_at = utc_now_naive()
         job.heartbeat_at = utc_now_naive()
         self.db.commit()
+        logger.info(
+            "Executing indexing job #%s for website #%s (total_urls=%s, resumed_at=%s)",
+            job.id,
+            job.website_id,
+            len(job.content_ids_json),
+            job.progress_count,
+            extra={
+                "structured_extra": {
+                    "job_id": job.id,
+                    "website_id": job.website_id,
+                    "total_urls": len(job.content_ids_json),
+                    "progress_count": job.progress_count,
+                }
+            },
+        )
         website = self.db.get(Website, job.website_id)
         if website is None:
             job.status = "failed"
@@ -912,7 +1016,17 @@ class IndexingService:
                 self.db.commit()
                 continue
             url = content.url.strip()
-            if content.google_index_status == "indexed":
+            if (
+                (not full_scan and content.google_index_status == "indexed")
+                or (
+                    full_scan
+                    and (
+                        content.website_id != job.website_id
+                        or content.is_excluded
+                        or content.extraction_status != "extracted"
+                    )
+                )
+            ):
                 job.skipped_count += 1
                 job.progress_count += 1
                 job.processed_count += 1
@@ -1019,26 +1133,29 @@ class IndexingService:
                 self.db.commit()
                 continue
 
-            index_result = (inspection.get("inspectionResult") or {}).get("indexStatusResult") or {}
+            result = inspection.get("inspectionResult") if isinstance(inspection, dict) else None
+            raw_index_result = result.get("indexStatusResult") if isinstance(result, dict) else None
+            index_result = raw_index_result if isinstance(raw_index_result, dict) else {}
             verdict = str(index_result.get("verdict") or "").strip()
             coverage = str(index_result.get("coverageState") or "").strip()
             content.google_index_verdict = verdict
             content.google_index_coverage_state = coverage
             content.google_index_inspection_json = inspection
 
-            verdict_pass = verdict.upper() == "PASS"
-            coverage_indexed = "indexed" in coverage.lower()
-            if verdict_pass and coverage_indexed:
+            classification = google_index_classification(index_result, inspection_url=url)
+            if classification == "indexed":
                 content.google_index_status = "indexed"
                 content.google_index_verified_at = now
                 job.indexed_count += 1
                 outcome = "indexed"
-            elif technical["status"] == "ready":
+            elif classification == "not_indexed" and technical["status"] == "ready":
                 content.google_index_status = "ready_to_request"
                 job.ready_count += 1
                 outcome = "ready"
             else:
-                content.google_index_status = "technical_issue"
+                content.google_index_status = (
+                    "failed" if classification == "unknown" else "technical_issue"
+                )
                 job.failed_count += 1
                 outcome = "failed"
 
@@ -1071,12 +1188,34 @@ class IndexingService:
             self.db.commit()
             return job
 
-        if verify_backlinks and not self.settings.automation_managed_schedules:
+        if verify_backlinks and not full_scan and not self.settings.automation_managed_schedules:
             self._verify_published_backlinks(job.website_id)
         job.status = "completed"
         job.completed_at = utc_now_naive()
         self.db.commit()
         self.db.refresh(job)
+        logger.info(
+            "Completed indexing job #%s for website #%s: "
+            "processed=%s indexed=%s ready=%s failed=%s skipped=%s",
+            job.id,
+            job.website_id,
+            job.processed_count,
+            job.indexed_count,
+            job.ready_count,
+            job.failed_count,
+            job.skipped_count,
+            extra={
+                "structured_extra": {
+                    "job_id": job.id,
+                    "website_id": job.website_id,
+                    "processed": job.processed_count,
+                    "indexed": job.indexed_count,
+                    "ready": job.ready_count,
+                    "failed": job.failed_count,
+                    "skipped": job.skipped_count,
+                }
+            },
+        )
         return job
 
     @staticmethod
@@ -1296,6 +1435,19 @@ class IndexingService:
             ):
                 seen.add(normalized)
                 unique.append(str(raw).strip())
+        logger.info(
+            "Discovered %s authorized sitemap(s) for website #%s (from %s candidate(s))",
+            len(unique),
+            website.id,
+            len(candidates),
+            extra={
+                "structured_extra": {
+                    "website_id": website.id,
+                    "candidates": len(candidates),
+                    "authorized_sitemaps": len(unique),
+                }
+            },
+        )
         return unique
 
     def inspect_after_full_scan(
@@ -1306,7 +1458,7 @@ class IndexingService:
         candidate_content_ids: list[int] | None = None,
         execute_inline: bool = False,
     ) -> dict[str, Any]:
-        """Queue or execute a Google URL Inspection check for uninspected URLs after a full scan."""
+        """Queue a Search Console check for extracted pages after a full scan."""
         website = self.db.get(Website, website_id, with_for_update=True)
         if not self._has_verified_credentials(website):
             return {
@@ -1331,21 +1483,30 @@ class IndexingService:
                 "reason": "Daily Search Console inspection quota limit reached.",
             }
 
+        day_start, _, _ = self._local_day_window_utc()
         rows = list(
             self.db.scalars(
                 select(WebsiteContent)
                 .where(
                     WebsiteContent.website_id == website_id,
                     WebsiteContent.is_excluded.is_(False),
-                    WebsiteContent.extraction_status != "failed",
-                    WebsiteContent.google_index_status == "uninspected",
+                    WebsiteContent.extraction_status == "extracted",
+                    WebsiteContent.google_index_status.not_in(("queued", "pending")),
+                    or_(
+                        WebsiteContent.google_index_last_attempt_at.is_(None),
+                        WebsiteContent.google_index_last_attempt_at < day_start,
+                    ),
                 )
-                .order_by(WebsiteContent.first_discovered_at.desc(), WebsiteContent.id.asc())
+                .order_by(
+                    WebsiteContent.google_index_last_attempt_at.asc(),
+                    WebsiteContent.first_discovered_at.desc(),
+                    WebsiteContent.id.asc(),
+                )
             )
         )
         priority_ids = set(candidate_content_ids or [])
         if priority_ids:
-            rows.sort(key=lambda row: (0 if row.id in priority_ids else 1, row.id))
+            rows.sort(key=lambda row: row.id not in priority_ids)
 
         selected: list[WebsiteContent] = []
         seen_urls: set[str] = set()
@@ -1364,7 +1525,7 @@ class IndexingService:
             return {
                 "started": False,
                 "queued_count": 0,
-                "reason": "All eligible URLs already have a Google Index status.",
+                "reason": "No extracted URLs are due for Google Search Console inspection today.",
             }
 
         job_prefix = f"fullscan-{scan_id}-" if scan_id is not None else "fullscan-"
@@ -1372,7 +1533,7 @@ class IndexingService:
             website_id,
             selected,
             job_uuid=f"{job_prefix}{uuid.uuid4().hex[:16]}",
-            mark_queued=True,
+            mark_queued=False,
         )
         if execute_inline:
             done = self.execute_job(job.id, verify_backlinks=False)
@@ -1390,8 +1551,6 @@ class IndexingService:
         except OSError as exc:
             job.status = "failed"
             job.error_message = f"Worker launch failed: {exc}"[:500]
-            for row in selected:
-                row.google_index_status = "uninspected"
             self.db.commit()
             return {
                 "started": False,
@@ -1407,8 +1566,8 @@ class IndexingService:
                 action="scan.google_index_queued",
                 level="info",
                 message=(
-                    f"Queued Google Index check for {len(selected)} uninspected URL(s) "
-                    f"after full scan of '{website.name}'."
+                    f"Queued Google Index check for {len(selected)} extracted URL(s) "
+                    f"from the scan of '{website.name}'."
                 ),
                 metadata_json={
                     "website_id": website_id,
@@ -1449,44 +1608,99 @@ class IndexingService:
         )
         remaining = max(0, daily_limit - int(submitted_today))
         if remaining <= 0:
+            logger.info(
+                "Website #%s reached daily Google submission limit (%s/%s)",
+                website.id,
+                submitted_today,
+                daily_limit,
+                extra={
+                    "structured_extra": {
+                        "website_id": website.id,
+                        "submitted_today": int(submitted_today),
+                        "daily_limit": daily_limit,
+                    }
+                },
+            )
             return []
 
         retry_cutoff = now - timedelta(hours=20)
-        rows = list(
-            self.db.scalars(
-                select(WebsiteContent)
-                .where(
-                    WebsiteContent.website_id == website.id,
-                    WebsiteContent.is_excluded.is_(False),
-                    WebsiteContent.extraction_status != "failed",
-                    WebsiteContent.google_index_status != "indexed",
-                    or_(
-                        WebsiteContent.google_index_last_submitted_at.is_(None),
+        # The last inspection outcome must still belong to the exact URL being sent.
+        latest_inspection_id = (
+            select(IndexingHistory.id)
+            .where(
+                IndexingHistory.website_content_id == WebsiteContent.id,
+                IndexingHistory.outcome.not_in(("request_recorded", "submitted", "submit_failed")),
+            )
+            .order_by(IndexingHistory.id.desc())
+            .limit(1)
+            .correlate(WebsiteContent)
+            .scalar_subquery()
+        )
+        rows = self.db.scalars(
+            select(WebsiteContent)
+            .join(IndexingHistory, IndexingHistory.id == latest_inspection_id)
+            .where(
+                WebsiteContent.website_id == website.id,
+                WebsiteContent.is_excluded.is_(False),
+                WebsiteContent.extraction_status == "extracted",
+                WebsiteContent.google_index_status.in_(("ready_to_request", "not_indexed")),
+                IndexingHistory.outcome == "ready",
+                cast(IndexingHistory.url, LargeBinary)
+                == cast(func.trim(WebsiteContent.url), LargeBinary),
+                or_(
+                    WebsiteContent.google_index_last_submitted_at.is_(None),
+                    and_(
                         WebsiteContent.google_index_last_submitted_at < retry_cutoff,
+                        IndexingHistory.created_at > WebsiteContent.google_index_last_submitted_at,
                     ),
                 )
-                .order_by(
-                    (WebsiteContent.google_index_status == "ready_to_request").desc(),
-                    (WebsiteContent.google_index_status == "not_indexed").desc(),
-                    WebsiteContent.google_index_last_submitted_at.is_(None).desc(),
-                    WebsiteContent.google_index_last_submitted_at.asc(),
-                    WebsiteContent.first_discovered_at.desc(),
-                    WebsiteContent.id.asc(),
-                )
+            )
+            .order_by(
+                (WebsiteContent.google_index_status == "ready_to_request").desc(),
+                WebsiteContent.google_index_last_submitted_at.is_(None).desc(),
+                WebsiteContent.google_index_last_submitted_at.asc(),
+                WebsiteContent.first_discovered_at.desc(),
+                WebsiteContent.id.asc(),
             )
         )
         selected: list[WebsiteContent] = []
         seen: set[str] = set()
         for row in rows:
-            normalized = self._normalized_url(row.url)
+            url = row.url.strip()
+            normalized = self._normalized_url(url)
             if not normalized or normalized in seen:
                 continue
-            if not self._property_authorizes(website, row.url.strip()):
+            if not self._property_authorizes(website, url):
+                continue
+            if row.canonical_url and self._normalized_url(row.canonical_url) != normalized:
+                continue
+            inspection = row.google_index_inspection_json
+            result = inspection.get("inspectionResult") if isinstance(inspection, dict) else None
+            index_result = result.get("indexStatusResult") if isinstance(result, dict) else None
+            if not isinstance(index_result, dict) or google_index_classification(
+                index_result, inspection_url=url,
+            ) != "not_indexed":
                 continue
             seen.add(normalized)
             selected.append(row)
             if len(selected) >= remaining:
                 break
+        logger.info(
+            "Selected %s URL(s) for Google submission on website #%s "
+            "(submitted_today=%s, remaining=%s)",
+            len(selected),
+            website.id,
+            int(submitted_today),
+            remaining,
+            extra={
+                "structured_extra": {
+                    "website_id": website.id,
+                    "selected_count": len(selected),
+                    "submitted_today": int(submitted_today),
+                    "remaining_budget": remaining,
+                }
+            },
+        )
         return selected
 
     def _submit_urls_batch(
@@ -1509,6 +1723,20 @@ class IndexingService:
         except (httpx.HTTPError, RuntimeError, TypeError, ValueError) as exc:
             counts["failed"] = len(selected)
             counts["permission_denied"] = "scope" in str(exc).lower() or "403" in str(exc)
+            logger.warning(
+                "Google Indexing API token error on website #%s (%s): %s",
+                website.id,
+                type(exc).__name__,
+                exc,
+                extra={
+                    "structured_extra": {
+                        "website_id": website.id,
+                        "trigger": trigger,
+                        "targeted": len(selected),
+                        "permission_denied": counts["permission_denied"],
+                    }
+                },
+            )
             first = selected[0]
             self.db.add(
                 IndexingHistory(
@@ -1547,6 +1775,12 @@ class IndexingService:
                 )
             except IndexingQuotaExceeded as exc:
                 counts["quota_exceeded"] = True
+                logger.warning(
+                    "Google Indexing API quota exceeded on website #%s at URL %s",
+                    website.id,
+                    url,
+                    extra={"structured_extra": {"website_id": website.id, "url": url}},
+                )
                 self.db.add(
                     IndexingHistory(
                         website_id=website.id,
@@ -1563,6 +1797,13 @@ class IndexingService:
             except IndexingPermissionDenied as exc:
                 counts["permission_denied"] = True
                 counts["failed"] += 1
+                logger.warning(
+                    "Google Indexing API permission denied on website #%s at URL %s: %s",
+                    website.id,
+                    url,
+                    exc,
+                    extra={"structured_extra": {"website_id": website.id, "url": url}},
+                )
                 self.db.add(
                     IndexingHistory(
                         website_id=website.id,
@@ -1578,6 +1819,14 @@ class IndexingService:
                 break
             except (httpx.HTTPError, RuntimeError, TypeError, ValueError) as exc:
                 counts["failed"] += 1
+                logger.warning(
+                    "Google Indexing API submission error on website #%s at URL %s (%s): %s",
+                    website.id,
+                    url,
+                    type(exc).__name__,
+                    exc,
+                    extra={"structured_extra": {"website_id": website.id, "url": url}},
+                )
                 self.db.add(
                     IndexingHistory(
                         website_id=website.id,
@@ -1590,6 +1839,23 @@ class IndexingService:
                         error_message=str(exc)[:500],
                     )
                 )
+        logger.info(
+            "Google URL submission batch finished for website #%s: "
+            "submitted=%s failed=%s quota_exceeded=%s permission_denied=%s",
+            website.id,
+            counts["submitted"],
+            counts["failed"],
+            counts["quota_exceeded"],
+            counts["permission_denied"],
+            extra={
+                "structured_extra": {
+                    "website_id": website.id,
+                    "trigger": trigger,
+                    "targeted": len(selected),
+                    **counts,
+                }
+            },
+        )
         return counts
 
     def _submit_sitemaps_batch(
@@ -1624,6 +1890,26 @@ class IndexingService:
             except (IndexingQuotaExceeded, IndexingPermissionDenied, httpx.HTTPError, RuntimeError) as exc:  # noqa: E501
                 failed += 1
                 last_error = str(exc)[:300]
+                logger.warning(
+                    "GSC sitemap submission failed for website #%s (%s): %s",
+                    website.id,
+                    sm_url,
+                    last_error,
+                    extra={"structured_extra": {"website_id": website.id, "sitemap_url": sm_url}},
+                )
+        logger.info(
+            "GSC sitemap batch finished for website #%s: submitted=%s failed=%s",
+            website.id,
+            submitted,
+            failed,
+            extra={
+                "structured_extra": {
+                    "website_id": website.id,
+                    "submitted": submitted,
+                    "failed": failed,
+                }
+            },
+        )
         return submitted, failed, last_error
 
     def submit_website_to_google(
@@ -1641,10 +1927,31 @@ class IndexingService:
         )
         guardian = self.health_service.get_system_resources()
         if guardian.guardian_status == "critical":
+            logger.warning(
+                "Deferred Google submission for website #%s (%s): Resource Guardian critical",
+                website.id,
+                website.name,
+                extra={"structured_extra": {"website_id": website.id, "trigger": trigger}},
+            )
             if trigger == "manual":
                 raise ConflictError(
                     "Resource Guardian is under critical pressure; retry Google submission shortly."
                 )
+            self.db.add(
+                ActivityLog(
+                    user_id=None,
+                    actor_type="scheduler",
+                    category="indexing",
+                    action="indexing.google_submission_deferred",
+                    level="warning",
+                    message=(
+                        f"[{website.name}] Deferred scheduled Google submission due to "
+                        "Resource Guardian critical load."
+                    ),
+                    metadata_json={"website_id": website.id, "trigger": trigger},
+                )
+            )
+            self.db.commit()
             return {
                 "website_id": website_id,
                 "status": "deferred",
@@ -1750,6 +2057,17 @@ class IndexingService:
             )
         )
         self.db.commit()
+        logger.info(
+            "Google submission finished for website #%s (%s): status=%s urls=%s/%s sitemaps=%s/%s",
+            website.id,
+            website.name,
+            status,
+            urls_submitted,
+            urls_targeted,
+            sitemaps_submitted,
+            len(sitemap_urls),
+            extra={"structured_extra": {"website_id": website.id, **summary_data}},
+        )
         return {"website_id": website_id, **summary_data, "ran_at": ran_at}
 
     def run_scheduled_google_submissions(
@@ -1773,6 +2091,20 @@ class IndexingService:
                 )
                 .order_by(Website.id.asc())
             )
+        )
+        logger.debug(
+            "Evaluating website Google submission schedules "
+            "(local_time=%s, enabled_sites=%s, force=%s)",
+            now_local.strftime("%Y-%m-%d %H:%M"),
+            len(websites),
+            force,
+            extra={
+                "structured_extra": {
+                    "local_time": now_local.isoformat(),
+                    "enabled_sites": len(websites),
+                    "force": force,
+                }
+            },
         )
         results: list[dict[str, Any]] = []
         ran = 0
@@ -1799,9 +2131,28 @@ class IndexingService:
                 and last_sub.replace(tzinfo=UTC).astimezone(tz).date() == today_local
             )
             if not due_now or (ran_today and not force):
+                skip_reason = "already_ran_today" if ran_today else "not_due_yet"
+                logger.debug(
+                    "Skipping scheduled Google submission for website #%s (%s): "
+                    "%s (scheduled=%02d:%02d, now=%02d:%02d)",
+                    site.id,
+                    site.name,
+                    skip_reason,
+                    sched_hour,
+                    sched_min,
+                    now_local.hour,
+                    now_local.minute,
+                )
                 skipped += 1
                 continue
             if not self._has_verified_credentials(site):
+                logger.warning(
+                    "Skipping scheduled Google submission for website #%s (%s): "
+                    "GSC credentials not verified",
+                    site.id,
+                    site.name,
+                    extra={"structured_extra": {"website_id": site.id, "reason": "unverified"}},
+                )
                 skipped += 1
                 results.append(
                     {
@@ -1827,6 +2178,27 @@ class IndexingService:
             if outcome["status"] in {"failed", "quota_exceeded"}:
                 failed += 1
 
+        if ran > 0 or failed > 0 or force:
+            logger.info(
+                "Scheduled Google submission pass complete: "
+                "evaluated=%s ran=%s skipped=%s failed=%s urls=%s sitemaps=%s",
+                len(websites),
+                ran,
+                skipped,
+                failed,
+                total_urls_submitted,
+                total_sitemaps_submitted,
+                extra={
+                    "structured_extra": {
+                        "evaluated": len(websites),
+                        "ran": ran,
+                        "skipped": skipped,
+                        "failed": failed,
+                        "total_urls_submitted": total_urls_submitted,
+                        "total_sitemaps_submitted": total_sitemaps_submitted,
+                    }
+                },
+            )
         return {
             "evaluated": len(websites),
             "ran": ran,

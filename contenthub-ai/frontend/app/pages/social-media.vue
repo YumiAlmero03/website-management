@@ -108,6 +108,12 @@ const stats = ref<SocialPostStats>({
 const platforms = ref<PlatformItem[]>([])
 const allProfiles = ref<SocialProfileItem[]>([])
 
+function isRandomSocialPost(
+  post: Pick<SocialPostItem, 'website_content_id' | 'target_url_with_utm'> | null | undefined,
+): boolean {
+  return Boolean(post && !post.website_content_id && !post.target_url_with_utm)
+}
+
 const loading = ref(true)
 const errorMessage = ref<string | null>(null)
 const savingActionId = ref<number | null>(null)
@@ -717,10 +723,11 @@ async function saveEditedDraft() {
     }
 
     toast.add({
-      title: updated.status === 'pending_review' && editTarget.value.status === 'approved'
+      title: updated.status === 'needs_review' ? 'Draft saved · Needs Review'
+        : updated.status === 'pending_review' && editTarget.value.status === 'approved'
         ? 'Draft updated — re-approval required before publish'
         : `Saved draft revision v${updated.current_version}`,
-      color: 'success',
+      color: updated.status === 'needs_review' ? 'warning' : 'success',
     })
     editModalOpen.value = false
     await Promise.all([loadPosts(), loadMetadata()])
@@ -750,6 +757,9 @@ async function approvePost(post: SocialPostItem) {
       description: extractErrorMessage(err, 'Could not approve draft.'),
       color: 'error',
     })
+    if ((err as { statusCode?: number } | null)?.statusCode === 422) {
+      await Promise.all([loadPosts(), loadMetadata()])
+    }
   }
   finally {
     savingActionId.value = null
@@ -1400,7 +1410,12 @@ onMounted(async () => {
                   <span class="font-mono text-[10px] text-slate-400">v{{ post.current_version }}</span>
                 </div>
                 <p class="mt-1 text-[11px] text-slate-500">
-                  Website: <strong>{{ post.website_name }}</strong>
+                  <template v-if="isRandomSocialPost(post)">
+                    Type: <strong>Random</strong>
+                  </template>
+                  <template v-else>
+                    Website: <strong>{{ post.website_name }}</strong>
+                  </template>
                   <template v-if="post.source_title">
                     · Article:
                     <NuxtLink v-if="post.website_content_id" :to="`/content-library/${post.website_content_id}`" class="text-teal-600 hover:underline dark:text-teal-400">
@@ -1429,7 +1444,7 @@ onMounted(async () => {
               :platform-key="post.platform_key"
               :platform-display-name="post.platform_display_name"
               :profile-name="post.social_profile_name"
-              :website-name="post.website_name"
+              :website-name="isRandomSocialPost(post) ? 'Random' : post.website_name"
               :title="post.title"
               :caption="post.caption"
               :cta-text="post.cta_text"
@@ -1544,6 +1559,10 @@ onMounted(async () => {
             <div v-if="post.validation_warnings.length > 0" class="space-y-0.5 text-[11px] text-amber-700 dark:text-amber-300">
               <p v-for="warn in post.validation_warnings" :key="warn">• {{ warn }}</p>
             </div>
+            <BannedWordViolations :violations="post.banned_word_violations" />
+            <p v-if="post.status === 'needs_review' && post.banned_word_violations?.length" class="text-xs text-muted">
+              Edit the draft and remove the flagged wording before approval.
+            </p>
           </div>
 
           <!-- Action Footer -->
@@ -1583,7 +1602,7 @@ onMounted(async () => {
             <div class="flex flex-wrap gap-1">
               <!-- Approval Workflow -->
               <UButton
-                v-if="post.status !== 'approved' && post.status !== 'generation_failed'"
+                v-if="!['approved', 'generation_failed', 'needs_review'].includes(post.status)"
                 color="success"
                 variant="subtle"
                 size="xs"
@@ -1594,7 +1613,7 @@ onMounted(async () => {
                 Approve
               </UButton>
               <UButton
-                v-if="post.status === 'pending_review'"
+                v-if="['pending_review', 'needs_review'].includes(post.status)"
                 color="warning"
                 variant="subtle"
                 size="xs"
@@ -1719,7 +1738,7 @@ onMounted(async () => {
             </tr>
             <tr v-for="rec in historyItems" :key="rec.id">
               <td class="px-4 py-2.5">
-                <p class="font-medium text-slate-900 dark:text-slate-100">{{ rec.website_name }}</p>
+                <p class="font-medium text-slate-900 dark:text-slate-100">{{ rec.website_content_id ? rec.website_name : 'Random' }}</p>
                 <p class="text-[11px] text-slate-500">{{ rec.profile_name }}</p>
               </td>
               <td class="px-4 py-2.5">
@@ -1776,6 +1795,7 @@ onMounted(async () => {
           >
             Material edits to an approved draft invalidate approval and cancel pending schedules until re-approved.
           </div>
+          <BannedWordViolations :violations="editTarget?.banned_word_violations" />
           <div v-if="editTarget?.platform_key === 'pinterest' || editTarget?.platform_key === 'google_business_profile'">
             <label class="mb-1 block font-medium">Post / Pin Title</label>
             <UInput v-model="editForm.title" size="sm" />
@@ -1931,7 +1951,7 @@ onMounted(async () => {
               :platform-key="editTarget.platform_key"
               :platform-display-name="editTarget.platform_display_name"
               :profile-name="editTarget.social_profile_name"
-              :website-name="editTarget.website_name"
+              :website-name="isRandomSocialPost(editTarget) ? 'Random' : editTarget.website_name"
               :title="editForm.title || editTarget.title"
               :caption="editForm.caption"
               :cta-text="editForm.cta_text || null"
@@ -2185,7 +2205,7 @@ onMounted(async () => {
     <!-- Full-Size Social Post View Modal -->
     <UModal
       v-model:open="previewModalOpen"
-      :title="`Post View — ${previewTarget?.social_profile_name || previewTarget?.website_name || ''}`"
+      :title="`Post View — ${previewTarget?.social_profile_name || (isRandomSocialPost(previewTarget) ? 'Random' : previewTarget?.website_name) || ''}`"
     >
       <template #body>
         <div v-if="previewTarget" class="space-y-3 text-xs">
@@ -2231,7 +2251,7 @@ onMounted(async () => {
             :platform-key="previewPlatformOverride || previewTarget.platform_key"
             :platform-display-name="previewTarget.platform_display_name"
             :profile-name="previewTarget.social_profile_name"
-            :website-name="previewTarget.website_name"
+            :website-name="isRandomSocialPost(previewTarget) ? 'Random' : previewTarget.website_name"
             :title="previewTarget.title"
             :caption="previewTarget.caption"
             :cta-text="previewTarget.cta_text"

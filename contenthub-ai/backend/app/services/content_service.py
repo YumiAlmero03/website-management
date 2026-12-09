@@ -149,7 +149,9 @@ class ContentService:
                 sibling_cache = {}
             if row.website_id not in sibling_cache:
                 sibling_cache[row.website_id] = (
-                    self.approval_service.reuse_service._load_website_keyword_pairs(row.website_id)
+                    self.approval_service.reuse_service._load_website_keyword_pairs(
+                        row.website_id, approved_only=True
+                    )
                 )
             siblings = sibling_cache[row.website_id]
             cannibal_count = len(
@@ -157,6 +159,7 @@ class ContentService:
                     content_id=row.id,
                     focus_keyphrase=kw.focus_keyphrase,
                     sibling_records=siblings,
+                    current_content_type=row.content_type,
                 )
             )
         return ContentListItemResponse(

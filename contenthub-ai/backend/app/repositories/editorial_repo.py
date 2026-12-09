@@ -14,6 +14,7 @@ from app.models.content_keyword import ContentKeyword
 from app.models.content_source import (
     ContentSource,
     ContentSourceItem,
+    ContentSourceMedium,
     SportsScheduleItem,
 )
 from app.models.editorial import (
@@ -90,7 +91,9 @@ class EditorialRepositoryProtocol(Protocol):
     ) -> EditorialTopic | None: ...
     def get_topic_by_hash(self, website_id: int, topic_hash: str) -> EditorialTopic | None: ...
     def create_topic(self, data: dict[str, Any]) -> EditorialTopic: ...
-    def update_topic(self, topic: EditorialTopic, data: dict[str, Any]) -> EditorialTopic: ...
+    def update_topic(
+        self, topic: EditorialTopic, data: dict[str, Any], *, commit: bool = True
+    ) -> EditorialTopic: ...
     def delete_topic(
         self, topic: EditorialTopic, *, article: EditorialArticle | None = None
     ) -> None: ...
@@ -425,9 +428,13 @@ class SQLAlchemyEditorialRepository:
         self.db.refresh(row)
         return row
 
-    def update_topic(self, topic: EditorialTopic, data: dict[str, Any]) -> EditorialTopic:
+    def update_topic(
+        self, topic: EditorialTopic, data: dict[str, Any], *, commit: bool = True
+    ) -> EditorialTopic:
         for key, value in data.items():
             setattr(topic, key, value)
+        if not commit:
+            return topic
         try:
             self.db.commit()
         except IntegrityError as exc:
@@ -632,8 +639,8 @@ class SQLAlchemyEditorialRepository:
         )
         if (
             profile is None
-            or profile.encrypted_credentials
             or profile.connection_status == "account_creation_pending"
+            or (profile.encrypted_credentials and profile.connection_status != "error")
         ):
             raise ConflictError(
                 "This Telegraph account already exists or its creation needs verification."
@@ -653,12 +660,20 @@ class SQLAlchemyEditorialRepository:
             .where(Website.id == website_id, Website.status == "active")
             .exists()
         )
+        unrestricted = ~select(ContentSourceMedium.source_id).where(
+            ContentSourceMedium.source_id == ContentSource.id
+        ).exists()
+        assigned_to_medium = select(ContentSourceMedium.source_id).where(
+            ContentSourceMedium.source_id == ContentSource.id,
+            ContentSourceMedium.medium_id == medium_id,
+        ).exists()
         stmt = (
             select(ContentSource)
             .where(
                 active_site,
                 ContentSource.is_active.is_(True),
                 ContentSource.archived_at.is_(None),
+                or_(unrestricted, assigned_to_medium),
             )
             .order_by(ContentSource.id)
         )
@@ -685,8 +700,13 @@ class SQLAlchemyEditorialRepository:
             SportsScheduleItem.original_id == ContentSourceItem.original_id,
         )
         upcoming = sports_match.where(
-            SportsScheduleItem.starts_at >= utc_now_naive(),
-            SportsScheduleItem.status.in_(("scheduled", "upcoming")),
+            or_(
+                (SportsScheduleItem.starts_at >= utc_now_naive())
+                & SportsScheduleItem.status.in_(("scheduled", "upcoming")),
+                SportsScheduleItem.starts_at.is_(None)
+                & (SportsScheduleItem.status == "unknown")
+                & SportsScheduleItem.reported_date.is_not(None),
+            )
         ).exists()
         return list(
             self.db.scalars(
@@ -703,7 +723,7 @@ class SQLAlchemyEditorialRepository:
                     or_(ContentSource.source_type != "sports_schedule", upcoming),
                 )
                 .order_by(ContentSourceItem.retrieved_at.desc(), ContentSourceItem.id.desc())
-                .limit(100)
+                .limit(250)
             )
         )
 
@@ -772,7 +792,14 @@ class SQLAlchemyEditorialRepository:
         if topic.post_type == "random_post":
             if topic.content_source_id is None and topic.source_item_id is None:
                 return True
-            item = self.get_source_item(topic.source_item_id) if topic.source_item_id else None
+            if topic.source_item_id is None:
+                source = (
+                    self.db.get(ContentSource, topic.content_source_id)
+                    if topic.content_source_id is not None
+                    else None
+                )
+                return source is not None and source.is_active and source.archived_at is None
+            item = self.get_source_item(topic.source_item_id)
             if item is None or item.source_id != topic.content_source_id:
                 return False
             source = self.db.get(ContentSource, item.source_id)
@@ -787,9 +814,16 @@ class SQLAlchemyEditorialRepository:
                 )
             )
             return match is not None and (
-                match.status == "scheduled"
-                and match.starts_at is not None
-                and match.starts_at > utc_now_naive()
+                (
+                    match.status in {"scheduled", "upcoming"}
+                    and match.starts_at is not None
+                    and match.starts_at > utc_now_naive()
+                )
+                or (
+                    match.status == "unknown"
+                    and match.starts_at is None
+                    and bool(match.reported_date)
+                )
             )
         return False
 

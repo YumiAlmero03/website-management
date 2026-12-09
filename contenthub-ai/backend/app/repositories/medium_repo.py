@@ -9,7 +9,12 @@ from sqlalchemy.orm import Session
 from app.core.exceptions import NotFoundError
 from app.models.content_approval import ContentApproval
 from app.models.content_keyword import ContentKeyword
-from app.models.editorial import ArticlePublishingProfile
+from app.models.editorial import (
+    ArticlePublicationRecord,
+    ArticlePublishingProfile,
+    EditorialArticle,
+    EditorialTopic,
+)
 from app.models.medium import (
     Medium,
     MediumManualTask,
@@ -18,6 +23,8 @@ from app.models.medium import (
     WebsiteMediumAssignment,
 )
 from app.models.platform import Platform
+from app.models.publishing import PublicationRecord
+from app.models.social_post import SocialPost
 from app.models.social_profile import SocialProfile
 from app.models.website import Website
 from app.models.website_content import WebsiteContent
@@ -245,6 +252,7 @@ class MediumRepository:
         *,
         lock: bool = False,
         exclude_key_prefix: str | None = None,
+        exclude_reservation_id: int | None = None,
     ) -> list[tuple[str, str, datetime, int]]:
         # The reservation date consumes capacity until publication. A published
         # slot instead counts on the verified or administrator-reported publish date.
@@ -260,6 +268,8 @@ class MediumRepository:
         ).where(MediumReservation.medium_id == medium_id, effective_at >= start, effective_at < end)
         if exclude_key_prefix:
             stmt = stmt.where(~MediumReservation.idempotency_key.startswith(exclude_key_prefix))
+        if exclude_reservation_id is not None:
+            stmt = stmt.where(MediumReservation.id != exclude_reservation_id)
         if lock:
             stmt = stmt.with_for_update()
         return list(self.db.execute(stmt).tuples())
@@ -378,3 +388,92 @@ class MediumRepository:
             stmt = stmt.where(MediumReservation.status.in_(accepted))
         stmt = stmt.order_by(MediumReservation.scheduled_at.desc(), MediumManualTask.id.desc())
         return list(self.db.execute(stmt.limit(limit)).tuples())
+
+    def all_mediums_with_platforms(self) -> list[tuple[Medium, MediumPlatform]]:
+        stmt = select(Medium, MediumPlatform).join(
+            MediumPlatform,
+            MediumPlatform.id == Medium.platform_id,
+        )
+        return list(self.db.execute(stmt).tuples())
+
+    def website_names(self) -> dict[int, str]:
+        rows = self.db.execute(select(Website.id, Website.name)).all()
+        return {int(site_id): str(name) for site_id, name in rows}
+
+    def published_article_records(
+        self,
+    ) -> list[
+        tuple[
+            ArticlePublicationRecord,
+            EditorialArticle,
+            EditorialTopic,
+            ArticlePublishingProfile | None,
+        ]
+    ]:
+        stmt = (
+            select(
+                ArticlePublicationRecord,
+                EditorialArticle,
+                EditorialTopic,
+                ArticlePublishingProfile,
+            )
+            .join(EditorialArticle, EditorialArticle.id == ArticlePublicationRecord.article_id)
+            .join(EditorialTopic, EditorialTopic.id == EditorialArticle.topic_id)
+            .outerjoin(
+                ArticlePublishingProfile,
+                ArticlePublishingProfile.id == ArticlePublicationRecord.profile_id,
+            )
+            .where(ArticlePublicationRecord.status == "published")
+            .order_by(
+                ArticlePublicationRecord.published_at.desc(),
+                ArticlePublicationRecord.id.desc(),
+            )
+        )
+        return list(self.db.execute(stmt).tuples())
+
+    def published_articles_without_records(
+        self,
+        exclude_article_ids: set[int],
+    ) -> list[tuple[EditorialArticle, EditorialTopic, MediumReservation | None]]:
+        stmt = (
+            select(EditorialArticle, EditorialTopic, MediumReservation)
+            .join(EditorialTopic, EditorialTopic.id == EditorialArticle.topic_id)
+            .outerjoin(MediumReservation, MediumReservation.id == EditorialTopic.reservation_id)
+            .where(EditorialArticle.status == "published")
+        )
+        if exclude_article_ids:
+            stmt = stmt.where(~EditorialArticle.id.in_(exclude_article_ids))
+        stmt = stmt.order_by(EditorialArticle.updated_at.desc(), EditorialArticle.id.desc())
+        return list(self.db.execute(stmt).tuples())
+
+    def published_social_posts(self) -> list[tuple[SocialPost, SocialProfile, Platform]]:
+        stmt = (
+            select(SocialPost, SocialProfile, Platform)
+            .join(SocialProfile, SocialProfile.id == SocialPost.social_profile_id)
+            .join(Platform, Platform.id == SocialPost.platform_id)
+            .where(SocialPost.publishing_status.in_(("published", "manually_published")))
+            .order_by(SocialPost.published_at.desc(), SocialPost.id.desc())
+        )
+        return list(self.db.execute(stmt).tuples())
+
+    def published_social_records(self) -> list[tuple[PublicationRecord, SocialProfile | None]]:
+        stmt = (
+            select(PublicationRecord, SocialProfile)
+            .outerjoin(SocialProfile, SocialProfile.id == PublicationRecord.social_profile_id)
+            .where(PublicationRecord.outcome.in_(("published", "manually_published")))
+            .order_by(PublicationRecord.published_at.desc(), PublicationRecord.id.desc())
+        )
+        return list(self.db.execute(stmt).tuples())
+
+    def completed_manual_tasks(
+        self,
+    ) -> list[tuple[MediumManualTask, MediumReservation, Medium, MediumPlatform]]:
+        stmt = (
+            select(MediumManualTask, MediumReservation, Medium, MediumPlatform)
+            .join(MediumReservation, MediumReservation.id == MediumManualTask.reservation_id)
+            .join(Medium, Medium.id == MediumReservation.medium_id)
+            .join(MediumPlatform, MediumPlatform.id == Medium.platform_id)
+            .where(MediumReservation.status == "published")
+            .order_by(MediumReservation.published_at.desc(), MediumManualTask.id.desc())
+        )
+        return list(self.db.execute(stmt).tuples())

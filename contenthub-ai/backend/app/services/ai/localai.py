@@ -21,7 +21,7 @@ class LocalAiTopicSuggestion(BaseModel):
     focus_keyphrase: str = Field(default="", max_length=160)
     secondary_keywords: list[str] = Field(default_factory=list, max_length=8)
     content_category: str | None = Field(default=None, max_length=120)
-    caption: str = Field(default="", max_length=600)
+    caption: str = Field(default="", max_length=2000)
     angle: str = Field(default="", max_length=300)
 
     @model_validator(mode="before")
@@ -54,7 +54,7 @@ class LocalAiTopicSuggestion(BaseModel):
         for key in ("caption", "summary", "post", "description"):
             val = out.get(key)
             if isinstance(val, str) and val.strip():
-                out["caption"] = val.strip()[:600]
+                out["caption"] = val.strip()[:2000]
                 break
         for key in ("angle", "brief"):
             val = out.get(key)
@@ -82,8 +82,9 @@ class LocalAiTopicSuggestionList(BaseModel):
 
 class LocalAiRandomTopicItem(BaseModel):
     title: str = Field(default="", max_length=240)
-    caption: str = Field(default="", max_length=600)
+    caption: str = Field(default="", max_length=2000)
     angle: str = Field(default="", max_length=240)
+    hashtags: list[str] = Field(default_factory=list, max_length=6)
 
     @model_validator(mode="before")
     @classmethod
@@ -96,13 +97,23 @@ class LocalAiRandomTopicItem(BaseModel):
             if isinstance(val, str) and val.strip():
                 out["title"] = val.strip()[:240]
                 break
-        for key in ("caption", "summary", "post", "description"):
+        for key in ("caption", "summary", "post", "description", "content"):
             val = out.get(key)
             if isinstance(val, str) and val.strip():
-                out["caption"] = val.strip()[:600]
+                out["caption"] = val.strip()[:2000]
                 break
         if isinstance(out.get("angle"), str):
             out["angle"] = out["angle"].strip()[:240]
+        raw_tags = out.get("hashtags")
+        if isinstance(raw_tags, list):
+            clean_tags: list[str] = []
+            for raw in raw_tags:
+                token = re.sub(r"[^a-zA-Z0-9_]", "", str(raw or "").lstrip("#"))[:28]
+                if token:
+                    clean_tags.append(f"#{token}")
+            out["hashtags"] = list(dict.fromkeys(clean_tags))[:6]
+        else:
+            out["hashtags"] = []
         return out
 
 
@@ -285,11 +296,24 @@ class LocalAiProvider:
         max_output_tokens: int = 512,
         timeout_seconds: int = 60,
         max_retries: int = 1,
+        json_schema: dict[str, Any] | None = None,
     ) -> tuple[LocalAiKeywordOutput, ProviderGenerationResult]:
         headers = {"Content-Type": "application/json"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
-        payload = {
+        response_format: dict[str, Any] = (
+            {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "keyword_selection",
+                    "strict": True,
+                    "schema": json_schema,
+                },
+            }
+            if json_schema is not None
+            else {"type": "json_object"}
+        )
+        base_payload: dict[str, Any] = {
             "model": model_name,
             "messages": [
                 {"role": "system", "content": system_instruction},
@@ -297,23 +321,44 @@ class LocalAiProvider:
             ],
             "temperature": temperature,
             "max_tokens": max_output_tokens,
+        }
+        payload: dict[str, Any] = {
+            **base_payload,
+            "response_format": response_format,
+            "chat_template_kwargs": {"enable_thinking": True},
+        }
+        fallback_payload: dict[str, Any] = {
+            **base_payload,
             "response_format": {"type": "json_object"},
         }
         last_error: Exception | None = None
         for _attempt in range(max_retries + 1):
             started = time.monotonic()
             try:
-                response = self._request(
-                    base_url,
-                    "POST",
-                    "/chat/completions",
-                    headers=headers,
-                    json=payload,
-                    timeout_seconds=timeout_seconds,
-                )
+                try:
+                    response = self._request(
+                        base_url,
+                        "POST",
+                        "/chat/completions",
+                        headers=headers,
+                        json=payload,
+                        timeout_seconds=timeout_seconds,
+                    )
+                except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code not in {400, 422}:
+                        raise
+                    response = self._request(
+                        base_url,
+                        "POST",
+                        "/chat/completions",
+                        headers=headers,
+                        json=fallback_payload,
+                        timeout_seconds=timeout_seconds,
+                    )
                 data = response.json()
                 message = data["choices"][0]["message"]
-                answer = _extract_localai_json_text({"content": message.get("content")})
+                content_raw = str(message.get("content") or "").strip()
+                answer = _extract_localai_json_text({"content": content_raw})
                 answer = re.sub(r"(?is)<think>.*$", "", answer).strip()
                 usage = data.get("usage")
                 usage = usage if isinstance(usage, dict) else {}
@@ -331,8 +376,21 @@ class LocalAiProvider:
                     )
                 except ValueError:
                     parsed = None
+                fallback_reasoning = (
+                    str(
+                        message.get("reasoning") or message.get("reasoning_content") or ""
+                    ).strip()[:4000]
+                    if not content_raw and parsed is None
+                    else ""
+                )
+                raw_text = (
+                    answer
+                    or content_raw
+                    or (parsed.model_dump_json() if parsed else "")
+                    or fallback_reasoning
+                )
                 result = ProviderGenerationResult(
-                    raw_text=answer or (parsed.model_dump_json() if parsed else ""),
+                    raw_text=raw_text,
                     model_name=(used_model or model_name)[:120],
                     latency_ms=int((time.monotonic() - started) * 1000),
                     measured_input_tokens=input_tokens,
@@ -378,11 +436,13 @@ class LocalAiProvider:
         temperature: float = 0.4,
         max_output_tokens: int = 1024,
         timeout_seconds: int = 30,
+        json_schema: dict[str, Any] | None = None,
+        schema_name: str = "structured_response",
     ) -> tuple[str, ProviderGenerationResult]:
         headers = {"Content-Type": "application/json"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
-        payload = {
+        base_payload: dict[str, Any] = {
             "model": model_name,
             "messages": [
                 {"role": "system", "content": system_instruction},
@@ -390,18 +450,49 @@ class LocalAiProvider:
             ],
             "temperature": temperature,
             "max_tokens": max_output_tokens,
+        }
+        payload: dict[str, Any] = (
+            {
+                **base_payload,
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": schema_name,
+                        "strict": True,
+                        "schema": json_schema,
+                    },
+                },
+                "chat_template_kwargs": {"enable_thinking": True},
+            }
+            if json_schema is not None
+            else {**base_payload, "response_format": {"type": "json_object"}}
+        )
+        fallback_payload: dict[str, Any] = {
+            **base_payload,
             "response_format": {"type": "json_object"},
         }
         started = time.monotonic()
         try:
-            response = self._request(
-                base_url,
-                "POST",
-                "/chat/completions",
-                headers=headers,
-                json=payload,
-                timeout_seconds=timeout_seconds,
-            )
+            try:
+                response = self._request(
+                    base_url,
+                    "POST",
+                    "/chat/completions",
+                    headers=headers,
+                    json=payload,
+                    timeout_seconds=timeout_seconds,
+                )
+            except httpx.HTTPStatusError as exc:
+                if json_schema is None or exc.response.status_code not in {400, 422}:
+                    raise
+                response = self._request(
+                    base_url,
+                    "POST",
+                    "/chat/completions",
+                    headers=headers,
+                    json=fallback_payload,
+                    timeout_seconds=timeout_seconds,
+                )
             data = response.json()
             message = data["choices"][0]["message"]
             raw_json = _extract_localai_json_text(message)
@@ -462,6 +553,8 @@ class LocalAiProvider:
         temperature: float = 0.4,
         max_output_tokens: int = 1024,
         timeout_seconds: int = 30,
+        json_schema: dict[str, Any] | None = None,
+        schema_name: str = "structured_response",
     ) -> str:
         raw, _ = self._chat_json_with_result(
             base_url=base_url,
@@ -472,8 +565,35 @@ class LocalAiProvider:
             temperature=temperature,
             max_output_tokens=max_output_tokens,
             timeout_seconds=timeout_seconds,
+            json_schema=json_schema,
+            schema_name=schema_name,
         )
         return raw
+
+    def evaluate_blog_context(
+        self,
+        *,
+        base_url: str,
+        api_key: str,
+        model_name: str,
+        system_instruction: str,
+        user_prompt: str,
+        temperature: float = 0.0,
+        max_output_tokens: int = 1536,
+        timeout_seconds: int = 45,
+    ) -> ProviderGenerationResult:
+        """Request structured, local-only Blog Planner analysis."""
+        _, result = self._chat_json_with_result(
+            base_url=base_url,
+            api_key=api_key,
+            model_name=model_name,
+            system_instruction=system_instruction,
+            user_prompt=user_prompt,
+            temperature=temperature,
+            max_output_tokens=max_output_tokens,
+            timeout_seconds=timeout_seconds,
+        )
+        return result
 
     def generate_article(
         self,
@@ -523,9 +643,10 @@ class LocalAiProvider:
         model_name: str,
         system_instruction: str,
         user_prompt: str,
-        temperature: float = 0.4,
-        max_output_tokens: int = 1024,
-        timeout_seconds: int = 30,
+        temperature: float = 0.65,
+        max_output_tokens: int = 1500,
+        timeout_seconds: int = 45,
+        json_schema: dict[str, Any] | None = None,
     ) -> list[LocalAiTopicSuggestion]:
         """Request structured editorial/social topic ideas from LocalAI cleanly."""
         try:
@@ -538,6 +659,8 @@ class LocalAiProvider:
                 temperature=temperature,
                 max_output_tokens=max_output_tokens,
                 timeout_seconds=timeout_seconds,
+                json_schema=json_schema,
+                schema_name="topic_suggestions",
             )
             if not raw:
                 return []
@@ -554,9 +677,10 @@ class LocalAiProvider:
         model_name: str,
         system_instruction: str,
         user_prompt: str,
-        temperature: float = 0.4,
-        max_output_tokens: int = 768,
-        timeout_seconds: int = 30,
+        temperature: float = 0.7,
+        max_output_tokens: int = 1500,
+        timeout_seconds: int = 45,
+        json_schema: dict[str, Any] | None = None,
     ) -> list[LocalAiRandomTopicItem]:
         """Request non-backlink topic ideas from LocalAI; returns empty list if unreachable."""
         try:
@@ -569,6 +693,8 @@ class LocalAiProvider:
                 temperature=temperature,
                 max_output_tokens=max_output_tokens,
                 timeout_seconds=timeout_seconds,
+                json_schema=json_schema,
+                schema_name="random_social_posts",
             )
             if not raw:
                 return []

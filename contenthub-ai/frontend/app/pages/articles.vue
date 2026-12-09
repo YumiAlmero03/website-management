@@ -1,9 +1,56 @@
 <script setup lang="ts">
-import { Ban, Check, Plus, RefreshCw, RotateCcw, Save, Send, Sparkles } from 'lucide-vue-next'
+import {
+  Ban,
+  Bold,
+  Check,
+  Code,
+  Code2,
+  Eye,
+  Heading1,
+  Heading2,
+  Heading3,
+  Heading4,
+  Image as ImageIcon,
+  Italic,
+  Link2,
+  List,
+  ListOrdered,
+  Minus,
+  Pilcrow,
+  Plus,
+  Quote,
+  Redo2,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  Send,
+  Sparkles,
+  Strikethrough,
+  Undo2,
+  Unlink,
+} from 'lucide-vue-next'
 import { EditorContent, useEditor } from '@tiptap/vue-3'
-import { articleEditorExtensions, hasArticleBody, hydrateArticleEditor, serializeArticleBody } from '~/utils/articleEditor'
-import { extractErrorMessage } from '~/utils/format'
+import {
+  analyzeArticleStructure,
+  articleEditorExtensions,
+  hasArticleBody,
+  hydrateArticleEditor,
+  isSafeHttpUrl,
+  serializeArticleBody,
+} from '~/utils/articleEditor'
+import { BannedWordHighlights, highlightBannedWords } from '~/utils/bannedWordHighlights'
+import { extractErrorMessage, formatDateTime } from '~/utils/format'
+import type { ApprovedKeywordMapEntry, BannedWordViolation, KeywordMapListResponse } from '~/types/api'
 import type { Medium } from '~/types/mediums'
+
+type EndingSection = 'cta' | 'faqs' | 'conclusion' | 'final_thoughts'
+
+const endingSections: { label: string; value: EndingSection }[] = [
+  { label: 'CTA', value: 'cta' },
+  { label: 'FAQs', value: 'faqs' },
+  { label: 'Conclusion', value: 'conclusion' },
+  { label: 'Final Thoughts', value: 'final_thoughts' },
+]
 
 interface Topic {
   id: number
@@ -26,6 +73,11 @@ interface Article {
   body_html: string
   body_markdown: string
   status: string
+  blog_planner: boolean
+  generation_ending_section: EndingSection | null
+  generation_issues: string[]
+  generation_missing_information: string[]
+  banned_word_violations?: BannedWordViolation[]
 }
 
 interface ValidationResult {
@@ -33,6 +85,8 @@ interface ValidationResult {
   score_disclaimer: string
   checks: Array<{ name: string; status: string; message: string }>
   word_count: number
+  generation_issues?: string[]
+  banned_word_violations?: BannedWordViolation[]
 }
 
 interface ArticleSource {
@@ -41,6 +95,7 @@ interface ArticleSource {
   title: string
   publisher: string | null
   reference_notes: string | null
+  retrieved_at: string | null
 }
 
 interface ArticleLink {
@@ -57,7 +112,10 @@ interface ArticleGenerationJob {
   error_message: string | null
   defer_reason: string | null
   next_retry_at: string | null
-  result_summary: { article_id?: number; progress?: number; stage?: string } | null
+  result_summary: {
+    article_id?: number; progress?: number; stage?: string; gemini_requests?: number
+    banned_word_violations?: BannedWordViolation[]
+  } | null
 }
 
 type CmsPlatform = 'wordpress' | 'blogger' | 'telegraph'
@@ -115,10 +173,21 @@ const articles = ref<Article[]>([])
 const selectedTopicId = ref<number | undefined>()
 const selectedArticle = ref<Article | null>(null)
 const validation = ref<ValidationResult | null>(null)
+const validatedSnapshot = ref('')
 const revisions = ref<Array<{ id: number; revision_number: number; created_at: string; change_note: string | null }>>([])
 const publications = ref<Array<{ id: number; published_url: string | null; status: string; api_verified: boolean; administrator_reported: boolean; published_at: string | null }>>([])
 const sources = ref<ArticleSource[]>([])
 const links = ref<ArticleLink[]>([])
+const approvedInternalTargets = ref<ApprovedKeywordMapEntry[]>([])
+const loadingInternalTargets = ref(false)
+const editorMode = ref<'visual' | 'html'>('visual')
+const linkModalOpen = ref(false)
+const linkUrlInput = ref('')
+const linkTextInput = ref('')
+const linkSearchQuery = ref('')
+const imageModalOpen = ref(false)
+const imageUrlInput = ref('')
+const imageAltInput = ref('')
 const publishedUrl = ref('')
 const sourceUrl = ref('')
 const sourceNotes = ref('')
@@ -133,6 +202,9 @@ let articleVersion = 0
 let loadVersion = 0
 const errorMessage = ref('')
 const generationJob = ref<ArticleGenerationJob | null>(null)
+const generationEndingSection = ref<EndingSection>('conclusion')
+const fixWithAiOpen = ref(false)
+const generationLinksSaving = ref(false)
 let generationPoll: ReturnType<typeof setInterval> | null = null
 let generationPollBusy = false
 const publishingProfiles = ref<ArticlePublishingProfile[]>([])
@@ -172,7 +244,7 @@ function syncEditorContent() {
 }
 
 const editor = useEditor({
-  extensions: articleEditorExtensions,
+  extensions: [...articleEditorExtensions, BannedWordHighlights],
   content: '',
   onUpdate: ({ editor: currentEditor }) => {
     if (selectedArticle.value) {
@@ -193,21 +265,98 @@ const generationStatuses: Record<string, string> = {
   failed: 'Failed',
   cancelled: 'Cancelled',
 }
-const generationStatusLabel = computed(() => generationJob.value
-  ? generationStatuses[generationJob.value.status] ?? generationJob.value.status
-  : '')
+const needsGenerationReview = computed(() => selectedArticle.value?.status === 'needs_review')
+const generationStatusLabel = computed(() => {
+  if (!generationJob.value) return ''
+  if (needsGenerationReview.value && !generationActive.value) return 'Needs Review'
+  return generationStatuses[generationJob.value.status] ?? generationJob.value.status
+})
 const generationStatusMessage = computed(() => generationJob.value?.error_message
   || generationJob.value?.defer_reason
   || (generationActive.value ? `${generationJob.value?.result_summary?.progress ?? 0}%` : undefined))
+const canRetryGeneration = computed(() => {
+  const job = generationJob.value
+  if (!job || needsGenerationReview.value) return false
+  if (selectedArticle.value?.blog_planner) {
+    return ['cancelled', 'failed'].includes(job.status) && !job.result_summary?.gemini_requests
+  }
+  return ['failed', 'partially_completed', 'cancelled', 'deferred'].includes(job.status)
+})
 const draftSnapshot = computed(() => selectedArticle.value ? JSON.stringify(selectedArticle.value) : '')
 const draftDirty = computed(() => !!selectedArticle.value && draftSnapshot.value !== savedSnapshot.value)
+const liveGenerationIssues = computed(() => validatedSnapshot.value === draftSnapshot.value
+  ? validation.value?.generation_issues
+  : undefined)
+const generationIssues = computed(() => liveGenerationIssues.value ?? selectedArticle.value?.generation_issues ?? [])
+const currentValidationPassed = computed(() => liveGenerationIssues.value?.length === 0)
+const liveBannedWordViolations = computed(() => validatedSnapshot.value === draftSnapshot.value
+  ? validation.value?.banned_word_violations
+  : undefined)
+const bannedWordViolations = computed(() => liveBannedWordViolations.value ?? selectedArticle.value?.banned_word_violations ?? [])
+const bannedWordSections = computed(() => new Set(bannedWordViolations.value.map(item => item.section.toLowerCase())))
+const titleHasBannedWords = computed(() => ['blog title', 'article title'].some(title => bannedWordSections.value.has(title)))
 
-const editorLocked = computed(() => saving.value || generationActive.value || articleLoading.value)
+watch([editor, selectedArticle, bannedWordViolations, draftDirty], ([instance, , violations, dirty]) => {
+  if (instance && !instance.isDestroyed) highlightBannedWords(instance, dirty ? [] : violations)
+}, { flush: 'post' })
+
+const editorLocked = computed(() => saving.value || generationActive.value || articleLoading.value || generationLinksSaving.value)
 watch([editor, editorLocked], ([instance, locked]) => {
   instance?.setEditable(!locked, false)
 }, { immediate: true })
 
+const selectedWebsiteDomain = computed(() =>
+  uiStore.websitesCatalog.find(site => site.id === websiteId.value)?.domain ?? null,
+)
+const articleStructure = computed(() =>
+  analyzeArticleStructure(selectedArticle.value?.body_html || '', selectedWebsiteDomain.value),
+)
+const filteredInternalTargets = computed(() => {
+  const q = linkSearchQuery.value.trim().toLowerCase()
+  if (!q) return approvedInternalTargets.value
+  return approvedInternalTargets.value.filter(entry =>
+    `${entry.title} ${entry.focus_keyphrase} ${entry.canonical_url} ${entry.content_type}`
+      .toLowerCase()
+      .includes(q),
+  )
+})
+
+function setEditorMode(mode: 'visual' | 'html') {
+  if (editorMode.value === mode) return
+  editorMode.value = mode
+  if (mode === 'visual') {
+    nextTick(() => syncEditorContent())
+  }
+}
+
+async function loadApprovedInternalTargets(siteId: number) {
+  loadingInternalTargets.value = true
+  try {
+    const res = await request<KeywordMapListResponse>('/api/v1/content-approvals/keyword-map', {
+      query: {
+        website_id: siteId,
+        approved_only: true,
+        exclude_backlink_excluded: true,
+        page: 1,
+        page_size: 100,
+      },
+    })
+    if (websiteId.value === siteId) approvedInternalTargets.value = res.items
+  }
+  catch {
+    if (websiteId.value === siteId) approvedInternalTargets.value = []
+  }
+  finally {
+    loadingInternalTargets.value = false
+  }
+}
+
 function setArticle(article: Article) {
+  if (selectedArticle.value?.id !== article.id) {
+    generationEndingSection.value = article.generation_ending_section ?? 'conclusion'
+    fixWithAiOpen.value = false
+    editorMode.value = 'visual'
+  }
   savedSnapshot.value = JSON.stringify(article)
   selectedArticle.value = article
   saveError.value = ''
@@ -215,7 +364,7 @@ function setArticle(article: Article) {
 }
 
 function confirmArticleChange() {
-  if (draftSaving.value) return false
+  if (draftSaving.value || generationLinksSaving.value) return false
   return !draftDirty.value || window.confirm('Leave without saving the current article changes?')
 }
 
@@ -228,6 +377,7 @@ function clearArticle() {
   selectedArticle.value = null
   generationJob.value = null
   publicationJob.value = null
+  fixWithAiOpen.value = false
   savedSnapshot.value = ''
   saveError.value = ''
 }
@@ -248,7 +398,7 @@ watch(draftSnapshot, scheduleAutosave)
 watch(editorLocked, scheduleAutosave)
 
 function warnBeforeUnload(event: BeforeUnloadEvent) {
-  if (draftDirty.value || draftSaving.value) {
+  if (draftDirty.value || draftSaving.value || generationLinksSaving.value) {
     event.preventDefault()
     event.returnValue = ''
   }
@@ -356,10 +506,12 @@ async function selectArticle(articleId: number) {
   generationJob.value = null
   publicationJob.value = null
   setArticle(article)
+  articles.value = articles.value.map(item => item.id === article.id ? article : item)
   if (route.query.id !== String(article.id) || route.query.website_id !== String(siteId)) {
     void router.replace({ query: { ...route.query, id: String(article.id), website_id: String(siteId) } })
   }
   validation.value = null
+  validatedSnapshot.value = ''
   revisions.value = []
   publications.value = []
   sources.value = []
@@ -426,9 +578,16 @@ async function pollGenerationJob(jobId: number) {
     generationJob.value = job
     if (['completed', 'partially_completed', 'failed', 'cancelled'].includes(job.status)) {
       stopGenerationPolling()
-      if (job.status === 'completed') {
-        const article = selectedArticle.value
-        if (article && !draftDirty.value) await selectArticle(article.id)
+      const article = selectedArticle.value
+      if (article && !draftDirty.value && (article.blog_planner || job.status === 'completed'
+        || job.result_summary?.banned_word_violations?.length)) {
+        await selectArticle(article.id)
+      }
+      if (selectedArticle.value?.id !== article?.id || websiteId.value !== article?.website_id) return
+      if (needsGenerationReview.value) {
+        toast.add({ title: 'Article needs review', color: 'warning' })
+      }
+      else if (job.status === 'completed') {
         toast.add({ title: 'Article draft generated', color: 'success' })
       }
       else if (job.status !== 'cancelled') {
@@ -453,28 +612,31 @@ async function pollGenerationJob(jobId: number) {
   }
 }
 
-async function generateArticle() {
-  if (!websiteId.value || !selectedArticle.value || draftDirty.value || draftSaving.value) return
+async function generateArticle(action: 'generate' | 'fix-with-ai' = 'generate') {
+  const article = selectedArticle.value
+  if (!article || editorLocked.value || draftDirty.value || draftSaving.value) return
   const version = articleVersion
+  const fixing = action === 'fix-with-ai'
   saving.value = true
   try {
     const job = await request<ArticleGenerationJob>(
-      `/api/v1/editorial/websites/${websiteId.value}/articles/${selectedArticle.value.id}/generate`,
-      { method: 'POST', body: {} },
+      `/api/v1/editorial/websites/${article.website_id}/articles/${article.id}/${action}`,
+      { method: 'POST', body: article.blog_planner ? { ending_section: generationEndingSection.value } : {} },
     )
     if (version !== articleVersion) return
+    fixWithAiOpen.value = false
     generationJob.value = job
     startGenerationPolling(job.id)
     toast.add({
-      title: 'Article generation queued',
-      description: 'The draft will be generated in the background and will remain unapproved.',
+      title: fixing ? 'AI correction queued' : 'Article generation queued',
+      description: 'The draft will remain unapproved.',
       color: 'success',
     })
   }
   catch (error) {
     toast.add({
-      title: 'Article generation not started',
-      description: extractErrorMessage(error, 'Could not queue article generation.'),
+      title: fixing ? 'AI correction not started' : 'Article generation not started',
+      description: extractErrorMessage(error, 'Could not queue the background job.'),
       color: 'error',
     })
   }
@@ -925,7 +1087,7 @@ async function saveArticle(showToast = true): Promise<boolean> {
         meta_description: article.meta_description,
         body_html: article.body_html,
         body_markdown: article.body_markdown,
-        status: article.status === 'pending_review' || article.status === 'archived'
+        status: ['pending_review', 'needs_review', 'archived'].includes(article.status)
           ? article.status
           : 'draft',
         featured_media_id: article.featured_media_id,
@@ -979,6 +1141,10 @@ async function approveArticle() {
       description: extractErrorMessage(error, 'Save an article body before approving.'),
       color: 'error',
     })
+    if ((error as { statusCode?: number } | null)?.statusCode === 422
+      && selectedArticle.value?.id === article.id && !draftDirty.value) {
+      await selectArticle(article.id).catch(() => undefined)
+    }
   }
   finally {
     saving.value = false
@@ -986,11 +1152,18 @@ async function approveArticle() {
 }
 
 async function validateArticle() {
-  if (!await saveArticle(false) || !websiteId.value || !selectedArticle.value) return
+  const article = selectedArticle.value
+  if (!article || !await saveArticle(false) || article.id !== selectedArticle.value?.id) return
+  const version = articleVersion
+  const snapshot = draftSnapshot.value
   try {
-    validation.value = await request(
-      `/api/v1/editorial/websites/${websiteId.value}/articles/${selectedArticle.value.id}/validation`,
+    const result = await request<ValidationResult>(
+      `/api/v1/editorial/websites/${article.website_id}/articles/${article.id}/validation`,
     )
+    if (version === articleVersion) {
+      validation.value = result
+      validatedSnapshot.value = snapshot
+    }
   }
   catch (error) {
     toast.add({
@@ -1082,6 +1255,21 @@ async function recommendLinks() {
   }
 }
 
+async function refreshAfterReplacementLinks() {
+  const article = selectedArticle.value
+  if (!article) return
+  try {
+    await selectArticle(article.id)
+  }
+  catch (error) {
+    toast.add({
+      title: 'Replacement links saved',
+      description: extractErrorMessage(error, 'Refresh to see the current article status.'),
+      color: 'warning',
+    })
+  }
+}
+
 async function downloadExport(format: 'html' | 'markdown' | 'json') {
   if (!await saveArticle(false) || !selectedArticle.value) return
   const article = selectedArticle.value
@@ -1099,33 +1287,117 @@ async function downloadExport(format: 'html' | 'markdown' | 'json') {
   URL.revokeObjectURL(blobUrl)
 }
 
-function insertLink(link?: ArticleLink) {
+function insertLink(link?: Pick<ArticleLink, 'target_url' | 'anchor_text'>) {
+  if (editorLocked.value) return
+  if (editorMode.value === 'html') setEditorMode('visual')
   if (!editor.value) return
   if (link) {
+    const href = link.target_url.trim()
+    if (!isSafeHttpUrl(href)) return
+    const text = link.anchor_text.trim() || href
     editor.value.chain().focus().insertContent({
       type: 'text',
-      text: link.anchor_text,
-      marks: [{ type: 'link', attrs: { href: link.target_url } }],
+      text,
+      marks: [{ type: 'link', attrs: { href } }],
     }).run()
     return
   }
-  const url = window.prompt('Link URL', editor.value.getAttributes('link').href || 'https://')
-  if (!url || !/^https?:\/\//i.test(url)) return
-  if (editor.value.state.selection.empty) {
-    editor.value.chain().focus().insertContent({
-      type: 'text', text: url, marks: [{ type: 'link', attrs: { href: url } }],
-    }).run()
+  openLinkModal()
+}
+
+function openLinkModal() {
+  if (editorLocked.value) return
+  if (editorMode.value === 'html') setEditorMode('visual')
+  linkSearchQuery.value = ''
+  const currentHref = String(editor.value?.getAttributes('link').href || '')
+  linkUrlInput.value = currentHref || 'https://'
+  if (editor.value && !editor.value.state.selection.empty) {
+    const { from, to } = editor.value.state.selection
+    linkTextInput.value = editor.value.state.doc.textBetween(from, to, ' ').trim()
   }
   else {
-    editor.value.chain().focus().setLink({ href: url }).run()
+    linkTextInput.value = ''
+  }
+  linkModalOpen.value = true
+  if (websiteId.value && !approvedInternalTargets.value.length && !loadingInternalTargets.value) {
+    void loadApprovedInternalTargets(websiteId.value)
   }
 }
 
-function insertImage() {
-  const url = window.prompt('Image URL', 'https://')
-  if (!url || !/^https?:\/\//i.test(url)) return
-  const alt = window.prompt('Image alternative text') ?? ''
-  editor.value?.chain().focus().setImage({ src: url, alt }).run()
+function pickApprovedInternalTarget(entry: ApprovedKeywordMapEntry, insertImmediately: boolean) {
+  const anchor = entry.anchor_text_variations?.[0]?.trim() || entry.focus_keyphrase || entry.title || entry.canonical_url
+  if (insertImmediately) {
+    insertLink({ target_url: entry.canonical_url, anchor_text: linkTextInput.value.trim() || anchor })
+    linkModalOpen.value = false
+    return
+  }
+  linkUrlInput.value = entry.canonical_url
+  if (!linkTextInput.value.trim()) linkTextInput.value = anchor
+}
+
+function applyLinkModal() {
+  if (!editor.value) return
+  const url = linkUrlInput.value.trim()
+  if (!isSafeHttpUrl(url)) {
+    toast.add({
+      title: 'Enter a valid URL',
+      description: 'Links must start with http:// or https://.',
+      color: 'warning',
+    })
+    return
+  }
+  const text = linkTextInput.value.trim()
+  if (editor.value.state.selection.empty) {
+    editor.value.chain().focus().insertContent({
+      type: 'text',
+      text: text || url,
+      marks: [{ type: 'link', attrs: { href: url } }],
+    }).run()
+  }
+  else if (text) {
+    editor.value.chain().focus().insertContent({
+      type: 'text',
+      text,
+      marks: [{ type: 'link', attrs: { href: url } }],
+    }).run()
+  }
+  else {
+    editor.value.chain().focus().extendMarkRange('link').setLink({ href: url }).run()
+  }
+  linkModalOpen.value = false
+}
+
+function removeActiveLink() {
+  editor.value?.chain().focus().extendMarkRange('link').unsetLink().run()
+  linkModalOpen.value = false
+}
+
+function openImageModal() {
+  if (editorLocked.value) return
+  if (editorMode.value === 'html') setEditorMode('visual')
+  imageUrlInput.value = 'https://'
+  imageAltInput.value = ''
+  imageModalOpen.value = true
+}
+
+function applyImageModal() {
+  const url = imageUrlInput.value.trim()
+  if (!isSafeHttpUrl(url)) {
+    toast.add({
+      title: 'Enter a valid image URL',
+      description: 'Image URLs must start with http:// or https://.',
+      color: 'warning',
+    })
+    return
+  }
+  editor.value?.chain().focus().setImage({ src: url, alt: imageAltInput.value.trim() }).run()
+  imageModalOpen.value = false
+}
+
+function insertQuickHeading(level: 2 | 3 = 2) {
+  if (editorLocked.value) return
+  if (editorMode.value === 'html') setEditorMode('visual')
+  editor.value?.chain().focus().toggleHeading({ level }).run()
 }
 
 async function refreshArticles() {
@@ -1155,9 +1427,13 @@ watch(websiteId, (siteId, previousId) => {
   selectedTopicId.value = undefined
   editorialMediums.value = []
   publishingProfiles.value = []
+  approvedInternalTargets.value = []
   clearProfileForm()
   void load().then(() => {
-    if (siteId && websiteId.value === siteId) void loadEditorialMediums(siteId)
+    if (siteId && websiteId.value === siteId) {
+      void loadEditorialMediums(siteId)
+      void loadApprovedInternalTargets(siteId)
+    }
   })
 }, { immediate: true })
 watch(publishPlatform, (platform, previous) => {
@@ -1175,7 +1451,7 @@ onMounted(async () => {
   window.addEventListener('beforeunload', warnBeforeUnload)
   if (!uiStore.filtersLoaded) await uiStore.refreshGlobalSelectors()
   const routeSite = Number(route.query.website_id)
-  if (route.query.medium_id && uiStore.websitesCatalog.some(site => site.id === routeSite)) uiStore.setWebsiteFilter(routeSite)
+  if ((route.query.medium_id || route.query.id) && uiStore.websitesCatalog.some(site => site.id === routeSite)) uiStore.setWebsiteFilter(routeSite)
 })
 
 </script>
@@ -1228,8 +1504,14 @@ onMounted(async () => {
                 <span v-if="profile.auto_publish_enabled" class="ml-2 text-primary-700 dark:text-primary-400">auto-publish</span>
               </button>
               <div class="flex gap-2">
-                <UButton v-if="profile.platform === 'telegraph' && !profile.has_credentials" size="xs" color="neutral" variant="outline" @click="telegraphTarget = profile; telegraphConfirm = true">
-                  Create Telegraph account
+                <UButton
+                  v-if="profile.platform === 'telegraph' && (!profile.has_credentials || profile.connection_status === 'error')"
+                  size="xs"
+                  color="neutral"
+                  variant="outline"
+                  @click="telegraphTarget = profile; telegraphConfirm = true"
+                >
+                  {{ profile.has_credentials ? 'Create new Telegraph account' : 'Create Telegraph account' }}
                 </UButton>
                 <UButton size="xs" color="neutral" variant="outline" @click="testPublishingProfile(profile)">
                   Test connection
@@ -1336,7 +1618,15 @@ onMounted(async () => {
               <label class="space-y-1 text-sm"><span>Account short name</span><UInput v-model="telegraphShortName" maxlength="32" /></label>
               <label class="space-y-1 text-sm"><span>Author name</span><UInput v-model="telegraphAuthor" maxlength="128" /></label>
               <label class="space-y-1 text-sm"><span>Author URL</span><UInput v-model="telegraphAuthorUrl" type="url" maxlength="512" /></label>
-              <label class="space-y-1 text-sm"><span>Existing access token</span><UInput v-model="telegraphAccessToken" type="password" autocomplete="new-password" /></label>
+              <label class="space-y-1 text-sm">
+                <span>Existing access token</span>
+                <UInput
+                  v-model="telegraphAccessToken"
+                  type="password"
+                  autocomplete="new-password"
+                  placeholder="60-char hex access_token (not edit.telegra.ph/auth/...)"
+                />
+              </label>
               <label v-if="editingProfileId" class="flex items-center gap-2 text-sm md:col-span-2">
                 <USwitch v-model="telegraphAutoPublish" :disabled="Boolean(telegraphAccessToken.trim())" />
                 <span>Auto-publish approved and scheduled articles to Telegra.ph</span>
@@ -1385,25 +1675,41 @@ onMounted(async () => {
           @click="openArticle(article.id)"
         >
           <span class="block truncate text-sm font-medium">{{ article.title }}</span>
-          <span class="text-xs text-slate-500">{{ article.status }} · {{ article.focus_keyphrase }}</span>
+          <span class="text-xs text-slate-500">
+            {{ article.status === 'needs_review' ? 'Needs Review' : article.status }} · {{ article.focus_keyphrase }}
+          </span>
         </button>
       </aside>
 
       <section v-if="selectedArticle" class="space-y-4 rounded-lg border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
         <div class="flex flex-wrap justify-between gap-2">
           <h2 class="font-semibold">Draft editor</h2>
-          <div class="flex gap-2">
+          <div class="flex flex-wrap gap-2">
+            <label
+              v-if="selectedArticle.blog_planner && (needsGenerationReview || !hasArticleBody(selectedArticle))"
+              class="flex items-center gap-2 text-sm"
+            >
+              Ending section
+              <USelect v-model="generationEndingSection" :items="endingSections" :disabled="editorLocked" />
+            </label>
             <UButton
               v-if="!hasArticleBody(selectedArticle) && selectedArticle.status === 'draft'"
               color="neutral"
               variant="outline"
-              :disabled="saving || generationActive || draftDirty || draftSaving"
-              @click="generateArticle"
+              :disabled="editorLocked || draftDirty || draftSaving"
+              @click="generateArticle()"
             >
               <Sparkles class="mr-1 h-4 w-4" /> Generate draft (AI)
             </UButton>
             <UButton
-              v-if="generationJob && ['queued', 'processing', 'deferred'].includes(generationJob.status)"
+              v-if="needsGenerationReview && (selectedArticle.blog_planner || selectedArticle.banned_word_violations?.length)"
+              :disabled="editorLocked || draftDirty || draftSaving"
+              @click="fixWithAiOpen = true"
+            >
+              <Sparkles class="mr-1 h-4 w-4" /> Fix with AI
+            </UButton>
+            <UButton
+              v-if="generationActive && !generationJob?.result_summary?.gemini_requests"
               color="neutral"
               variant="outline"
               @click="cancelArticleGeneration"
@@ -1411,7 +1717,7 @@ onMounted(async () => {
               <Ban class="mr-1 h-4 w-4" /> Cancel
             </UButton>
             <UButton
-              v-if="generationJob && ['failed', 'partially_completed', 'cancelled', 'deferred'].includes(generationJob.status)"
+              v-if="canRetryGeneration"
               color="neutral"
               variant="outline"
               @click="retryArticleGeneration"
@@ -1424,61 +1730,544 @@ onMounted(async () => {
             <UButton color="neutral" variant="outline" @click="downloadExport('json')">JSON</UButton>
             <UButton :loading="draftSaving" :disabled="editorLocked" @click="saveArticle()"><Save class="mr-1 h-4 w-4" /> Save draft</UButton>
             <UButton
-              v-if="['draft', 'pending_review'].includes(selectedArticle.status)"
+              v-if="['draft', 'pending_review'].includes(selectedArticle.status) || (needsGenerationReview && hasArticleBody(selectedArticle))"
               color="neutral"
               variant="outline"
-              :disabled="saving || draftSaving || generationActive"
+              :disabled="editorLocked || draftSaving"
               @click="approveArticle"
             >
               Approve article
             </UButton>
           </div>
         </div>
+        <UModal v-model:open="fixWithAiOpen" title="Fix this draft with AI" :dismissible="!saving">
+          <template #body>
+            <p class="text-sm text-muted">
+              {{ selectedArticle.blog_planner
+                ? 'Authorize one Gemini request if the draft passes the generation checks.'
+                : 'Authorize one AI request to correct the flagged draft.' }}
+            </p>
+          </template>
+          <template #footer>
+            <UButton color="neutral" variant="outline" :disabled="saving" @click="fixWithAiOpen = false">Cancel</UButton>
+            <UButton :loading="saving" @click="generateArticle('fix-with-ai')">Fix with AI</UButton>
+          </template>
+        </UModal>
         <UAlert
-          v-if="generationJob"
-          :color="generationStatusLabel === 'Failed' ? 'error' : generationJob.status === 'deferred' ? 'warning' : generationJob.status === 'completed' ? 'success' : 'neutral'"
+          v-if="generationJob && (!needsGenerationReview || generationActive || !currentValidationPassed)"
+          :color="generationStatusLabel === 'Failed' ? 'error' : generationStatusLabel === 'Needs Review' || generationJob.status === 'deferred' ? 'warning' : generationJob.status === 'completed' ? 'success' : 'neutral'"
           :title="`Article generation · ${generationStatusLabel}`"
-          :description="generationStatusMessage"
+          :description="needsGenerationReview && !generationActive && (generationIssues.length || bannedWordViolations.length) ? undefined : generationStatusMessage"
         />
+        <div
+          v-if="generationIssues.length"
+          class="rounded-md border border-amber-200 bg-amber-50 p-4 text-sm text-amber-950 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-100"
+          aria-live="polite"
+        >
+          <h3 class="font-medium">Issues to review</h3>
+          <ul class="mt-2 list-disc space-y-1 pl-5">
+            <li v-for="(issue, index) in generationIssues" :key="index">{{ issue }}</li>
+          </ul>
+        </div>
+        <BannedWordViolations :violations="bannedWordViolations" />
+        <div v-if="selectedArticle.generation_missing_information?.length" class="rounded-md border border-slate-200 p-4 text-sm dark:border-slate-800">
+          <h3 class="font-medium">Missing research information</h3>
+          <ul class="mt-2 list-disc space-y-1 pl-5">
+            <li v-for="(detail, index) in selectedArticle.generation_missing_information" :key="index">{{ detail }}</li>
+          </ul>
+        </div>
         <UAlert v-if="saveError" color="error" title="Draft not saved" :description="saveError" />
         <p v-else class="text-xs text-slate-500" aria-live="polite">
           {{ draftSaving ? 'Saving draft…' : draftDirty ? 'Unsaved changes' : 'All changes saved' }}
         </p>
         <label class="block space-y-1 text-sm">
-          <span>Title</span>
-          <UInput v-model="selectedArticle.title" maxlength="500" :disabled="editorLocked" />
+          <span>{{ selectedArticle.blog_planner ? 'Blog title' : 'Title' }}</span>
+          <UInput
+            v-model="selectedArticle.title"
+            maxlength="500"
+            :disabled="editorLocked"
+            :color="titleHasBannedWords ? 'warning' : undefined"
+            :highlight="titleHasBannedWords"
+            :aria-invalid="titleHasBannedWords"
+          />
         </label>
         <div class="grid gap-3 md:grid-cols-2">
           <label class="block space-y-1 text-sm">
             <span>Focus keyphrase</span>
-            <UInput v-model="selectedArticle.focus_keyphrase" maxlength="255" :disabled="editorLocked" />
+            <UInput
+              v-model="selectedArticle.focus_keyphrase"
+              maxlength="255"
+              :disabled="editorLocked"
+              :color="bannedWordSections.has('primary keyword') ? 'warning' : undefined"
+              :highlight="bannedWordSections.has('primary keyword')"
+              :aria-invalid="bannedWordSections.has('primary keyword')"
+            />
           </label>
           <label class="block space-y-1 text-sm">
             <span>SEO title</span>
-            <UInput v-model="selectedArticle.seo_title" maxlength="255" :disabled="editorLocked" />
+            <UInput
+              v-model="selectedArticle.seo_title"
+              :maxlength="selectedArticle.blog_planner ? 60 : 255"
+              :disabled="editorLocked"
+              :color="bannedWordSections.has('seo title') ? 'warning' : undefined"
+              :highlight="bannedWordSections.has('seo title')"
+              :aria-invalid="bannedWordSections.has('seo title')"
+            />
           </label>
         </div>
         <label class="block space-y-1 text-sm">
           <span>Meta description</span>
-          <UTextarea v-model="selectedArticle.meta_description" :rows="2" maxlength="500" :disabled="editorLocked" />
+          <UTextarea
+            v-model="selectedArticle.meta_description"
+            :rows="2"
+            maxlength="500"
+            :disabled="editorLocked"
+            :color="bannedWordSections.has('meta description') ? 'warning' : undefined"
+            :highlight="bannedWordSections.has('meta description')"
+            :aria-invalid="bannedWordSections.has('meta description')"
+          />
         </label>
         <div class="space-y-2">
-          <span class="text-sm">Article body</span>
-          <div class="flex flex-wrap gap-1 rounded-t-md border border-slate-200 p-2 dark:border-slate-800">
-            <UButton size="xs" color="neutral" variant="ghost" :disabled="editorLocked" @click="editor?.chain().focus().toggleBold().run()">Bold</UButton>
-            <UButton size="xs" color="neutral" variant="ghost" :disabled="editorLocked" @click="editor?.chain().focus().toggleItalic().run()">Italic</UButton>
-            <UButton size="xs" color="neutral" variant="ghost" :disabled="editorLocked" @click="editor?.chain().focus().toggleHeading({ level: 2 }).run()">Heading</UButton>
-            <UButton size="xs" color="neutral" variant="ghost" :disabled="editorLocked" @click="editor?.chain().focus().toggleBulletList().run()">Bullet list</UButton>
-            <UButton size="xs" color="neutral" variant="ghost" :disabled="editorLocked" @click="insertLink()">Link</UButton>
-            <UButton size="xs" color="neutral" variant="ghost" :disabled="editorLocked" @click="insertImage">Image</UButton>
-            <UButton size="xs" color="neutral" variant="ghost" :disabled="editorLocked" @click="editor?.chain().focus().undo().run()">Undo</UButton>
-            <UButton size="xs" color="neutral" variant="ghost" :disabled="editorLocked" @click="editor?.chain().focus().redo().run()">Redo</UButton>
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="text-sm font-medium">Article body (WYSIWYG)</span>
+            <div class="flex items-center gap-1 rounded-md border border-slate-200 p-0.5 text-xs dark:border-slate-800">
+              <button
+                type="button"
+                class="inline-flex items-center gap-1 rounded px-2 py-1 font-medium transition-colors"
+                :class="editorMode === 'visual' ? 'bg-teal-600 text-white' : 'text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white'"
+                @click="setEditorMode('visual')"
+              >
+                <Eye class="h-3.5 w-3.5" />
+                Visual
+              </button>
+              <button
+                type="button"
+                class="inline-flex items-center gap-1 rounded px-2 py-1 font-medium transition-colors"
+                :class="editorMode === 'html' ? 'bg-teal-600 text-white' : 'text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white'"
+                @click="setEditorMode('html')"
+              >
+                <Code2 class="h-3.5 w-3.5" />
+                HTML
+              </button>
+            </div>
           </div>
-          <EditorContent
-            :editor="editor"
-            class="min-h-80 rounded-b-md border border-t-0 border-slate-200 p-4 text-sm dark:border-slate-800"
-          />
+          <div class="rounded-md border border-slate-200 focus-within:border-teal-500 focus-within:ring-1 focus-within:ring-teal-500/30 dark:border-slate-800">
+            <div class="flex flex-wrap items-center gap-1 border-b border-slate-200 bg-slate-50/80 p-2 dark:border-slate-800 dark:bg-slate-950/60">
+              <!-- Headings & Paragraph -->
+              <UButton
+                size="xs"
+                :color="editor?.isActive('paragraph') ? 'primary' : 'neutral'"
+                :variant="editor?.isActive('paragraph') ? 'soft' : 'ghost'"
+                :disabled="editorLocked || editorMode === 'html'"
+                title="Normal paragraph"
+                @click="editor?.chain().focus().setParagraph().run()"
+              >
+                <Pilcrow class="h-3.5 w-3.5" />
+              </UButton>
+              <UButton
+                size="xs"
+                :color="editor?.isActive('heading', { level: 1 }) ? 'primary' : 'neutral'"
+                :variant="editor?.isActive('heading', { level: 1 }) ? 'soft' : 'ghost'"
+                :disabled="editorLocked || editorMode === 'html'"
+                title="Heading 1"
+                @click="editor?.chain().focus().toggleHeading({ level: 1 }).run()"
+              >
+                <Heading1 class="h-3.5 w-3.5" />
+              </UButton>
+              <UButton
+                size="xs"
+                :color="editor?.isActive('heading', { level: 2 }) ? 'primary' : 'neutral'"
+                :variant="editor?.isActive('heading', { level: 2 }) ? 'soft' : 'ghost'"
+                :disabled="editorLocked || editorMode === 'html'"
+                title="Heading 2 (Main Section)"
+                @click="editor?.chain().focus().toggleHeading({ level: 2 }).run()"
+              >
+                <Heading2 class="h-3.5 w-3.5" />
+              </UButton>
+              <UButton
+                size="xs"
+                :color="editor?.isActive('heading', { level: 3 }) ? 'primary' : 'neutral'"
+                :variant="editor?.isActive('heading', { level: 3 }) ? 'soft' : 'ghost'"
+                :disabled="editorLocked || editorMode === 'html'"
+                title="Heading 3 (Subheading)"
+                @click="editor?.chain().focus().toggleHeading({ level: 3 }).run()"
+              >
+                <Heading3 class="h-3.5 w-3.5" />
+              </UButton>
+              <UButton
+                size="xs"
+                :color="editor?.isActive('heading', { level: 4 }) ? 'primary' : 'neutral'"
+                :variant="editor?.isActive('heading', { level: 4 }) ? 'soft' : 'ghost'"
+                :disabled="editorLocked || editorMode === 'html'"
+                title="Heading 4"
+                @click="editor?.chain().focus().toggleHeading({ level: 4 }).run()"
+              >
+                <Heading4 class="h-3.5 w-3.5" />
+              </UButton>
+
+              <span class="mx-1 h-4 w-px bg-slate-200 dark:bg-slate-700" />
+
+              <!-- Inline Formatting -->
+              <UButton
+                size="xs"
+                :color="editor?.isActive('bold') ? 'primary' : 'neutral'"
+                :variant="editor?.isActive('bold') ? 'soft' : 'ghost'"
+                :disabled="editorLocked || editorMode === 'html'"
+                title="Bold"
+                @click="editor?.chain().focus().toggleBold().run()"
+              >
+                <Bold class="h-3.5 w-3.5" />
+              </UButton>
+              <UButton
+                size="xs"
+                :color="editor?.isActive('italic') ? 'primary' : 'neutral'"
+                :variant="editor?.isActive('italic') ? 'soft' : 'ghost'"
+                :disabled="editorLocked || editorMode === 'html'"
+                title="Italic"
+                @click="editor?.chain().focus().toggleItalic().run()"
+              >
+                <Italic class="h-3.5 w-3.5" />
+              </UButton>
+              <UButton
+                size="xs"
+                :color="editor?.isActive('strike') ? 'primary' : 'neutral'"
+                :variant="editor?.isActive('strike') ? 'soft' : 'ghost'"
+                :disabled="editorLocked || editorMode === 'html'"
+                title="Strikethrough"
+                @click="editor?.chain().focus().toggleStrike().run()"
+              >
+                <Strikethrough class="h-3.5 w-3.5" />
+              </UButton>
+              <UButton
+                size="xs"
+                :color="editor?.isActive('code') ? 'primary' : 'neutral'"
+                :variant="editor?.isActive('code') ? 'soft' : 'ghost'"
+                :disabled="editorLocked || editorMode === 'html'"
+                title="Inline code"
+                @click="editor?.chain().focus().toggleCode().run()"
+              >
+                <Code class="h-3.5 w-3.5" />
+              </UButton>
+
+              <span class="mx-1 h-4 w-px bg-slate-200 dark:bg-slate-700" />
+
+              <!-- Lists & Blocks -->
+              <UButton
+                size="xs"
+                :color="editor?.isActive('bulletList') ? 'primary' : 'neutral'"
+                :variant="editor?.isActive('bulletList') ? 'soft' : 'ghost'"
+                :disabled="editorLocked || editorMode === 'html'"
+                title="Bullet list"
+                @click="editor?.chain().focus().toggleBulletList().run()"
+              >
+                <List class="h-3.5 w-3.5" />
+              </UButton>
+              <UButton
+                size="xs"
+                :color="editor?.isActive('orderedList') ? 'primary' : 'neutral'"
+                :variant="editor?.isActive('orderedList') ? 'soft' : 'ghost'"
+                :disabled="editorLocked || editorMode === 'html'"
+                title="Numbered list"
+                @click="editor?.chain().focus().toggleOrderedList().run()"
+              >
+                <ListOrdered class="h-3.5 w-3.5" />
+              </UButton>
+              <UButton
+                size="xs"
+                :color="editor?.isActive('blockquote') ? 'primary' : 'neutral'"
+                :variant="editor?.isActive('blockquote') ? 'soft' : 'ghost'"
+                :disabled="editorLocked || editorMode === 'html'"
+                title="Blockquote"
+                @click="editor?.chain().focus().toggleBlockquote().run()"
+              >
+                <Quote class="h-3.5 w-3.5" />
+              </UButton>
+              <UButton
+                size="xs"
+                color="neutral"
+                variant="ghost"
+                :disabled="editorLocked || editorMode === 'html'"
+                title="Horizontal divider"
+                @click="editor?.chain().focus().setHorizontalRule().run()"
+              >
+                <Minus class="h-3.5 w-3.5" />
+              </UButton>
+
+              <span class="mx-1 h-4 w-px bg-slate-200 dark:bg-slate-700" />
+
+              <!-- Links, Internal Links & Media -->
+              <UButton
+                size="xs"
+                :color="editor?.isActive('link') ? 'primary' : 'neutral'"
+                :variant="editor?.isActive('link') ? 'soft' : 'outline'"
+                :disabled="editorLocked"
+                title="Insert internal link from approved website pages"
+                @click="openLinkModal()"
+              >
+                <Link2 class="mr-1 h-3.5 w-3.5" />
+                Internal Link
+              </UButton>
+              <UButton
+                v-if="editor?.isActive('link')"
+                size="xs"
+                color="error"
+                variant="ghost"
+                :disabled="editorLocked || editorMode === 'html'"
+                title="Remove link"
+                @click="removeActiveLink"
+              >
+                <Unlink class="h-3.5 w-3.5" />
+              </UButton>
+              <UButton
+                size="xs"
+                color="neutral"
+                variant="ghost"
+                :disabled="editorLocked"
+                title="Insert image"
+                @click="openImageModal"
+              >
+                <ImageIcon class="h-3.5 w-3.5" />
+              </UButton>
+
+              <span class="mx-1 h-4 w-px bg-slate-200 dark:bg-slate-700" />
+
+              <!-- History -->
+              <UButton
+                size="xs"
+                color="neutral"
+                variant="ghost"
+                :disabled="editorLocked || editorMode === 'html' || !editor?.can().undo()"
+                title="Undo"
+                @click="editor?.chain().focus().undo().run()"
+              >
+                <Undo2 class="h-3.5 w-3.5" />
+              </UButton>
+              <UButton
+                size="xs"
+                color="neutral"
+                variant="ghost"
+                :disabled="editorLocked || editorMode === 'html' || !editor?.can().redo()"
+                title="Redo"
+                @click="editor?.chain().focus().redo().run()"
+              >
+                <Redo2 class="h-3.5 w-3.5" />
+              </UButton>
+            </div>
+
+            <EditorContent
+              v-show="editorMode === 'visual'"
+              :editor="editor"
+              class="article-wysiwyg bg-white p-5 dark:bg-slate-900"
+            />
+            <textarea
+              v-if="editorMode === 'html'"
+              v-model="selectedArticle.body_html"
+              :disabled="editorLocked"
+              rows="16"
+              spellcheck="false"
+              class="block min-h-88 w-full bg-slate-950 p-4 font-mono text-xs leading-relaxed text-slate-100 focus:outline-none"
+              placeholder="<h2>Section heading</h2><p>Write article HTML...</p>"
+              @input="selectedArticle.body_markdown = ''"
+            />
+
+            <!-- Live Document Structure & Internal Links Bar -->
+            <div class="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 bg-slate-50/70 px-3 py-2 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-300">
+              <div class="flex flex-wrap items-center gap-2">
+                <span><strong>{{ articleStructure.wordCount }}</strong> words</span>
+                <UBadge :color="articleStructure.headingCount > 0 ? 'success' : 'warning'" variant="subtle" size="xs">
+                  {{ articleStructure.headingCount }} heading{{ articleStructure.headingCount === 1 ? '' : 's' }}
+                </UBadge>
+                <UBadge :color="articleStructure.internalLinkCount > 0 ? 'success' : articleStructure.linkCount > 0 ? 'info' : 'warning'" variant="subtle" size="xs">
+                  {{ articleStructure.internalLinkCount }} internal / {{ articleStructure.linkCount }} link{{ articleStructure.linkCount === 1 ? '' : 's' }}
+                </UBadge>
+              </div>
+              <div class="flex flex-wrap items-center gap-1.5">
+                <UButton
+                  v-if="articleStructure.headingCount === 0"
+                  size="xs"
+                  color="neutral"
+                  variant="outline"
+                  :disabled="editorLocked"
+                  @click="insertQuickHeading(2)"
+                >
+                  + Add H2 Heading
+                </UButton>
+                <UButton
+                  v-if="articleStructure.internalLinkCount === 0"
+                  size="xs"
+                  color="primary"
+                  variant="subtle"
+                  :disabled="editorLocked"
+                  @click="openLinkModal()"
+                >
+                  + Add Internal Link
+                </UButton>
+              </div>
+            </div>
+          </div>
+
+          <!-- Compact Live Headings Outline & Embedded Links Overview -->
+          <div
+            v-if="articleStructure.headings.length || articleStructure.links.length"
+            class="grid gap-3 rounded-md border border-slate-200 bg-slate-50/50 p-3 text-xs dark:border-slate-800 dark:bg-slate-950/40 md:grid-cols-2"
+          >
+            <div>
+              <p class="mb-1.5 font-medium text-slate-700 dark:text-slate-200">
+                Headings outline ({{ articleStructure.headings.length }})
+              </p>
+              <ul v-if="articleStructure.headings.length" class="space-y-1 text-slate-600 dark:text-slate-300">
+                <li
+                  v-for="(heading, idx) in articleStructure.headings"
+                  :key="`${heading.level}-${idx}`"
+                  :style="{ paddingLeft: `${Math.max(0, heading.level - 1) * 10}px` }"
+                  class="flex items-center gap-1.5"
+                >
+                  <span class="rounded bg-slate-200 px-1 py-0.5 font-mono text-[10px] font-semibold text-slate-700 dark:bg-slate-800 dark:text-slate-200">
+                    H{{ heading.level }}
+                  </span>
+                  <span class="truncate">{{ heading.text }}</span>
+                </li>
+              </ul>
+              <p v-else class="text-slate-500">No headings yet — use H2/H3 in the toolbar above.</p>
+            </div>
+            <div>
+              <p class="mb-1.5 font-medium text-slate-700 dark:text-slate-200">
+                Links in article ({{ articleStructure.links.length }})
+              </p>
+              <ul v-if="articleStructure.links.length" class="space-y-1">
+                <li
+                  v-for="(anchor, idx) in articleStructure.links"
+                  :key="`${anchor.href}-${idx}`"
+                  class="flex items-center gap-1.5 truncate"
+                >
+                  <UBadge :color="anchor.internal ? 'success' : 'neutral'" variant="subtle" size="xs">
+                    {{ anchor.internal ? 'Internal' : 'External' }}
+                  </UBadge>
+                  <a
+                    :href="anchor.href"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="truncate text-teal-700 underline dark:text-teal-300"
+                  >
+                    {{ anchor.text }}
+                  </a>
+                </li>
+              </ul>
+              <p v-else class="text-slate-500">No links inserted yet — click Internal Link in the toolbar.</p>
+            </div>
+          </div>
         </div>
+
+        <!-- Insert / Edit Link & Approved Internal Links Modal -->
+        <UModal v-model:open="linkModalOpen" title="Insert Link / Internal Link">
+          <template #body>
+            <div class="max-h-[75vh] space-y-4 overflow-y-auto pr-1 text-xs">
+              <div class="space-y-2 rounded-md border border-slate-200 p-3 dark:border-slate-800">
+                <div class="flex items-center justify-between gap-2">
+                  <p class="font-semibold text-slate-800 dark:text-slate-100">
+                    Approved Website Pages (Homepage prioritized first)
+                  </p>
+                  <span class="text-[11px] text-slate-500">{{ filteredInternalTargets.length }} available</span>
+                </div>
+                <UInput
+                  v-model="linkSearchQuery"
+                  size="sm"
+                  placeholder="Search approved pages or keywords..."
+                />
+                <div v-if="loadingInternalTargets" class="py-3 text-center text-slate-500">
+                  Loading approved pages...
+                </div>
+                <div v-else-if="filteredInternalTargets.length" class="max-h-48 divide-y divide-slate-100 overflow-y-auto rounded border border-slate-200 dark:divide-slate-800 dark:border-slate-800">
+                  <div
+                    v-for="entry in filteredInternalTargets.slice(0, 30)"
+                    :key="entry.content_id"
+                    class="flex items-center justify-between gap-2 px-2.5 py-2 hover:bg-slate-50 dark:hover:bg-slate-800/50"
+                  >
+                    <div class="min-w-0 flex-1">
+                      <div class="flex items-center gap-1.5">
+                        <UBadge v-if="entry.content_type === 'homepage'" color="primary" variant="subtle" size="xs">
+                          Homepage
+                        </UBadge>
+                        <span class="truncate font-medium text-slate-800 dark:text-slate-100">
+                          {{ entry.focus_keyphrase || entry.title }}
+                        </span>
+                      </div>
+                      <p class="truncate font-mono text-[10px] text-slate-500">{{ entry.canonical_url }}</p>
+                    </div>
+                    <div class="flex shrink-0 gap-1">
+                      <UButton size="xs" color="neutral" variant="outline" @click="pickApprovedInternalTarget(entry, false)">
+                        Fill
+                      </UButton>
+                      <UButton size="xs" color="primary" variant="soft" @click="pickApprovedInternalTarget(entry, true)">
+                        Insert
+                      </UButton>
+                    </div>
+                  </div>
+                </div>
+                <p v-else class="text-slate-500">
+                  No approved backlink-eligible pages found for this website. You can still enter a URL below.
+                </p>
+              </div>
+
+              <form class="space-y-3" @submit.prevent="applyLinkModal">
+                <label class="block space-y-1">
+                  <span class="font-medium">Link URL *</span>
+                  <UInput v-model="linkUrlInput" type="url" size="sm" placeholder="https://example.com/page" required />
+                </label>
+                <label class="block space-y-1">
+                  <span class="font-medium">Anchor text</span>
+                  <UInput v-model="linkTextInput" size="sm" placeholder="Visible clickable text (optional if text is selected)" />
+                </label>
+                <div class="flex items-center justify-between gap-2 pt-1">
+                  <div>
+                    <UButton
+                      v-if="editor?.isActive('link')"
+                      type="button"
+                      size="xs"
+                      color="error"
+                      variant="outline"
+                      @click="removeActiveLink"
+                    >
+                      Remove link
+                    </UButton>
+                  </div>
+                  <div class="flex gap-2">
+                    <UButton type="button" size="xs" color="neutral" variant="outline" @click="linkModalOpen = false">
+                      Cancel
+                    </UButton>
+                    <UButton type="submit" size="xs" color="primary">
+                      Apply Link
+                    </UButton>
+                  </div>
+                </div>
+              </form>
+            </div>
+          </template>
+        </UModal>
+
+        <!-- Insert Image Modal -->
+        <UModal v-model:open="imageModalOpen" title="Insert Image">
+          <template #body>
+            <form class="space-y-3 text-xs" @submit.prevent="applyImageModal">
+              <label class="block space-y-1">
+                <span class="font-medium">Image URL *</span>
+                <UInput v-model="imageUrlInput" type="url" size="sm" placeholder="https://example.com/image.jpg" required />
+              </label>
+              <label class="block space-y-1">
+                <span class="font-medium">Alternative text (alt)</span>
+                <UInput v-model="imageAltInput" size="sm" placeholder="Short description of the image" />
+              </label>
+              <div class="flex justify-end gap-2 pt-1">
+                <UButton type="button" size="xs" color="neutral" variant="outline" @click="imageModalOpen = false">
+                  Cancel
+                </UButton>
+                <UButton type="submit" size="xs" color="primary">
+                  Insert Image
+                </UButton>
+              </div>
+            </form>
+          </template>
+        </UModal>
         <div v-if="validation" class="rounded-md border border-slate-200 p-4 dark:border-slate-800">
           <div class="mb-2 flex items-center justify-between">
             <h3 class="font-medium">SEO checklist</h3>
@@ -1500,7 +2289,20 @@ onMounted(async () => {
             </li>
           </ul>
         </details>
-        <section class="space-y-3 rounded-md border border-slate-200 p-4 dark:border-slate-800">
+        <BlogGenerationLinks
+          v-if="selectedArticle.blog_planner"
+          :key="selectedArticle.id"
+          :article-id="selectedArticle.id"
+          :website-id="selectedArticle.website_id"
+          :disabled="editorLocked"
+          :save-disabled="draftDirty || draftSaving"
+          :can-replace="!['approved', 'scheduled', 'published', 'archived'].includes(selectedArticle.status)"
+          :generation-active="generationActive"
+          @insert="insertLink"
+          @saved="refreshAfterReplacementLinks"
+          @saving="generationLinksSaving = $event"
+        />
+        <section v-else class="space-y-3 rounded-md border border-slate-200 p-4 dark:border-slate-800">
           <div class="flex items-center justify-between gap-3">
             <h3 class="text-sm font-medium">Internal links</h3>
             <UButton size="xs" color="neutral" variant="outline" :disabled="saving" @click="recommendLinks">
@@ -1532,6 +2334,7 @@ onMounted(async () => {
               </a>
               <span v-else>{{ source.title || 'Editorial notes' }}</span>
               <span v-if="source.publisher" class="ml-1 text-slate-500">· {{ source.publisher }}</span>
+              <span v-if="source.retrieved_at" class="ml-1 text-slate-500">· Retrieved {{ formatDateTime(source.retrieved_at) }}</span>
             </li>
           </ul>
         </section>

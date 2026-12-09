@@ -9,6 +9,8 @@ import {
   areAnchorsSyncedWithKeywords,
   buildGamePageKeywords,
   buildSyncedAnchors,
+  getSecondaryKeywordCannibalizationSummary,
+  normalizeKeywordKey,
   resolveInitialKeywordSuggestion,
   shouldAutoSyncAnchorsForMapping,
 } from '~/utils/keywordSuggestions'
@@ -196,5 +198,58 @@ describe('approval status helpers', () => {
     })
     expect(preservedManual.focusKeyphrase).toBe('Custom Super Ace Keyphrase')
     expect(preservedManual.anchorTextVariations).toEqual(['Custom Anchor'])
+  })
+
+  it('tags secondary keyword pills when exact or fuzzy cannibalization warnings match', () => {
+    expect(normalizeKeywordKey('  Live   Casino  Guide ')).toBe('live casino guide')
+
+    const warnings = [
+      {
+        secondary_keyword: 'Live Casino Guide',
+        matched_keyword: 'Live Casino Guide',
+        matched_field: 'focus' as const,
+        content_id: 12,
+        title: 'Live Casino',
+        canonical_url: 'https://example.test/live-casino',
+        content_type: 'page',
+        focus_keyphrase: 'Live Casino Guide',
+        approval_status: 'approved',
+        similarity_score: 100,
+        severity: 'high' as const,
+        reason: "Exact overlap with another URL's focus keyphrase.",
+      },
+      {
+        secondary_keyword: 'slot bonus tips',
+        matched_keyword: 'slot bonuses guide',
+        matched_field: 'secondary' as const,
+        content_id: 19,
+        title: 'Promo Guide',
+        canonical_url: 'https://example.test/promos',
+        content_type: 'blog_post',
+        focus_keyphrase: 'Casino Promos',
+        approval_status: 'pending_review',
+        similarity_score: 86.5,
+        severity: 'medium' as const,
+        reason: "Possible cannibalization: related to another URL's secondary keyword.",
+      },
+    ]
+
+    const exact = getSecondaryKeywordCannibalizationSummary('  live casino   guide ', warnings)
+    expect(exact.hasConflict).toBe(true)
+    expect(exact.severity).toBe('high')
+    expect(exact.tagLabel).toBe('Cannibalization')
+    expect(exact.tooltip).toContain('Live Casino')
+    expect(exact.tooltip).toContain('focus: "Live Casino Guide"')
+
+    const fuzzy = getSecondaryKeywordCannibalizationSummary('Slot Bonus Tips', warnings)
+    expect(fuzzy.hasConflict).toBe(true)
+    expect(fuzzy.severity).toBe('medium')
+    expect(fuzzy.tagLabel).toBe('Possible cannibalization')
+    expect(fuzzy.tooltip).toContain('secondary: "slot bonuses guide"')
+
+    const clean = getSecondaryKeywordCannibalizationSummary('Unique Keyword', warnings)
+    expect(clean.hasConflict).toBe(false)
+    expect(clean.severity).toBeNull()
+    expect(clean.tagLabel).toBe('')
   })
 })

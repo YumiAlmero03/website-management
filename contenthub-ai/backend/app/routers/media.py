@@ -2,15 +2,34 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.responses import FileResponse, RedirectResponse
 
-from app.core.dependencies import get_media_service, require_admin
+from app.config import Settings
+from app.core.dependencies import get_app_settings, get_media_service, require_admin
 from app.schemas.media import MediaAssetListResponse, MediaAssetResponse
 from app.services.auth_service import AuthenticatedSession
 from app.services.media_service import MediaService
+from app.services.publishers.media import verify_editorial_media_signature
 
 router = APIRouter(prefix="/media", tags=["Media"])
+
+
+@router.get("/public/{media_id}/{signature}", response_model=None)
+def get_public_editorial_media_file(
+    media_id: int,
+    signature: str,
+    settings: Annotated[Settings, Depends(get_app_settings)],
+    media_service: Annotated[MediaService, Depends(get_media_service)],
+) -> Response:
+    if not verify_editorial_media_signature(settings, media_id, signature):
+        raise HTTPException(status_code=404, detail="Media file not found.")
+    file_path, media_type = media_service.resolve_local_file(media_id)
+    return FileResponse(
+        path=file_path,
+        media_type=media_type,
+        headers={"Cache-Control": "public, max-age=31536000, immutable"},
+    )
 
 
 @router.get("", response_model=MediaAssetListResponse)

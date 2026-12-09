@@ -1,0 +1,224 @@
+<script setup lang="ts">
+import { extractErrorMessage } from '~/utils/format'
+
+interface LinkCandidate {
+  website_content_id: number
+  url: string
+  title: string | null
+  content_type: string
+}
+
+interface SelectedLink {
+  url: string
+  content_type: string
+  anchor_text: string
+  placement?: string | null
+  reason?: string | null
+}
+
+interface LinkSetup {
+  candidates: LinkCandidate[]
+  links: SelectedLink[]
+  page_ids: number[]
+  blog_ids: number[]
+  homepage_url: string | null
+}
+
+const props = defineProps<{
+  articleId: number
+  websiteId: number
+  disabled: boolean
+  saveDisabled: boolean
+  canReplace: boolean
+  generationActive: boolean
+}>()
+const emit = defineEmits<{
+  insert: [link: { target_url: string; anchor_text: string }]
+  saved: []
+  saving: [saving: boolean]
+}>()
+const { request } = useApiClient()
+const open = ref(false)
+const loading = ref(false)
+const saving = ref(false)
+const errorMessage = ref('')
+const savedMessage = ref('')
+const setup = ref<LinkSetup | null>(null)
+const pages = ref<number[]>([])
+const blogs = ref<number[]>([])
+const endpoint = computed(() => `/api/v1/editorial/websites/${props.websiteId}/articles/${props.articleId}/generation-links`)
+const candidates = computed(() => setup.value?.candidates ?? [])
+
+function linkOptions(options: LinkCandidate[], selected: number[]) {
+  return options.map(candidate => ({
+    label: candidate.title || candidate.url,
+    description: candidate.url,
+    value: candidate.website_content_id,
+    disabled: selected.length >= 2 && !selected.includes(candidate.website_content_id),
+  }))
+}
+
+const pageOptions = computed(() => linkOptions(
+  candidates.value.filter(candidate => ['page', 'game_page'].includes(candidate.content_type)),
+  pages.value,
+))
+const blogOptions = computed(() => linkOptions(
+  candidates.value.filter(candidate => candidate.content_type === 'blog_post'),
+  blogs.value,
+))
+const canSave = computed(() => {
+  const ids = [...pages.value, ...blogs.value]
+  const urls = ids.map(id => candidates.value.find(candidate => candidate.website_content_id === id)?.url)
+  return pages.value.length === 2 && blogs.value.length === 2
+    && urls.every(Boolean) && new Set(urls).size === 4
+    && Boolean(setup.value?.homepage_url) && !urls.includes(setup.value?.homepage_url ?? '')
+})
+
+function applySetup(value: LinkSetup) {
+  setup.value = value
+  const available = new Set(value.candidates.map(candidate => candidate.website_content_id))
+  pages.value = value.page_ids.filter(id => available.has(id))
+  blogs.value = value.blog_ids.filter(id => available.has(id))
+}
+
+async function loadLinks() {
+  loading.value = true
+  errorMessage.value = ''
+  savedMessage.value = ''
+  try {
+    applySetup(await request<LinkSetup>(endpoint.value))
+  }
+  catch (error) {
+    errorMessage.value = extractErrorMessage(error, 'Could not load eligible internal links.')
+  }
+  finally {
+    loading.value = false
+  }
+}
+
+async function saveLinks() {
+  if (!canSave.value || props.disabled || props.saveDisabled || saving.value) return
+  saving.value = true
+  emit('saving', true)
+  errorMessage.value = ''
+  savedMessage.value = ''
+  try {
+    applySetup(await request<LinkSetup>(endpoint.value, {
+      method: 'PUT',
+      body: { page_ids: pages.value, blog_ids: blogs.value },
+    }))
+    savedMessage.value = 'Replacement links saved for the next generation or correction.'
+    emit('saved')
+  }
+  catch (error) {
+    errorMessage.value = extractErrorMessage(error, 'Could not save the replacement links.')
+  }
+  finally {
+    saving.value = false
+    emit('saving', false)
+  }
+}
+
+watch(open, (visible) => {
+  if (visible && !setup.value && !loading.value) void loadLinks()
+})
+
+watch(() => props.generationActive, (active) => {
+  if (!active && open.value && !loading.value) void loadLinks()
+})
+</script>
+
+<template>
+  <section class="space-y-3 rounded-md border border-slate-200 p-4 dark:border-slate-800">
+    <div class="flex items-center justify-between gap-3">
+      <h3 class="text-sm font-medium">Internal links</h3>
+      <UButton
+        size="xs"
+        color="neutral"
+        variant="outline"
+        :aria-expanded="open"
+        @click="open = !open"
+      >
+        {{ open ? 'Hide links' : 'Review links' }}
+      </UButton>
+    </div>
+    <div v-if="open" class="space-y-3">
+      <p v-if="loading" class="text-sm text-muted" role="status">Loading Content Library links…</p>
+      <UAlert v-if="errorMessage" color="error" :description="errorMessage" />
+      <UButton v-if="errorMessage && !setup && !loading" color="neutral" variant="outline" size="xs" @click="loadLinks">
+        Reload links
+      </UButton>
+      <template v-if="setup">
+        <p class="break-all text-sm">
+          Homepage
+          <a
+            v-if="setup.homepage_url"
+            :href="setup.homepage_url"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="ml-2 underline"
+          >{{ setup.homepage_url }}</a>
+          <span v-else class="ml-2 text-muted">Unavailable</span>
+        </p>
+        <ul v-if="setup.links.length" class="space-y-2 text-xs">
+          <li v-for="link in setup.links" :key="link.url" class="space-y-0.5">
+            <div class="flex flex-wrap items-center gap-2">
+              <a :href="link.url" target="_blank" rel="noopener noreferrer" class="underline">{{ link.anchor_text }}</a>
+              <span v-if="link.placement" class="text-muted">{{ link.placement }}</span>
+              <UButton
+                size="xs"
+                color="neutral"
+                variant="ghost"
+                :disabled="disabled"
+                @click="emit('insert', { target_url: link.url, anchor_text: link.anchor_text })"
+              >Insert link</UButton>
+            </div>
+            <p v-if="link.reason" class="text-muted">{{ link.reason }}</p>
+          </li>
+        </ul>
+        <form v-if="canReplace" class="space-y-3" @submit.prevent="saveLinks">
+          <p class="text-sm text-muted">Choose two relevant pages or game pages and two related blog posts from the Content Library.</p>
+          <div class="grid gap-3 md:grid-cols-2">
+            <div class="min-w-0 space-y-1">
+              <label for="blog-generation-pages" class="block text-sm">Pages and game pages ({{ pages.length }}/2)</label>
+              <USelectMenu
+                id="blog-generation-pages"
+                v-model="pages"
+                :items="pageOptions"
+                :filter-fields="['label', 'description']"
+                value-key="value"
+                placeholder="Choose two pages"
+                class="w-full"
+                multiple
+                :virtualize="pageOptions.length > 100"
+                :disabled="loading || saving || disabled"
+              />
+            </div>
+            <div class="min-w-0 space-y-1">
+              <label for="blog-generation-posts" class="block text-sm">Existing blog posts ({{ blogs.length }}/2)</label>
+              <USelectMenu
+                id="blog-generation-posts"
+                v-model="blogs"
+                :items="blogOptions"
+                :filter-fields="['label', 'description']"
+                value-key="value"
+                placeholder="Choose two blog posts"
+                class="w-full"
+                multiple
+                :virtualize="blogOptions.length > 100"
+                :disabled="loading || saving || disabled"
+              />
+            </div>
+          </div>
+          <p v-if="pageOptions.length < 2 || blogOptions.length < 2" class="text-sm text-muted">
+            The Content Library has fewer than two eligible links in one or both groups.
+          </p>
+          <UButton type="submit" size="sm" color="neutral" variant="outline" :disabled="disabled || saveDisabled || loading || !canSave" :loading="saving">
+            Save replacement links
+          </UButton>
+          <p v-if="savedMessage" class="text-sm text-muted" role="status">{{ savedMessage }}</p>
+        </form>
+      </template>
+    </div>
+  </section>
+</template>

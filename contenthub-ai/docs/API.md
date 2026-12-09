@@ -303,7 +303,13 @@ CSRF requirement for mutations.
 
 Editorial plan and topic creation accept `medium_id` and `post_type`.
 Topic creation accepts `target_content_id` for backlinks and `content_source_id`
-for random posts. Existing Editorial publishing profiles accept `medium_id`.
+for random posts. `POST /api/v1/editorial/weekly-plans/reschedule` accepts
+`source_kind` (`editorial_topic`, `social_post`, `manual_task`), `source_id`,
+`target_date`, and optional `display_timezone` to move unpublished calendar
+cards while enforcing medium capacity quotas. Editorial, social, and manual
+backlink planning enforce at most one backlink per canonical platform family
+per page across mediums on that platform. Existing Editorial publishing profiles
+accept `medium_id`.
 Their provider-specific routes expose `GET /blogger-blogs` and
 `POST /telegraph-account` with `{"confirmed":true}`. Credentials stay encrypted.
 
@@ -313,3 +319,28 @@ Send both fields for each post type being changed. Counts are nonnegative
 integers, and frequencies are `daily`, `weekly`, or `monthly`. The account
 response marks ambiguous legacy settings with `backlink_post_limits_need_review`
 or `random_post_limits_need_review`. Omit the pair to preserve that type's limits.
+
+## Phase 6.2 Backlink Indexing Manager endpoints
+
+All routes below use `/api/v1`, require an administrator session, and require `X-CSRF-Token` on mutations. Existing Content Library indexing routes under `/api/v1/indexing/*` are preserved unchanged.
+
+| Route | Methods and purpose |
+|---|---|
+| `/backlink-indexing` | `GET` paginated table with 6 filters (`website_id`, `medium_id`, `platform_key`, `backlink_tier`, `google_index_status`, `indexnow_status`), 8 summary metrics, and active job progress |
+| `/backlink-indexing/run` | `POST` queue a 12-step background run (`max_urls_per_run` default `10`) |
+| `/backlink-indexing/jobs/{job_id}` | `GET` job status, counters, deferral, and progress |
+| `/backlink-indexing/jobs/{job_id}/cancel` | `POST` cancel queued/deferred/processing job |
+| `/backlink-indexing/jobs/{job_id}/retry` | `POST` retry failed, deferred, or cancelled job |
+| `/backlink-indexing/{backlink_id}` | `GET` full technical check, 10-field Search Console report, and submission history |
+| `/backlink-indexing/{backlink_id}/record-google-request` | `POST` mark manual Search Console request submitted and schedule rechecks |
+| `/backlink-indexing/submit-sitemap` | `POST` submit website `sitemap_url` to authorized Search Console Sitemaps API |
+| `/websites/{website_id}/backlink-bank` | `GET`, `POST` list or add Tier 1 / Tier 2 / Tier 3 backlinks for a root website |
+| `/indexing-integrations` | `GET` masked IndexNow configs, Google Search Console properties, website reuse options, and General Settings |
+| `/indexing-integrations/general` | `PUT` update global limits (`max_urls_per_run`, `requests_per_day`, concurrency, recheck cadence, `auto_processing_enabled`, etc.) |
+| `/indexing-integrations/indexnow` | `POST` add host configuration; `PATCH /{id}`, `DELETE /{id}` |
+| `/indexing-integrations/indexnow/{config_id}/generate-key` | `POST` regenerate verification key and default `keyLocation` |
+| `/indexing-integrations/indexnow/{config_id}/key-file` | `GET` download `<key>.txt` (`text/plain; charset=utf-8`) |
+| `/indexing-integrations/indexnow/{config_id}/verify` | `POST` fetch and verify host key ownership |
+| `/indexing-integrations/google` | `POST` add Search Console property config (`website_reuse`, `service_account`, `oauth`); `PATCH /{id}`, `DELETE /{id}` |
+| `/indexing-integrations/google/{config_id}/upload-service-account` | `POST` multipart JSON upload (Fernet-encrypted, masked in responses) |
+| `/indexing-integrations/google/{config_id}/test` | `POST` test credentials and load accessible Search Console properties |

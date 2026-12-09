@@ -20,6 +20,7 @@ from app.schemas.ai import (
     PromptTemplateRevisionResponse,
     PromptTemplateUpdateRequest,
 )
+from app.schemas.common import MessageResponse
 from app.services.ai.context_builder import format_knowledge_summary, prepare_article_context
 from app.services.ai.defaults import ALLOWED_PROMPT_VARIABLES, PROMPT_TASK_TYPES
 from app.services.ai.prompt_builder import render_sandboxed_prompt, validate_template_source
@@ -195,6 +196,41 @@ class PromptManagerService:
             ip_address=ip_address,
         )
         return self._to_response(updated)
+
+    def delete_prompt(
+        self,
+        prompt_id: int,
+        *,
+        user_id: int | None,
+        ip_address: str | None,
+    ) -> MessageResponse:
+        existing = self.ai_repo.get_prompt_by_id(prompt_id)
+        if existing is None:
+            raise NotFoundError(f"Prompt template #{prompt_id} not found.")
+        if existing.is_system_default:
+            raise ValidationAppError(
+                "System default prompt templates cannot be removed. "
+                "Edit or deactivate them instead."
+            )
+        removed_name = existing.name
+        removed_key = existing.template_key
+        removed_scope = existing.scope_key
+        self.ai_repo.delete_prompt(prompt_id)
+        self.activity_repo.create(
+            user_id=user_id,
+            actor_type="admin",
+            category="ai",
+            action="prompt_template.deleted",
+            level="warning",
+            message=f"Removed custom prompt template '{removed_name}' ({removed_scope}).",
+            metadata={
+                "prompt_id": prompt_id,
+                "template_key": removed_key,
+                "scope": removed_scope,
+            },
+            ip_address=ip_address,
+        )
+        return MessageResponse(message=f"Removed prompt template '{removed_name}'.")
 
     def list_revisions(self, prompt_id: int) -> list[PromptTemplateRevisionResponse]:
         if self.ai_repo.get_prompt_by_id(prompt_id) is None:

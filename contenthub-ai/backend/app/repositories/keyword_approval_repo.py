@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from typing import Any, Protocol
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.orm import Session, load_only
 
 from app.models.base import utc_now_naive
@@ -25,7 +25,7 @@ class KeywordApprovalRepositoryProtocol(Protocol):
         self, website_id: int, *, approval_status: str | None = None
     ) -> list[ContentKeyword]: ...
     def list_website_keyword_pairs(
-        self, website_id: int
+        self, website_id: int, *, approved_only: bool = False
     ) -> list[tuple[ContentKeyword, WebsiteContent]]: ...
     def list_content_keyword_sources(
         self, website_id: int
@@ -111,14 +111,18 @@ class SQLAlchemyKeywordApprovalRepository:
         return list(self.db.execute(stmt).scalars().all())
 
     def list_website_keyword_pairs(
-        self, website_id: int
+        self, website_id: int, *, approved_only: bool = False
     ) -> list[tuple[ContentKeyword, WebsiteContent]]:
         stmt = (
             select(ContentKeyword, WebsiteContent)
             .join(WebsiteContent, WebsiteContent.id == ContentKeyword.website_content_id)
             .where(ContentKeyword.website_id == website_id, WebsiteContent.website_id == website_id)
             .options(
-                load_only(ContentKeyword.focus_keyphrase, ContentKeyword.approval_status),
+                load_only(
+                    ContentKeyword.focus_keyphrase,
+                    ContentKeyword.secondary_keywords_json,
+                    ContentKeyword.approval_status,
+                ),
                 load_only(
                     WebsiteContent.id,
                     WebsiteContent.title,
@@ -128,6 +132,15 @@ class SQLAlchemyKeywordApprovalRepository:
                 ),
             )
         )
+        if approved_only:
+            stmt = stmt.join(
+                ContentApproval,
+                ContentApproval.website_content_id == WebsiteContent.id,
+            ).where(
+                WebsiteContent.is_excluded.is_(False),
+                ContentKeyword.approval_status == "approved",
+                ContentApproval.status == "approved",
+            )
         return [(kw, content) for kw, content in self.db.execute(stmt).tuples()]
 
     def list_content_keyword_sources(
@@ -513,10 +526,12 @@ class SQLAlchemyKeywordApprovalRepository:
         count_stmt = select(func.count()).select_from(base.subquery())
         total = int(self.db.execute(count_stmt).scalar_one() or 0)
         offset = (page - 1) * page_size
-        stmt = (
-            base.order_by(ContentKeyword.updated_at.desc(), ContentKeyword.id.desc())
-            .offset(offset)
-            .limit(page_size)
-        )
+        order_columns: list[Any] = []
+        if exclude_backlink_excluded:
+            order_columns.append(
+                case((WebsiteContent.content_type == "homepage", 0), else_=1)
+            )
+        order_columns.extend([ContentKeyword.updated_at.desc(), ContentKeyword.id.desc()])
+        stmt = base.order_by(*order_columns).offset(offset).limit(page_size)
         rows = [(r[0], r[1], r[2]) for r in self.db.execute(stmt).all()]
         return rows, total

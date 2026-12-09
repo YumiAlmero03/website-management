@@ -3,7 +3,7 @@
 ## Current Phase
 - **Active Phase:** Phase 6.1 — Medium Management and Content Sources
 - **Status:** Phase 6.1 is locally verified. Production deployment and live provider checks remain pending. Phase 5 administrator QA remains deferred.
-- **Last Updated:** 2026-12-03
+- **Last Updated:** 2026-12-09
 - **Phase 3 Formal QA Audit:** **PASS** — see [docs/PHASE_3_VERIFICATION.md](./PHASE_3_VERIFICATION.md) (verified live Gemini `gemini-3.5-flash-lite`, live LocalAI `:8081` reasoning-model keyword refinement fix + offline fallback, isolated MySQL `8.0.45` E2E cache/draft/Resource Guardian flow, `86` backend tests + `22` Vitest tests + authenticated headless Chrome walkthrough).
 
 ## Completed Tasks
@@ -185,3 +185,42 @@
   MySQL schema. Ruff, 188 non-MySQL backend tests, seven isolated MySQL tests,
   43 frontend tests, type checking, a production build, and authenticated
   Chrome passed.
+
+### 2026-12-07 · Blog Planner internal links and single-pass generation
+
+- Added title and keyword preflight, cached LocalAI link relevance, administrator replacement links, and required research for current and sports topics. Drafts and topics surface missing evidence in Articles and Keyword Research.
+- Website articles now use one structured Gemini request after preflight. Python validates the complete Markdown response. Incomplete responses and writing rule violations go to Needs Review, where the administrator can edit or confirm Fix with AI.
+- Added `20261207_0021` for generation selections, research provenance, and validation results. Applied it to the isolated MySQL test schema. Ruff, 244 non-MySQL backend tests, five selected MySQL regressions, 47 frontend tests, Nuxt type checking and build, and local smoke checks passed. See the [Blog Planner workflow](./BLOG_PLANNER.md) and [verification report](./PHASE_5_VERIFICATION.md#blog-planner-verification-december-7-2026).
+
+### 2026-12-07 · Phase 6.2 Backlink Indexing Manager
+
+- Added **Backlink Indexing** (`/backlink-indexing`), **Website → Backlink Bank** Tier 1/2/3 tracking (`backlink_records`), and **Settings → Indexing Integrations** supporting multi-host IndexNow verification/batching, multi-property Google Search Console reuse/service-account JSON/OAuth credentials, General Indexing Settings (`max_urls_per_run=10`), and five default-disabled Automation handlers (`backlink_detect`, `backlink_verify`, `backlink_indexnow`, `backlink_google_inspect`, `backlink_index_recheck`) with zero Gemini/LocalAI calls and preserved Content Library indexing.
+- Added additive MySQL migration `20261207_0023`, verified upgrade/downgrade/upgrade on `contenthub_ai_test`, and upgraded local MySQL to `20261207_0023 (head)`.
+- Ruff (`All checks passed!`), 276 backend tests (`pytest --ignore=tests/test_phase3_mysql_live.py --ignore=tests/test_phase4_mysql_live.py -q`, with mocked HTTP/Google/IndexNow providers), 52 Vitest tests (13 files), Nuxt `typecheck`, and `nuxt build` passed. Live credentialed Search Console, external IndexNow endpoints, and production aaPanel deployment remain open for administrator verification. See [Backlink Indexing Manager](./BACKLINK_INDEXING.md) and [verification report](./BACKLINK_INDEXING_VERIFICATION.md).
+
+### 2026-12-09 · Global banned words and phrases
+
+- Added an administrator-managed global MySQL list with search, single entry changes, and one-entry-per-line import. Blog Planner, Editorial, and Social use the same active list in their existing prompts and Python checks.
+- Articles and social drafts show the phrase, section, and count. Primary keyword conflicts stop article generation before Gemini. Flagged drafts can be edited, and article corrections require explicit administrator authorization.
+- Verified normalization, duplicate prevention, and persistent article and social violation details with rollback-protected fixtures on isolated MySQL. See [Blog Planner](./BLOG_PLANNER.md#banned-words-and-phrases) and [verification](./PHASE_5_VERIFICATION.md#banned-words-and-phrases-verification-december-9-2026).
+
+### 2026-12-09 · Optional 2index backlink submission
+
+- Added a default-off `TWO_INDEX_ENABLED` gate and environment-only API token. Indexing Integrations saves the external project ID and offers a read-only connection test.
+- Added explicit 2index submissions for verified, indexable referring URLs through the existing backlink worker. A single-URL request gives each link its own receipt. Ambiguous receipts require reconciliation. The provider has its own status and history fields, backed by migration `20261209_0025`. See [2index setup](./BACKLINK_INDEXING.md#2index).
+- Passed 295 non-MySQL backend tests, four isolated MySQL regressions, 58 frontend tests, Nuxt type checking and build, and local runtime smoke checks. See [2index verification](./BACKLINK_INDEXING_VERIFICATION.md#2index-verification-december-9-2026).
+
+### 2026-12-09 · Full-scan Google index checks and daily submission eligibility
+
+- Full Scan and Resume queue Search Console checks for extracted URLs on
+  verified websites. New URLs and older results are checked within the daily
+  quota. An inconclusive response stays out of the Not Indexed view.
+- Daily URL submission requires a successful inspection of the exact URL
+  confirming it is unindexed and eligible. A repeat submission requires newer
+  inspection evidence. The separate sitemap option controls sitemap submission.
+- The isolated MySQL regression verified refreshed statuses, same-day
+  deduplication, and one eligible daily URL using mocked Google requests.
+  Frontend tests, type checking, the production build, and Ruff on the changed
+  Python files passed. The local smoke test verified login rendering, API
+  health through Nuxt, and authentication on the indexing status route.
+

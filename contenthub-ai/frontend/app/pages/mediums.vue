@@ -12,10 +12,16 @@ import { extractErrorMessage } from '~/utils/format'
 
 const api = useMediumsApi()
 const route = useRoute()
+const router = useRouter()
 const sites = useUiStore()
 const toast = useToast()
 const categories = { all: 'All', ...mediumCategories } as const
 const initialCategory = String(route.query.category ?? '')
+const initialMediumIdRaw = Number(route.query.medium_id)
+const initialPublishedMediumId = Number.isSafeInteger(initialMediumIdRaw) && initialMediumIdRaw > 0
+  ? initialMediumIdRaw
+  : null
+const activeView = ref<'accounts' | 'published'>(route.query.tab === 'published' ? 'published' : 'accounts')
 const category = ref<MediumCategory | 'all'>(
   initialCategory in mediumCategories ? initialCategory as MediumCategory : 'all',
 )
@@ -25,6 +31,7 @@ const website = ref<number | null>(null)
 const status = ref<'all' | 'active' | 'disabled' | 'archived'>('all')
 
 const mediums = ref<Medium[]>([])
+const allMediums = ref<Medium[]>([])
 const platforms = ref<MediumPlatform[]>([])
 const loading = ref(false)
 const error = ref('')
@@ -32,6 +39,7 @@ const editorOpen = ref(false)
 const platformsOpen = ref(false)
 const targetsOpen = ref(false)
 const manualOpen = ref(false)
+const publishedOpen = ref(false)
 const editing = ref<Medium | null>(null)
 const selected = ref<Medium | null>(null)
 const archiveTarget = ref<Medium | null>(null)
@@ -40,8 +48,34 @@ const saving = ref(false)
 const telegraphBusy = ref(false)
 const saveError = ref('')
 let version = 0
+let saveVersion = 0
 
 const activeWebsites = computed(() => sites.websitesCatalog.filter(site => site.status === 'active'))
+const totalPublishedCount = computed(() =>
+  allMediums.value.reduce((sum, item) => sum + (item.published_count ?? 0), 0),
+)
+
+function setActiveView(next: 'accounts' | 'published') {
+  activeView.value = next
+  const query = { ...route.query }
+  if (next === 'published') query.tab = 'published'
+  else delete query.tab
+  void router.replace({ query })
+}
+
+function openPublished(medium: Medium) {
+  selected.value = medium
+  publishedOpen.value = true
+}
+
+async function loadAllMediumsCatalog() {
+  try {
+    allMediums.value = (await api.list({ include_archived: false })).items
+  }
+  catch {
+    // Keep existing list if catalog refresh fails transiently.
+  }
+}
 
 async function loadMediums() {
   const current = ++version
@@ -57,6 +91,14 @@ async function loadMediums() {
     })
     if (current !== version) return
     mediums.value = items.filter(medium => status.value === 'archived' ? medium.is_archived : !medium.is_archived)
+    if (
+      category.value === 'all'
+      && !appliedSearch.value
+      && website.value === null
+      && status.value === 'all'
+    ) {
+      allMediums.value = mediums.value
+    }
   }
   catch (err) {
     if (current === version) error.value = extractErrorMessage(err, 'Could not load mediums.')
@@ -81,10 +123,19 @@ function openEditor(medium: Medium | null = null) {
   editorOpen.value = true
 }
 
+function closeEditor() {
+  saveVersion++
+  saving.value = false
+  editorOpen.value = false
+  editing.value = null
+  saveError.value = ''
+}
+
 async function saveMedium(
   input: MediumInput,
   telegraph?: { config: TelegraphMediumConfig; createAccountIfMissing: boolean },
 ) {
+  const currentSaveVersion = ++saveVersion
   saving.value = true
   saveError.value = ''
   let savedMedium: Medium | null = null
@@ -106,14 +157,22 @@ async function saveMedium(
       }
       savedMedium = updated
     }
+    if (currentSaveVersion !== saveVersion) return
+    const wasEditing = Boolean(editing.value)
+    mediums.value = wasEditing
+      ? mediums.value.map(item => item.id === savedMedium!.id ? savedMedium! : item)
+      : [savedMedium, ...mediums.value]
+    saving.value = false
     editorOpen.value = false
-    await loadMediums()
+    editing.value = null
     toast.add({
       title: savedMedium?.telegraph?.auto_publish_enabled ? 'Telegraph auto-publish ready' : 'Medium saved',
       color: 'success',
     })
+    await loadMediums()
   }
   catch (err) {
+    if (currentSaveVersion !== saveVersion) return
     if (savedMedium && !editing.value) {
       editing.value = savedMedium
       await loadMediums()
@@ -121,7 +180,9 @@ async function saveMedium(
     saveError.value = extractErrorMessage(err, 'Could not save this medium.')
   }
   finally {
-    saving.value = false
+    if (currentSaveVersion === saveVersion) {
+      saving.value = false
+    }
   }
 }
 
@@ -223,6 +284,7 @@ function handlePlatformCreated(platform: MediumPlatform) {
 watch([category, appliedSearch, website, status], () => void loadMediums())
 onMounted(() => {
   void loadMediums()
+  if (category.value !== 'all') void loadAllMediumsCatalog()
   void loadPlatforms()
   if (!sites.filtersLoaded) void sites.refreshGlobalSelectors()
 })
@@ -241,6 +303,39 @@ onMounted(() => {
       </div>
     </header>
 
+    <nav aria-label="Mediums views" class="flex flex-wrap gap-2 border-b border-default pb-2">
+      <UButton
+        size="sm"
+        :aria-pressed="activeView === 'accounts'"
+        :color="activeView === 'accounts' ? 'primary' : 'neutral'"
+        :variant="activeView === 'accounts' ? 'soft' : 'ghost'"
+        @click="setActiveView('accounts')"
+      >
+        Medium Accounts
+      </UButton>
+      <UButton
+        size="sm"
+        :aria-pressed="activeView === 'published'"
+        :color="activeView === 'published' ? 'primary' : 'neutral'"
+        :variant="activeView === 'published' ? 'soft' : 'ghost'"
+        @click="setActiveView('published')"
+      >
+        Published Articles &amp; Posts
+        <UBadge v-if="totalPublishedCount > 0" color="primary" variant="subtle" size="xs" class="ml-1">
+          {{ totalPublishedCount }}
+        </UBadge>
+      </UButton>
+    </nav>
+
+    <MediumPublishedList
+      v-if="activeView === 'published'"
+      :mediums="allMediums"
+      :initial-category="category"
+      :initial-medium-id="initialPublishedMediumId"
+      :initial-website-id="website"
+    />
+
+    <template v-else>
     <div class="space-y-3 border-b border-default pb-3">
       <nav aria-label="Medium category" class="flex flex-wrap gap-1.5">
         <UButton
@@ -373,6 +468,9 @@ onMounted(() => {
           </div>
         </div>
         <div class="mt-auto flex flex-wrap gap-1.5 border-t border-default pt-3">
+          <UButton color="neutral" variant="outline" size="xs" @click="openPublished(medium)">
+            Published{{ (medium.published_count ?? 0) > 0 ? ` (${medium.published_count})` : '' }}
+          </UButton>
           <UButton color="neutral" variant="outline" size="xs" @click="selected = medium; targetsOpen = true">Posting targets</UButton>
           <UButton v-if="medium.category === 'manual'" color="neutral" variant="outline" size="xs" @click="selected = medium; manualOpen = true">Manual tasks</UButton>
           <template v-if="!medium.is_archived">
@@ -383,8 +481,10 @@ onMounted(() => {
         </div>
       </li>
     </ul>
+    </template>
 
     <MediumEditor
+      v-if="editorOpen"
       v-model:open="editorOpen"
       :medium="editing"
       :platforms="platforms"
@@ -392,6 +492,7 @@ onMounted(() => {
       :saving="saving"
       :telegraph-busy="telegraphBusy"
       :error="saveError"
+      @close="closeEditor"
       @save="saveMedium"
       @platform-created="handlePlatformCreated"
       @telegraph-action="runTelegraphAction"
@@ -404,7 +505,16 @@ onMounted(() => {
       @updated="updateSelected"
     />
     <UModal v-model:open="manualOpen" :title="selected ? `Manual tasks · ${selected.account_name}` : 'Manual tasks'" :ui="{ content: 'sm:max-w-3xl' }">
-      <template #body><MediumManualTasks v-if="manualOpen && selected" :medium="selected" /></template>
+      <template #body><MediumManualTasks v-if="manualOpen && selected" :medium="selected" @changed="loadMediums" /></template>
+    </UModal>
+    <UModal
+      v-model:open="publishedOpen"
+      :title="selected ? `Published articles & posts · ${selected.account_name}` : 'Published articles & posts'"
+      :ui="{ content: 'sm:max-w-5xl' }"
+    >
+      <template #body>
+        <MediumPublishedList v-if="publishedOpen && selected" :medium="selected" :page-size="15" />
+      </template>
     </UModal>
     <AppConfirmDialog
       v-model:open="archiveOpen"

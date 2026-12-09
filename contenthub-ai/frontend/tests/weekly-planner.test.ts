@@ -4,10 +4,12 @@ import {
   formatCardTimeManila,
   getWeekBounds,
   groupCardsByDay,
+  isCardMovable,
   isCardRemovable,
   mapManualTaskToPlannerCard,
   mapSocialPostToPlannerCard,
   mapTopicToPlannerCard,
+  moveCardToDateInList,
   summarizeCardCounts,
   WEEKDAY_COLUMNS,
 } from '../app/utils/weeklyPlanner'
@@ -63,6 +65,40 @@ const mediums: Medium[] = [
 ]
 
 describe('Weekly Planner utilities', () => {
+  it('routes Blog Planner review states to the article without offering topic approval', () => {
+    const topic = {
+      id: 15,
+      title: 'Planting a vegetable garden',
+      focus_keyphrase: 'vegetable garden',
+      secondary_keywords_json: [],
+      content_category: null,
+      status: 'needs_review',
+      target_publish_at: null,
+      target_url: null,
+      article_type: 'seo',
+      medium_id: null,
+      post_type: null,
+      target_content_id: null,
+      content_source_id: null,
+    }
+    const article = { id: 20, website_id: 1, topic_id: topic.id, status: 'needs_review', title: topic.title }
+    for (const status of ['approved', 'needs_review']) {
+      const card = mapTopicToPlannerCard(
+        { ...topic, status },
+        websites[0]!,
+        websites,
+        mediums,
+        new Map([[topic.id, article]]),
+      )
+      expect(card).toMatchObject({
+        articleId: article.id,
+        statusBucket: 'pending_review',
+        statusLabel: 'Needs Review',
+        approvable: false,
+      })
+    }
+  })
+
   it('computes Monday-to-Sunday bounds with M | T | W | Thu | F | Sat | Sun headers in Asia/Manila', () => {
     const anchor = DateTime.fromISO('2026-12-03T10:00:00', { zone: 'Asia/Manila' })
     const current = getWeekBounds(anchor, 0)
@@ -184,6 +220,7 @@ describe('Weekly Planner utilities', () => {
 
     expect(randomSocial?.categoryLabel).toBe('Social')
     expect(randomSocial?.mediumId).toBe(12)
+    expect(randomSocial?.websiteName).toBe('Random')
     expect(randomSocial?.contentType).toBe('random')
     expect(randomSocial?.targetWebsiteName).toBeNull()
     expect(randomSocial?.statusBucket).toBe('scheduled')
@@ -278,6 +315,40 @@ describe('Weekly Planner utilities', () => {
       new Map(),
     )
     expect(tgCard?.platformKey).toBe('telegraph')
+    expect(tgCard?.websiteName).toBe('Random')
+    expect(tgCard?.targetWebsiteName).toBeNull()
     expect(tgCard?.statusBucket).toBe('approved')
+    expect(isCardMovable(tgCard!)).toBe(true)
+    expect(isCardMovable(manualCard!)).toBe(false)
+    expect(isCardMovable({ statusBucket: 'scheduled', rawStatus: 'publishing' })).toBe(false)
+
+    const randomManual = mapManualTaskToPlannerCard(
+      {
+        id: 304,
+        reservation_id: 902,
+        website_id: 1,
+        medium_id: 20,
+        account_name: 'Quora Account 01',
+        profile_url: 'https://quora.com/profile/acct1',
+        post_type: 'random_post',
+        scheduled_at: '2026-12-04T06:15:00Z',
+        caption: 'Neutral developer productivity thread',
+        target_url: null,
+        media_urls: [],
+        instructions: 'Post helpful answer',
+        status: 'pending',
+        published_url: null,
+        completed_at: null,
+      } satisfies ManualPostingTask,
+      websites,
+      mediums,
+    )
+    expect(randomManual?.websiteName).toBe('Random')
+    expect(randomManual?.contentType).toBe('random')
+    expect(randomManual?.targetWebsiteName).toBeNull()
+
+    const moved = moveCardToDateInList([tgCard!], tgCard!.uid, '2026-12-05', '2026-12-05T02:30:00Z')
+    expect(moved[0]?.dateKey).toBe('2026-12-05')
+    expect(moved[0]?.timeLabel).toBe('10:30 AM')
   })
 })

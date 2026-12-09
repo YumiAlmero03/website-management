@@ -207,6 +207,22 @@ class InMemoryAiRepository:
             if except_id is None or r.id != except_id:
                 r.is_default = False
 
+    def delete_provider(self, provider_id: int) -> bool:
+        if provider_id not in self._providers:
+            return False
+        self._providers.pop(provider_id)
+        for cache_id in [
+            cid for cid, entry in self._cache.items() if entry.ai_provider_id == provider_id
+        ]:
+            self._cache.pop(cache_id, None)
+        for job in self._jobs.values():
+            if job.ai_provider_id == provider_id:
+                job.ai_provider_id = None
+        for log in self._logs:
+            if log.ai_provider_id == provider_id:
+                log.ai_provider_id = None
+        return True
+
     def get_knowledge_profile(self, website_id: int) -> WebsiteKnowledgeProfile | None:
         return self._knowledge.get(website_id)
 
@@ -402,6 +418,18 @@ class InMemoryAiRepository:
             )
         row.updated_at = now
         return row
+
+    def delete_prompt(self, prompt_id: int) -> bool:
+        if prompt_id not in self._prompts:
+            return False
+        self._prompts.pop(prompt_id)
+        self._prompt_revs = [
+            rev for rev in self._prompt_revs if rev.prompt_template_id != prompt_id
+        ]
+        for log in self._logs:
+            if log.prompt_template_id == prompt_id:
+                log.prompt_template_id = None
+        return True
 
     def list_prompt_revisions(self, prompt_id: int) -> list[PromptTemplateRevision]:
         revs = [r for r in self._prompt_revs if r.prompt_template_id == prompt_id]
@@ -657,7 +685,7 @@ class InMemorySocialPostRepository:
             if view == "drafts":
                 rows = [r for r in rows if r.status != "archived"]
             elif view == "pending_review":
-                rows = [r for r in rows if r.status == "pending_review"]
+                rows = [r for r in rows if r.status in {"pending_review", "needs_review"}]
             elif view == "approved":
                 rows = [
                     r
@@ -740,7 +768,7 @@ class InMemorySocialPostRepository:
         return {
             "total_drafts": len(rows),
             "drafts": len(rows) - archived,
-            "pending_review": counts.get("pending_review", 0),
+            "pending_review": counts.get("pending_review", 0) + counts.get("needs_review", 0),
             "approved": counts.get("approved", 0),
             "rejected": counts.get("rejected", 0),
             "generation_failed": counts.get("generation_failed", 0),

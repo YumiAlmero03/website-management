@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from fastapi import FastAPI
@@ -11,6 +13,8 @@ from PIL import Image
 
 from app.config import Settings
 from app.core.dependencies import (
+    get_app_settings,
+    get_media_service,
     get_social_image_generation_service,
     get_social_post_service,
 )
@@ -18,6 +22,11 @@ from app.core.security import encrypt_secret
 from app.models.media_asset import MediaAsset
 from app.services.ai.exceptions import AiProviderNotConfiguredError, AiResponseValidationError
 from app.services.ai.gemini import GeminiSdkProvider
+from app.services.publishers.media import (
+    editorial_media_signature,
+    editorial_media_url,
+    verify_editorial_media_signature,
+)
 from app.services.social_image_generation_service import SocialImageGenerationService
 
 
@@ -159,6 +168,40 @@ def test_gemini_image_adapter_requests_one_image(monkeypatch: pytest.MonkeyPatch
     assert result == b"generated-image"
     assert call_args["model"] == "imagen-3.0-generate-002"
     assert call_args["config"].number_of_images == 1
+
+
+def test_editorial_media_url_is_signed_and_tamper_evident(test_settings: Settings) -> None:
+    signature = editorial_media_signature(test_settings, 82)
+
+    assert verify_editorial_media_signature(test_settings, 82, signature)
+    assert not verify_editorial_media_signature(test_settings, 83, signature)
+    assert not verify_editorial_media_signature(test_settings, 82, "invalid")
+    assert editorial_media_url(test_settings, 82).endswith(f"/82/{signature}")
+
+
+def test_public_editorial_media_route_requires_valid_signature(
+    app: FastAPI,
+    test_settings: Settings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    media_file = tmp_path / "article-image.png"
+    media_file.write_bytes(b"editorial-image")
+    media_service = Mock()
+    media_service.resolve_local_file.return_value = (str(media_file), "image/png")
+    monkeypatch.setitem(app.dependency_overrides, get_app_settings, lambda: test_settings)
+    monkeypatch.setitem(app.dependency_overrides, get_media_service, lambda: media_service)
+    client = TestClient(app)
+
+    signature = editorial_media_signature(test_settings, 82)
+    response = client.get(f"/api/v1/media/public/82/{signature}")
+    rejected = client.get("/api/v1/media/public/82/invalid")
+
+    assert response.status_code == 200
+    assert response.content == b"editorial-image"
+    assert response.headers["content-type"] == "image/png"
+    assert rejected.status_code == 404
+    assert media_service.resolve_local_file.call_count == 1
 
 
 def test_generate_image_route_uses_draft_website_and_csrf(

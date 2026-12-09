@@ -26,6 +26,8 @@ from app.schemas.editorial import (
     ArticleSaveRequest,
     ArticleSourceCreateRequest,
     ArticleSourceResponse,
+    BlogLinkSelectionRequest,
+    BlogLinkSelectionResponse,
     EditorialPlanGenerateRequest,
     EditorialPlanResponse,
     EditorialSettings,
@@ -39,8 +41,12 @@ from app.schemas.editorial import (
     TelegraphAccountCreateRequest,
     TopicSuggestRequest,
     TopicSuggestResponse,
+    WeeklyPlanClearRequest,
+    WeeklyPlanClearResponse,
     WeeklyPlanGenerateRequest,
     WeeklyPlanGenerateResponse,
+    WeeklyPlanRescheduleRequest,
+    WeeklyPlanRescheduleResponse,
 )
 from app.services.ai.generation_service import AiGenerationService
 from app.services.auth_service import AuthenticatedSession
@@ -186,6 +192,49 @@ def generate_weekly_plan_unified(
         user_id=admin.user.id,
     )
     return WeeklyPlanGenerateResponse.model_validate(result)
+
+
+@router.post(
+    "/weekly-plans/clear",
+    response_model=WeeklyPlanClearResponse,
+    dependencies=[Depends(require_csrf)],
+)
+def clear_weekly_plan_unified(
+    data: WeeklyPlanClearRequest,
+    admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    service: Annotated[EditorialService, Depends(get_editorial_service)],
+) -> WeeklyPlanClearResponse:
+    result = service.clear_weekly_plan(
+        starts_at=data.starts_at,
+        ends_at=data.ends_at,
+        website_id=data.website_id,
+        medium_id=data.medium_id,
+        category=data.category,
+        content_type=data.content_type,
+        user_id=admin.user.id,
+    )
+    return WeeklyPlanClearResponse.model_validate(result)
+
+
+@router.post(
+    "/weekly-plans/reschedule",
+    response_model=WeeklyPlanRescheduleResponse,
+    dependencies=[Depends(require_csrf)],
+)
+def reschedule_weekly_plan_item(
+    data: WeeklyPlanRescheduleRequest,
+    admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    service: Annotated[EditorialService, Depends(get_editorial_service)],
+) -> WeeklyPlanRescheduleResponse:
+    result = service.reschedule_weekly_plan_item(
+        source_kind=data.source_kind,
+        source_id=data.source_id,
+        target_date=data.target_date,
+        target_publish_at=data.target_publish_at,
+        display_timezone=data.display_timezone,
+        user_id=admin.user.id,
+    )
+    return WeeklyPlanRescheduleResponse.model_validate(result)
 
 
 @router.post(
@@ -385,7 +434,61 @@ def generate_editorial_article(
         provider_id=(payload.provider_id if payload else None),
         user_id=admin.user.id,
         ip_address=extract_client_ip(request),
+        ending_section=payload.ending_section if payload else None,
     )
+
+
+@router.post(
+    "/websites/{website_id}/articles/{article_id}/fix-with-ai",
+    response_model=AiGenerationJobResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(require_csrf)],
+)
+def fix_blog_article(
+    website_id: int,
+    article_id: int,
+    request: Request,
+    admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    service: Annotated[AiGenerationService, Depends(get_ai_generation_service)],
+    payload: Annotated[GenerateArticleRequest | None, Body()] = None,
+) -> AiGenerationJobResponse:
+    return service.enqueue_article_generation(
+        website_id, article_id, provider_id=payload.provider_id if payload else None,
+        user_id=admin.user.id, ip_address=extract_client_ip(request),
+        ending_section=payload.ending_section if payload else None, fix_with_ai=True,
+    )
+
+
+@router.get(
+    "/websites/{website_id}/articles/{article_id}/generation-links",
+    response_model=BlogLinkSelectionResponse,
+)
+def get_blog_article_links(
+    website_id: int,
+    article_id: int,
+    _admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    service: Annotated[AiGenerationService, Depends(get_ai_generation_service)],
+) -> BlogLinkSelectionResponse:
+    return BlogLinkSelectionResponse.model_validate(
+        service.blog_link_selection(website_id, article_id)
+    )
+
+
+@router.put(
+    "/websites/{website_id}/articles/{article_id}/generation-links",
+    response_model=BlogLinkSelectionResponse,
+    dependencies=[Depends(require_csrf)],
+)
+def save_blog_article_links(
+    website_id: int,
+    article_id: int,
+    data: BlogLinkSelectionRequest,
+    admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    service: Annotated[AiGenerationService, Depends(get_ai_generation_service)],
+) -> BlogLinkSelectionResponse:
+    return BlogLinkSelectionResponse.model_validate(service.blog_link_selection(
+        website_id, article_id, selection=(data.page_ids, data.blog_ids), user_id=admin.user.id,
+    ))
 
 
 @router.put(

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -136,15 +137,108 @@ def extract_feed(response: FetchedResponse) -> list[ExtractedItem]:
     return items
 
 
+_ONCLICK_URL_RE = re.compile(r"""['"](https?://[^'"\s)]+|/[^'"\s)]+)['"]""")
+_BLOCKED_TITLES = {
+    "site unavailable",
+    "access denied",
+    "403 forbidden",
+    "404 not found",
+    "page not found",
+    "just a moment...",
+    "attention required!",
+}
+_GENERIC_HEADING_TITLES = {
+    "news",
+    "latest news",
+    "latest news and events",
+    "read more",
+    "all games",
+    "home",
+    "blog",
+    "articles",
+}
+
+
+def _card_link_url(heading: Tag, base: str, base_host: str) -> str | None:
+    candidates: list[str] = []
+    anchor = heading.find("a", href=True) or heading.find_parent("a", href=True)
+    if isinstance(anchor, Tag) and isinstance(anchor.get("href"), str):
+        candidates.append(anchor["href"])
+    parent = heading.parent if isinstance(heading.parent, Tag) else None
+    grandparent = parent.parent if parent and isinstance(parent.parent, Tag) else None
+    for container in (heading, parent, grandparent):
+        if container is None:
+            continue
+        onclick = container.get("onclick")
+        if isinstance(onclick, str):
+            for match in _ONCLICK_URL_RE.findall(onclick):
+                candidates.append(match)
+        if not candidates and container is parent:
+            for a_tag in container.find_all("a", href=True, limit=3):
+                href = a_tag.get("href")
+                if isinstance(href, str):
+                    candidates.append(href)
+    base_clean = base.rstrip("/")
+    for raw in candidates:
+        cleaned = _clean_url(raw, base, fallback=False)
+        if not cleaned or cleaned.rstrip("/") == base_clean:
+            continue
+        parts = urlsplit(cleaned)
+        if parts.hostname and parts.hostname.lower() != base_host:
+            continue
+        if parts.path.strip("/") == "":
+            continue
+        return cleaned
+    return None
+
+
+def _extract_website_listing_items(soup: BeautifulSoup, base: str) -> list[ExtractedItem]:
+    base_host = (urlsplit(base).hostname or "").lower()
+    if not base_host:
+        return []
+    seen_urls: set[str] = set()
+    items: list[ExtractedItem] = []
+    scope = soup.select_one("main, [role=main]") or soup.body or soup
+    for heading in scope.find_all(["h2", "h3", "h4"]):
+        if heading.find_parent(["nav", "footer", "aside", "header"]):
+            continue
+        title = _plain(heading.get_text(" ", strip=True), 500)
+        if len(title) < 12 or title.casefold() in _GENERIC_HEADING_TITLES:
+            continue
+        link = _card_link_url(heading, base, base_host)
+        if not link or link in seen_urls:
+            continue
+        seen_urls.add(link)
+        card = heading.find_parent("article") or heading.parent
+        snippet_parts: list[str] = []
+        if isinstance(card, Tag):
+            for p_tag in card.find_all("p", limit=3):
+                p_text = _plain(p_tag.get_text(" ", strip=True), 600)
+                if p_text and p_text.casefold() != title.casefold():
+                    snippet_parts.append(p_text)
+        extracted_text = " ".join(snippet_parts)[:4000] or title
+        items.append(ExtractedItem(link, None, title, extracted_text, None, "http_html"))
+        if len(items) >= MAX_SOURCE_ITEMS:
+            break
+    return items if len(items) >= 2 else []
+
+
 def extract_website(response: FetchedResponse) -> list[ExtractedItem]:
+    if "blocked-jurisdiction" in response.final_url.lower():
+        return []
     soup = BeautifulSoup(response.text, "html.parser")
     for node in soup.select("script,style,noscript,template,nav,footer,aside,form"):
         node.decompose()
+    listing_items = _extract_website_listing_items(soup, response.final_url)
+    if listing_items:
+        return listing_items
     title = soup.select_one("h1, title")
     article = soup.select_one("article, main, [role=main]") or soup.body
     text = _plain(article.get_text(" ", strip=True), 12000) if article else ""
     name = _plain(title.get_text(" ", strip=True), 500) if title else ""
     if not name or not text:
+        return []
+    if name.casefold() in _BLOCKED_TITLES and len(text) < 200:
         return []
     published = soup.select_one('meta[property="article:published_time"]')
     date = _aware_datetime(published.get("content")) if published else None

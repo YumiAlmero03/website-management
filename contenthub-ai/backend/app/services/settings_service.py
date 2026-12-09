@@ -10,6 +10,8 @@ from app.core.security import encrypt_secret
 from app.models.base import ensure_utc
 from app.repositories.activity_log_repo import ActivityLogRepositoryProtocol
 from app.repositories.settings_repo import SettingsRepositoryProtocol
+from app.repositories.twoindex_repo import TWOINDEX_PROJECT_ID_KEY
+from app.schemas.backlink_indexing import MAX_TWOINDEX_PROJECT_ID
 from app.schemas.settings import SettingItemResponse, SettingsListResponse, SettingUpdateItem
 
 
@@ -210,6 +212,108 @@ def build_setting_catalog(settings: Settings) -> list[SettingDefinition]:
             default_value=None,
             is_secret=True,
         ),
+        SettingDefinition(
+            key="indexing.max_urls_per_run",
+            category="indexing_integrations",
+            label="Max Backlink URLs Per Manual Run",
+            description=(
+                "Maximum number of distinct pending backlink URLs processed in one manual run."
+            ),
+            value_type="integer",
+            default_value=10,
+            min_value=1,
+            max_value=200,
+        ),
+        SettingDefinition(
+            key="indexing.requests_per_day",
+            category="indexing_integrations",
+            label="Daily Indexing Requests Limit",
+            description=(
+                "Daily cap across Google Search Console inspection requests to stay within "
+                "provider quotas."
+            ),
+            value_type="integer",
+            default_value=200,
+            min_value=1,
+            max_value=2000,
+        ),
+        SettingDefinition(
+            key="indexing.background_concurrency",
+            category="indexing_integrations",
+            label="Background Check Concurrency",
+            description="Maximum parallel HTTP inspection workers per background run.",
+            value_type="integer",
+            default_value=1,
+            min_value=1,
+            max_value=5,
+        ),
+        SettingDefinition(
+            key="indexing.recheck_frequency_hours",
+            category="indexing_integrations",
+            label="Ongoing Recheck Frequency (hours)",
+            description=(
+                "Ongoing monitoring cadence after initial 24h, 3d, and 7d checks while "
+                "awaiting indexing."
+            ),
+            value_type="integer",
+            default_value=24,
+            min_value=1,
+            max_value=720,
+        ),
+        SettingDefinition(
+            key="indexing.max_monitoring_days",
+            category="indexing_integrations",
+            label="Maximum Monitoring Duration (days)",
+            description=(
+                "Stop routine scheduled indexing checks when confirmed indexed or after this "
+                "monitoring window."
+            ),
+            value_type="integer",
+            default_value=30,
+            min_value=1,
+            max_value=365,
+        ),
+        SettingDefinition(
+            key="indexing.auto_processing_enabled",
+            category="indexing_integrations",
+            label="Automatic Background Processing",
+            description=(
+                "Enable scheduled automation handlers to inspect and verify newly published "
+                "backlinks."
+            ),
+            value_type="boolean",
+            default_value=False,
+        ),
+        SettingDefinition(
+            key="indexing.skip_already_indexed",
+            category="indexing_integrations",
+            label="Skip Already Indexed URLs",
+            description=(
+                "Skip routine Google inspections on backlinks already confirmed indexed."
+            ),
+            value_type="boolean",
+            default_value=True,
+        ),
+        SettingDefinition(
+            key="indexing.retry_limit",
+            category="indexing_integrations",
+            label="Transient Failure Retry Limit",
+            description="Maximum automatic retry attempts on transient network or 5xx errors.",
+            value_type="integer",
+            default_value=3,
+            min_value=0,
+            max_value=10,
+        ),
+        SettingDefinition(
+            key=TWOINDEX_PROJECT_ID_KEY,
+            category="indexing_integrations",
+            label="2index Project ID",
+            description="Existing 2index project for external backlink submissions.",
+            value_type="integer",
+            default_value=None,
+            min_value=1,
+            max_value=MAX_TWOINDEX_PROJECT_ID,
+        ),
     ]
 
 
@@ -286,6 +390,8 @@ class SettingsService:
             return value
 
         if definition.value_type == "integer":
+            if value is None and definition.default_value is None:
+                return None
             if isinstance(value, bool) or not isinstance(value, int):
                 raise ValidationAppError(f"Setting '{definition.key}' must be an integer.")
             if definition.min_value is not None and value < definition.min_value:

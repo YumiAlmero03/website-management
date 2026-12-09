@@ -107,3 +107,24 @@ New rules start disabled. The separate unattended Editorial medium planning
 rule remains dependency-blocked pending administrator verification of the
 deferred Editorial Planner workflows. [Medium management](MEDIUM_MANAGEMENT.md) ·
 [Content Sources](CONTENT_SOURCES.md)
+
+## Phase 6.2 Backlink Indexing rules
+
+Five optional, default-disabled replay-safe handlers integrate Backlink Indexing
+with Automation schedules (`AI_KINDS` and `PUBLISH_KINDS` are excluded — zero
+Gemini or LocalAI calls are made):
+
+- `backlink_detect`: Synchronizes newly published Editorial, Social, and Manual
+  medium URLs into `backlink_records`.
+- `backlink_verify`: Runs SSRF-safe technical URL checks (HTTP status, redirects,
+  robots, canonical, destination `<a href>`, anchor, and `rel`).
+- `backlink_indexnow`: Submits unchanged-guarded batches only to enabled and
+  verified IndexNow host integrations.
+- `backlink_google_inspect`: Calls Google Search Console URL Inspection API on
+  authorized properties (marks third-party URLs `not_verifiable`).
+- `backlink_index_recheck`: Rechecks due monitored backlinks according to the
+  `24h → 3d → 7d → periodic` cadence within `max_monitoring_days`.
+
+All execution handlers (except `backlink_detect` DB sync) enforce the Settings
+toggle `indexing.auto_processing_enabled`, respect Resource Guardian overload
+deferrals, and honour daily quota limits. See [Backlink Indexing Manager](BACKLINK_INDEXING.md).

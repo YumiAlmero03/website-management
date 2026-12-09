@@ -166,3 +166,69 @@ def test_telegraph_inline_spacing_and_auto_publish_scheduling() -> None:
 
     disabled = service.update_profile(7, repo.profile.id, {"enabled": False})
     assert disabled.auto_publish_enabled is False
+
+
+def test_telegraph_token_normalization_clear_errors_and_error_state_recovery() -> None:
+    from app.core.exceptions import ValidationAppError
+    from app.services.editorial.article_publishing_service import ArticlePublishingService
+
+    # Rejects Telegraph auth_url (including JSON-escaped slashes)
+    with pytest.raises(ValidationAppError, match="auth_url"):
+        ArticlePublishingService._normalize_telegraph_token(
+            r"https:\/\/edit.telegra.ph\/auth\/sampleToken12345"
+        )
+    with pytest.raises(ValidationAppError, match="auth_url"):
+        ArticlePublishingService._normalize_telegraph_token(
+            "https://edit.telegra.ph/auth/sampleToken12345"
+        )
+
+    # Extracts access_token from pasted Telegraph createAccount JSON or access_token= prefix
+    pasted_json = json.dumps(
+        {
+            "ok": True,
+            "result": {
+                "short_name": "Raze",
+                "access_token": "a" * 60,
+                "auth_url": "https://edit.telegra.ph/auth/xyz",
+            },
+        }
+    )
+    assert ArticlePublishingService._normalize_telegraph_token(pasted_json) == "a" * 60
+    assert (
+        ArticlePublishingService._normalize_telegraph_token(f'access_token="{"b" * 60}"')
+        == "b" * 60
+    )
+
+    # Testing a profile with a previously saved auth_url surfaces an actionable message
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/getAccountInfo":
+            return httpx.Response(200, json={"ok": False, "error": "ACCESS_TOKEN_INVALID"})
+        if request.url.path == "/createAccount":
+            return httpx.Response(
+                200,
+                json={"ok": True, "result": {"short_name": "Raze", "access_token": "c" * 60}},
+            )
+        return httpx.Response(404)
+
+    repo = _EditorialRepo(platform="telegraph", credentials={})
+    service = _service(repo, httpx.MockTransport(handler))
+    repo.profile.encrypted_credentials = encrypt_secret(
+        json.dumps({"access_token": r"https:\/\/edit.telegra.ph\/auth\/badlink"}),
+        service.settings.app_encryption_key,
+    )
+
+    with pytest.raises(ValidationAppError, match="auth_url.*ACCESS_TOKEN_INVALID"):
+        service.test_profile(7, repo.profile.id)
+    assert repo.profile.connection_status == "error"
+
+    # Error-state profile can recover cleanly by creating a fresh Telegraph account
+    def claim_if_recoverable(_profile_id: int):
+        if repo.profile.encrypted_credentials and repo.profile.connection_status != "error":
+            raise ConflictError("Already exists")
+        repo.profile.connection_status = "account_creation_pending"
+        return repo.profile
+
+    repo.claim_telegraph_account_creation = claim_if_recoverable
+    recreated = service.create_telegraph_account(7, repo.profile.id)
+    assert recreated.has_credentials is True
+    assert recreated.connection_status == "not_tested"

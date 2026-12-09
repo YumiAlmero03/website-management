@@ -22,6 +22,7 @@ POSTING_FREQUENCY_SUFFIXES: dict[PostingFrequency, str] = {
     "monthly": "month",
 }
 ReservationStatus = Literal["planned", "reserved", "published", "failed", "cancelled"]
+PublishedSourceKind = Literal["article", "social_post", "manual_task"]
 MediumName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=150)]
 PlatformName = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)
@@ -179,6 +180,7 @@ class MediumResponse(AccountPostingLimits):
     social_profiles: list[LegacyProfileLink]
     editorial_profiles: list[LegacyProfileLink]
     telegraph: TelegraphMediumStatus | None = None
+    published_count: int = 0
     created_at: datetime
     updated_at: datetime
 
@@ -275,3 +277,36 @@ class ManualTaskResponse(BaseModel):
 
 class ManualTaskList(BaseModel):
     items: list[ManualTaskResponse]
+
+
+class MediumPublishedItem(BaseModel):
+    id: str
+    source_kind: PublishedSourceKind
+    medium_id: int
+    medium_name: str
+    medium_category: MediumCategory
+    platform_key: str
+    platform_name: str
+    website_id: int | None = None
+    website_name: str | None = None
+    post_type: PostType
+    title: str
+    excerpt: str
+    published_url: str | None = None
+    target_url: str | None = None
+    status: Literal["published"] = "published"
+    api_verified: bool = False
+    administrator_reported: bool = False
+    published_at: datetime | None = None
+    article_id: int | None = None
+    social_post_id: int | None = None
+    manual_task_id: int | None = None
+    editor_path: str | None = None
+
+
+class MediumPublishedList(BaseModel):
+    items: list[MediumPublishedItem]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int

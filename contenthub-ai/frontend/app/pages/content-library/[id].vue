@@ -1,11 +1,14 @@
 <script setup lang="ts">
-import { ArrowLeft, Ban, CheckCircle2, ExternalLink, RefreshCw, Save, Sparkles } from 'lucide-vue-next'
+import { AlertTriangle, ArrowLeft, Ban, CheckCircle2, ExternalLink, RefreshCw, Save, Sparkles } from 'lucide-vue-next'
 import ContentKeywordEditorFields from '~/components/approval/ContentKeywordEditorFields.vue'
 import type {
+  AiKeywordSuggestionPreview,
   ApproveContentResult,
+  CannibalizationMatch,
   ContentDetail,
   ContentRevision,
   ImageAltSuggestionItem,
+  SecondaryKeywordCannibalizationMatch,
   SocialPostItem,
 } from '~/types/api'
 import {
@@ -20,7 +23,11 @@ import {
   getContentTypeMeta,
   isApprovalEligibleContentType,
 } from '~/utils/format'
-import { resolveInitialKeywordSuggestion } from '~/utils/keywordSuggestions'
+import {
+  buildSyncedAnchors,
+  getSecondaryKeywordCannibalizationSummary,
+  resolveInitialKeywordSuggestion,
+} from '~/utils/keywordSuggestions'
 
 const route = useRoute()
 const { request } = useApiClient()
@@ -40,6 +47,18 @@ const generateModalOpen = ref(false)
 const selectedType = ref('page')
 const activeTab = ref<'markdown' | 'extracted' | 'optimized' | 'structured' | 'html' | 'revisions'>('markdown')
 const savingKeywords = ref(false)
+const aiRefining = ref(false)
+const previewCannibalizationWarnings = ref<CannibalizationMatch[] | null>(null)
+const previewSecondaryCannibalizationWarnings = ref<SecondaryKeywordCannibalizationMatch[] | null>(null)
+const activeCannibalizationWarnings = computed(
+  () => previewCannibalizationWarnings.value ?? detail.value?.keyword_mapping?.cannibalization_warnings ?? [],
+)
+const activeSecondaryCannibalizationWarnings = computed(
+  () =>
+    previewSecondaryCannibalizationWarnings.value
+    ?? detail.value?.keyword_mapping?.secondary_cannibalization_warnings
+    ?? [],
+)
 const recordIndexRequestOpen = ref(false)
 const recordingIndexRequest = ref(false)
 const indexRequestDate = ref('')
@@ -86,6 +105,8 @@ async function loadContent() {
       request<SocialPostItem[]>(`/api/v1/contents/${contentId.value}/social-posts`),
     ])
     detail.value = itemData
+    previewCannibalizationWarnings.value = null
+    previewSecondaryCannibalizationWarnings.value = null
     revisions.value = revData
     socialPosts.value = draftData
     selectedType.value = itemData.content_type
@@ -198,6 +219,54 @@ async function reprocessNow() {
   }
   finally {
     reprocessing.value = false
+  }
+}
+
+async function requestAiKeywordRefinement() {
+  if (!detail.value || aiRefining.value) {
+    return
+  }
+  aiRefining.value = true
+  try {
+    const preview = await request<AiKeywordSuggestionPreview>(
+      `/api/v1/content-approvals/${contentId.value}/keywords/suggest-ai`,
+      {
+        method: 'POST',
+        body: { apply_immediately: false },
+      },
+    )
+    kwForm.value.focus_keyphrase = preview.focus_keyphrase
+    kwForm.value.secondary_keywords = [...preview.secondary_keywords]
+    kwForm.value.anchor_text_variations = buildSyncedAnchors(
+      preview.focus_keyphrase,
+      preview.secondary_keywords,
+    )
+    if (preview.image_alt_suggestions.length > 0) {
+      kwForm.value.image_alt_suggestions = preview.image_alt_suggestions.map((item) => ({ ...item }))
+    }
+    if (preview.cannibalization_warnings) {
+      previewCannibalizationWarnings.value = preview.cannibalization_warnings
+    }
+    if (preview.secondary_cannibalization_warnings) {
+      previewSecondaryCannibalizationWarnings.value = preview.secondary_cannibalization_warnings
+    }
+    toast.add({
+      title: preview.provider_name
+        ? `${preview.provider_name} keyword suggestions ready`
+        : 'LocalAI keyword refinement ready',
+      description: 'Review inline edits below, then click Save Keywords or Approve & Save Keywords.',
+      color: 'success',
+    })
+  }
+  catch (err) {
+    toast.add({
+      title: 'LocalAI refinement unavailable',
+      description: extractErrorMessage(err, 'Continue editing keywords manually below.'),
+      color: 'warning',
+    })
+  }
+  finally {
+    aiRefining.value = false
   }
 }
 
@@ -497,11 +566,22 @@ onMounted(async () => {
             <UBadge
               v-for="kw in (detail.keyword_mapping?.secondary_keywords || detail.keywords).slice(0, 6)"
               :key="kw"
-              color="neutral"
+              :color="getSecondaryKeywordCannibalizationSummary(kw, detail.keyword_mapping?.secondary_cannibalization_warnings).hasConflict ? 'warning' : 'neutral'"
               variant="subtle"
               size="xs"
+              :title="getSecondaryKeywordCannibalizationSummary(kw, detail.keyword_mapping?.secondary_cannibalization_warnings).tooltip || undefined"
             >
+              <AlertTriangle
+                v-if="getSecondaryKeywordCannibalizationSummary(kw, detail.keyword_mapping?.secondary_cannibalization_warnings).hasConflict"
+                class="mr-1 h-3 w-3 shrink-0"
+              />
               {{ kw }}
+              <span
+                v-if="getSecondaryKeywordCannibalizationSummary(kw, detail.keyword_mapping?.secondary_cannibalization_warnings).hasConflict"
+                class="ml-1 font-semibold uppercase"
+              >
+                · {{ getSecondaryKeywordCannibalizationSummary(kw, detail.keyword_mapping?.secondary_cannibalization_warnings).tagLabel }}
+              </span>
             </UBadge>
           </div>
         </div>
@@ -560,8 +640,11 @@ onMounted(async () => {
           v-model:image-alt-suggestions="kwForm.image_alt_suggestions"
           v-model:content-type="selectedType"
           :show-content-type="false"
-          :cannibalization-warnings="detail.keyword_mapping?.cannibalization_warnings || []"
-          :disabled="savingKeywords"
+          :cannibalization-warnings="activeCannibalizationWarnings"
+          :secondary-cannibalization-warnings="activeSecondaryCannibalizationWarnings"
+          :ai-refining="aiRefining"
+          :disabled="savingKeywords || aiRefining"
+          @request-ai-refine="requestAiKeywordRefinement"
         />
       </section>
 

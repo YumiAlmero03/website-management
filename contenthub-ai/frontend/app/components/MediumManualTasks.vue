@@ -196,7 +196,7 @@ watch([() => props.websiteId, () => props.medium?.id, status], () => {
       <div class="flex flex-wrap justify-between gap-2">
         <div>
           <h3 class="font-medium">{{ task.account_name }} · {{ mediumPostTypes[task.post_type] }}</h3>
-          <p class="text-sm text-muted">{{ websiteName(task.website_id) }} · {{ formatDateTime(task.scheduled_at) }} Asia/Manila</p>
+          <p class="text-sm text-muted">{{ task.post_type === 'random_post' ? 'Random' : websiteName(task.website_id) }} · {{ formatDateTime(task.scheduled_at) }} Asia/Manila</p>
         </div>
         <UBadge :color="task.status === 'completed' ? 'success' : 'neutral'" variant="subtle" class="self-start capitalize">{{ task.status }}</UBadge>
       </div>

@@ -3,11 +3,14 @@ import { AlertTriangle, Plus, Sparkles, Trash2 } from 'lucide-vue-next'
 import type {
   CannibalizationMatch,
   ImageAltSuggestionItem,
+  SecondaryKeywordCannibalizationMatch,
 } from '~/types/api'
 import { CONTENT_TYPE_OPTIONS } from '~/utils/format'
 import {
   areAnchorsSyncedWithKeywords,
   buildSyncedAnchors,
+  getSecondaryKeywordCannibalizationSummary,
+  normalizeKeywordKey,
 } from '~/utils/keywordSuggestions'
 
 const props = withDefaults(
@@ -19,6 +22,7 @@ const props = withDefaults(
     contentType?: string
     showContentType?: boolean
     cannibalizationWarnings?: CannibalizationMatch[]
+    secondaryCannibalizationWarnings?: SecondaryKeywordCannibalizationMatch[]
     aiRefining?: boolean
     disabled?: boolean
   }>(),
@@ -26,6 +30,7 @@ const props = withDefaults(
     contentType: 'blog_post',
     showContentType: true,
     cannibalizationWarnings: () => [],
+    secondaryCannibalizationWarnings: () => [],
     aiRefining: false,
     disabled: false,
   },
@@ -49,6 +54,23 @@ const anchorsSyncedWithKeywords = computed(() =>
     props.anchorTextVariations,
   ),
 )
+
+const activeSecondaryWarnings = computed(() => {
+  const activeSet = new Set(props.secondaryKeywords.map((kw) => normalizeKeywordKey(kw)))
+  return props.secondaryCannibalizationWarnings.filter((match) =>
+    activeSet.has(normalizeKeywordKey(match.secondary_keyword)),
+  )
+})
+
+const flaggedSecondaryCount = computed(() =>
+  props.secondaryKeywords.filter(
+    (kw) => getSecondaryKeywordCannibalizationSummary(kw, props.secondaryCannibalizationWarnings).hasConflict,
+  ).length,
+)
+
+function secondaryCannibalization(kw: string) {
+  return getSecondaryKeywordCannibalizationSummary(kw, props.secondaryCannibalizationWarnings)
+}
 
 function emitFocusKeyphrase(nextFocus: string) {
   const shouldSync = anchorsSyncedWithKeywords.value
@@ -124,7 +146,7 @@ function removeAltSuggestion(idx: number) {
             Keyword overlap warnings ({{ cannibalizationWarnings.length }})
           </p>
           <p class="text-[11px] opacity-90">
-            Another URL uses an identical or related focus keyphrase. Review whether the pages target the same intent:
+            Another approved URL uses an identical or related focus keyphrase. Review whether the pages target the same intent:
           </p>
           <ul class="space-y-1 pt-1">
             <li
@@ -207,16 +229,48 @@ function removeAltSuggestion(idx: number) {
 
     <!-- Secondary Keywords -->
     <div>
-      <label class="block text-[11px] font-medium text-slate-600 dark:text-slate-300">
-        Secondary Keywords
-      </label>
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <label class="block text-[11px] font-medium text-slate-600 dark:text-slate-300">
+          Secondary Keywords
+        </label>
+        <span
+          v-if="flaggedSecondaryCount > 0"
+          class="inline-flex items-center gap-1 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:bg-amber-900/50 dark:text-amber-300"
+        >
+          <AlertTriangle class="h-3 w-3 shrink-0" />
+          {{ flaggedSecondaryCount }} secondary {{ flaggedSecondaryCount === 1 ? 'keyword has' : 'keywords have' }} cannibalization
+        </span>
+      </div>
       <div class="mt-1.5 flex flex-wrap gap-1.5">
         <span
           v-for="(kw, idx) in secondaryKeywords"
           :key="`${kw}-${idx}`"
-          class="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-[11px] text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+          :title="secondaryCannibalization(kw).tooltip || undefined"
+          class="inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px]"
+          :class="
+            secondaryCannibalization(kw).hasConflict
+              ? secondaryCannibalization(kw).severity === 'high'
+                ? 'border-amber-400 bg-amber-100 text-amber-950 dark:border-amber-600 dark:bg-amber-950/70 dark:text-amber-200'
+                : 'border-yellow-400 bg-yellow-100 text-yellow-950 dark:border-yellow-600 dark:bg-yellow-950/60 dark:text-yellow-200'
+              : 'border-slate-200 bg-slate-50 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
+          "
         >
-          {{ kw }}
+          <AlertTriangle
+            v-if="secondaryCannibalization(kw).hasConflict"
+            class="h-3 w-3 shrink-0 text-amber-600 dark:text-amber-400"
+          />
+          <span>{{ kw }}</span>
+          <span
+            v-if="secondaryCannibalization(kw).hasConflict"
+            class="rounded px-1 py-0.5 text-[9px] font-semibold uppercase leading-none tracking-wide"
+            :class="
+              secondaryCannibalization(kw).severity === 'high'
+                ? 'bg-amber-200 text-amber-950 dark:bg-amber-900 dark:text-amber-100'
+                : 'bg-yellow-200 text-yellow-950 dark:bg-yellow-900 dark:text-yellow-100'
+            "
+          >
+            {{ secondaryCannibalization(kw).tagLabel }}
+          </span>
           <button
             v-if="!disabled"
             type="button"
@@ -233,6 +287,40 @@ function removeAltSuggestion(idx: number) {
         >
           No secondary keywords added yet.
         </span>
+      </div>
+      <div
+        v-if="activeSecondaryWarnings.length > 0"
+        class="mt-2 rounded-md border border-amber-300/80 bg-amber-50/80 p-2.5 text-[11px] text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/30 dark:text-amber-200"
+      >
+        <p class="font-semibold">
+          Secondary keyword overlap details
+        </p>
+        <ul class="mt-1 space-y-1">
+          <li
+            v-for="match in activeSecondaryWarnings.slice(0, 8)"
+            :key="`${match.secondary_keyword}-${match.content_id}-${match.matched_field}`"
+            class="flex flex-wrap items-center gap-1.5"
+          >
+            <UBadge
+              :color="match.severity === 'high' ? 'error' : 'warning'"
+              variant="subtle"
+              size="xs"
+            >
+              {{ match.similarity_score }}%
+            </UBadge>
+            <span class="font-medium">"{{ match.secondary_keyword }}"</span>
+            <span class="opacity-85">
+              overlaps {{ match.matched_field === 'focus' ? 'focus keyphrase' : 'secondary keyword' }} on
+            </span>
+            <NuxtLink
+              :to="`/content-library/${match.content_id}`"
+              class="font-medium underline"
+            >
+              {{ match.title }}
+            </NuxtLink>
+            <span class="font-mono text-[10px] opacity-80">({{ match.matched_keyword }})</span>
+          </li>
+        </ul>
       </div>
       <div class="mt-2 flex gap-2">
         <input

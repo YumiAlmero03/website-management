@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { dateBoundary, describeSchedule, getRuleInput, intendedActions, operationCount, visibleJobActions } from '../app/utils/automation'
+import { automationLabels, dateBoundary, describeSchedule, getRuleInput, intendedActions, operationCount, visibleJobActions } from '../app/utils/automation'
 import { findModuleByRoute } from '../app/utils/navigation'
 import { dailyActivityGroups, readDailyActivity } from '../app/utils/dailyActivity'
 import type { AutomationRuleInput } from '../app/types/automation'
@@ -48,6 +48,14 @@ describe('Automation management', () => {
     expect(operationCount(result, ['records_processed', 'processed'])).toBe(0)
     expect(operationCount(result, ['api_calls'])).toBeNull()
     expect(intendedActions(result)).toEqual(['Inspect saved URLs'])
+  })
+
+  it('includes labels for all Phase 6.2 backlink indexing automation kinds', () => {
+    expect(automationLabels.backlink_detect).toBe('New backlink detection')
+    expect(automationLabels.backlink_verify).toBe('Backlink verification')
+    expect(automationLabels.backlink_indexnow).toBe('IndexNow submission')
+    expect(automationLabels.backlink_google_inspect).toBe('Backlink Google inspection')
+    expect(automationLabels.backlink_index_recheck).toBe('Backlink index rechecks')
   })
 })
 

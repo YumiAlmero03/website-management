@@ -329,7 +329,7 @@ onMounted(() => {
       class="space-y-6"
     >
       <section
-        v-for="category in settingsData.categories"
+        v-for="category in settingsData.categories.filter(c => c !== 'indexing_integrations')"
         :key="category"
         class="rounded-lg border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900"
       >
@@ -524,6 +524,12 @@ onMounted(() => {
         </div>
       </section>
     </div>
+
+    <section id="indexing-integrations" class="scroll-mt-4">
+      <IndexingIntegrationsSettings />
+    </section>
+
+    <BannedWordsSettings />
 
     <UModal
       v-model:open="categoryModalOpen"

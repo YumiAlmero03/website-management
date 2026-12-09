@@ -17,6 +17,7 @@ describe('sidebar navigation catalog', () => {
       'Publishing Calendar',
       'Mediums',
       'Connected Accounts',
+      'Backlink Indexing',
       'AI Management',
       'Automation',
       'Analytics',

@@ -56,6 +56,7 @@ interface Topic {
     target_word_count?: number
     audience?: string | null
     tone?: string | null
+    blog_generation_issues?: string[]
   } | null
 }
 
@@ -617,9 +618,30 @@ function editTopic(topic: Topic) {
 
 function topicStatusOptions(status: string) {
   return [status, ...(topicTransitions[status] || [])].map(value => ({
-    label: value.replaceAll('_', ' '),
+    label: value === 'needs_review' ? 'Needs Review' : value.replaceAll('_', ' '),
     value,
   }))
+}
+
+async function openArticleReview(topic: Topic) {
+  const id = websiteId.value
+  if (id === null || busy.value) return
+  busy.value = true
+  topicError.value = ''
+  try {
+    const article = await request<{ id: number }>(`/api/v1/editorial/websites/${id}/topics/${topic.id}/article`, {
+      method: 'POST',
+    })
+    if (id === websiteId.value) {
+      await router.push({ path: '/articles', query: { website_id: String(id), id: String(article.id) } })
+    }
+  }
+  catch (error) {
+    if (id === websiteId.value) topicError.value = extractErrorMessage(error, 'Could not open the article for review.')
+  }
+  finally {
+    busy.value = false
+  }
 }
 
 async function updateTopicStatus(topic: Topic, status: string) {
@@ -1326,6 +1348,12 @@ onMounted(async () => {
               <p v-if="topic.secondary_keywords_json.length" class="text-xs text-slate-500">
                 {{ topic.secondary_keywords_json.join(', ') }}
               </p>
+              <ul
+                v-if="topic.status === 'needs_review' && topic.brief_json?.blog_generation_issues?.length"
+                class="mt-2 list-disc space-y-1 pl-5 text-sm text-amber-800 dark:text-amber-300"
+              >
+                <li v-for="(issue, index) in topic.brief_json.blog_generation_issues" :key="index">{{ issue }}</li>
+              </ul>
               <p v-if="topic.article_type === 'content_update'" class="text-xs text-slate-500">
                 Existing content update
                 <a
@@ -1366,6 +1394,16 @@ onMounted(async () => {
               />
               <UButton size="xs" color="neutral" variant="outline" :disabled="busy" @click="editTopic(topic)">
                 Edit topic
+              </UButton>
+              <UButton
+                v-if="topic.status === 'needs_review'"
+                size="xs"
+                color="primary"
+                variant="soft"
+                :disabled="busy"
+                @click="openArticleReview(topic)"
+              >
+                Review article
               </UButton>
               <UButton
                 v-if="approvableTopicStates.has(topic.status)"
