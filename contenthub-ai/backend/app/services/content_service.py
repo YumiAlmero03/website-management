@@ -159,7 +159,6 @@ class ContentService:
                     content_id=row.id,
                     focus_keyphrase=kw.focus_keyphrase,
                     sibling_records=siblings,
-                    current_content_type=row.content_type,
                 )
             )
         return ContentListItemResponse(

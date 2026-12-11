@@ -33,6 +33,7 @@ import { EditorContent, useEditor } from '@tiptap/vue-3'
 import {
   analyzeArticleStructure,
   articleEditorExtensions,
+  canRegenerateArticle,
   hasArticleBody,
   hydrateArticleEditor,
   isSafeHttpUrl,
@@ -109,12 +110,14 @@ interface ArticleGenerationJob {
   id: number
   job_type: string
   status: string
+  force_regenerate?: boolean
   error_message: string | null
   defer_reason: string | null
   next_retry_at: string | null
   result_summary: {
     article_id?: number; progress?: number; stage?: string; gemini_requests?: number
     banned_word_violations?: BannedWordViolation[]
+    force_regenerate?: boolean
   } | null
 }
 
@@ -204,6 +207,7 @@ const errorMessage = ref('')
 const generationJob = ref<ArticleGenerationJob | null>(null)
 const generationEndingSection = ref<EndingSection>('conclusion')
 const fixWithAiOpen = ref(false)
+const regenerateConfirmOpen = ref(false)
 const generationLinksSaving = ref(false)
 let generationPoll: ReturnType<typeof setInterval> | null = null
 let generationPollBusy = false
@@ -266,6 +270,7 @@ const generationStatuses: Record<string, string> = {
   cancelled: 'Cancelled',
 }
 const needsGenerationReview = computed(() => selectedArticle.value?.status === 'needs_review')
+const showRegenerateButton = computed(() => canRegenerateArticle(selectedArticle.value))
 const generationStatusLabel = computed(() => {
   if (!generationJob.value) return ''
   if (needsGenerationReview.value && !generationActive.value) return 'Needs Review'
@@ -503,6 +508,8 @@ async function selectArticle(articleId: number) {
   if (version !== articleVersion || siteId !== websiteId.value) return
   stopGenerationPolling()
   stopPublicationPolling()
+  fixWithAiOpen.value = false
+  regenerateConfirmOpen.value = false
   generationJob.value = null
   publicationJob.value = null
   setArticle(article)
@@ -588,7 +595,10 @@ async function pollGenerationJob(jobId: number) {
         toast.add({ title: 'Article needs review', color: 'warning' })
       }
       else if (job.status === 'completed') {
-        toast.add({ title: 'Article draft generated', color: 'success' })
+        toast.add({
+          title: job.force_regenerate ? 'Article regenerated' : 'Article draft generated',
+          color: 'success',
+        })
       }
       else if (job.status !== 'cancelled') {
         toast.add({
@@ -612,30 +622,53 @@ async function pollGenerationJob(jobId: number) {
   }
 }
 
-async function generateArticle(action: 'generate' | 'fix-with-ai' = 'generate') {
-  const article = selectedArticle.value
-  if (!article || editorLocked.value || draftDirty.value || draftSaving.value) return
-  const version = articleVersion
+async function generateArticle(action: 'generate' | 'regenerate' | 'fix-with-ai' = 'generate') {
+  const initialArticle = selectedArticle.value
   const fixing = action === 'fix-with-ai'
+  const regenerating = action === 'regenerate'
+  if (!initialArticle || editorLocked.value || draftSaving.value) return
+  if (!regenerating && draftDirty.value) return
+  const version = articleVersion
+  if (regenerating && draftDirty.value) {
+    if (!await saveArticle(false)) return
+    if (version !== articleVersion) return
+  }
+  const article = selectedArticle.value
+  if (!article) return
+  const endpointAction = fixing ? 'fix-with-ai' : 'generate'
+  const body: Record<string, unknown> = {}
+  if (article.blog_planner) body.ending_section = generationEndingSection.value
+  if (regenerating) body.force_regenerate = true
   saving.value = true
   try {
     const job = await request<ArticleGenerationJob>(
-      `/api/v1/editorial/websites/${article.website_id}/articles/${article.id}/${action}`,
-      { method: 'POST', body: article.blog_planner ? { ending_section: generationEndingSection.value } : {} },
+      `/api/v1/editorial/websites/${article.website_id}/articles/${article.id}/${endpointAction}`,
+      { method: 'POST', body },
     )
     if (version !== articleVersion) return
     fixWithAiOpen.value = false
+    regenerateConfirmOpen.value = false
     generationJob.value = job
     startGenerationPolling(job.id)
     toast.add({
-      title: fixing ? 'AI correction queued' : 'Article generation queued',
-      description: 'The draft will remain unapproved.',
+      title: fixing
+        ? 'AI correction queued'
+        : regenerating
+          ? 'Article regeneration queued'
+          : 'Article generation queued',
+      description: regenerating
+        ? 'Generating a fresh draft in the background. The previous saved version stays in revision history.'
+        : 'The draft will remain unapproved.',
       color: 'success',
     })
   }
   catch (error) {
     toast.add({
-      title: fixing ? 'AI correction not started' : 'Article generation not started',
+      title: fixing
+        ? 'AI correction not started'
+        : regenerating
+          ? 'Article regeneration not started'
+          : 'Article generation not started',
       description: extractErrorMessage(error, 'Could not queue the background job.'),
       color: 'error',
     })
@@ -1686,7 +1719,7 @@ onMounted(async () => {
           <h2 class="font-semibold">Draft editor</h2>
           <div class="flex flex-wrap gap-2">
             <label
-              v-if="selectedArticle.blog_planner && (needsGenerationReview || !hasArticleBody(selectedArticle))"
+              v-if="selectedArticle.blog_planner && (needsGenerationReview || !hasArticleBody(selectedArticle) || showRegenerateButton)"
               class="flex items-center gap-2 text-sm"
             >
               Ending section
@@ -1700,6 +1733,15 @@ onMounted(async () => {
               @click="generateArticle()"
             >
               <Sparkles class="mr-1 h-4 w-4" /> Generate draft (AI)
+            </UButton>
+            <UButton
+              v-if="showRegenerateButton"
+              color="neutral"
+              variant="outline"
+              :disabled="editorLocked || draftSaving"
+              @click="regenerateConfirmOpen = true"
+            >
+              <RefreshCw class="mr-1 h-4 w-4" /> Regenerate article
             </UButton>
             <UButton
               v-if="needsGenerationReview && (selectedArticle.blog_planner || selectedArticle.banned_word_violations?.length)"
@@ -1751,6 +1793,22 @@ onMounted(async () => {
           <template #footer>
             <UButton color="neutral" variant="outline" :disabled="saving" @click="fixWithAiOpen = false">Cancel</UButton>
             <UButton :loading="saving" @click="generateArticle('fix-with-ai')">Fix with AI</UButton>
+          </template>
+        </UModal>
+        <UModal v-model:open="regenerateConfirmOpen" title="Regenerate this article" :dismissible="!saving && !draftSaving">
+          <template #body>
+            <div class="space-y-2 text-sm text-muted">
+              <p>
+                Generate a fresh AI draft to replace the current article body{{ selectedArticle.blog_planner ? ' using the selected ending section and approved internal links' : '' }}.
+              </p>
+              <p>
+                The previous saved version stays in revision history, and the regenerated article will return to unapproved draft status for review.
+              </p>
+            </div>
+          </template>
+          <template #footer>
+            <UButton color="neutral" variant="outline" :disabled="saving || draftSaving" @click="regenerateConfirmOpen = false">Cancel</UButton>
+            <UButton :loading="saving || draftSaving" @click="generateArticle('regenerate')">Regenerate article</UButton>
           </template>
         </UModal>
         <UAlert

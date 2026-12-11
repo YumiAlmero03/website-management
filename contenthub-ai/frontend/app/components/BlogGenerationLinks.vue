@@ -49,12 +49,14 @@ const blogs = ref<number[]>([])
 const endpoint = computed(() => `/api/v1/editorial/websites/${props.websiteId}/articles/${props.articleId}/generation-links`)
 const candidates = computed(() => setup.value?.candidates ?? [])
 
+const totalAdditionalSelected = computed(() => pages.value.length + blogs.value.length)
+
 function linkOptions(options: LinkCandidate[], selected: number[]) {
   return options.map(candidate => ({
     label: candidate.title || candidate.url,
     description: candidate.url,
     value: candidate.website_content_id,
-    disabled: selected.length >= 2 && !selected.includes(candidate.website_content_id),
+    disabled: totalAdditionalSelected.value >= 4 && !selected.includes(candidate.website_content_id),
   }))
 }
 
@@ -69,8 +71,8 @@ const blogOptions = computed(() => linkOptions(
 const canSave = computed(() => {
   const ids = [...pages.value, ...blogs.value]
   const urls = ids.map(id => candidates.value.find(candidate => candidate.website_content_id === id)?.url)
-  return pages.value.length === 2 && blogs.value.length === 2
-    && urls.every(Boolean) && new Set(urls).size === 4
+  return ids.length >= 2 && ids.length <= 4
+    && urls.every(Boolean) && new Set(urls).size === ids.length
     && Boolean(setup.value?.homepage_url) && !urls.includes(setup.value?.homepage_url ?? '')
 })
 
@@ -177,17 +179,17 @@ watch(() => props.generationActive, (active) => {
           </li>
         </ul>
         <form v-if="canReplace" class="space-y-3" @submit.prevent="saveLinks">
-          <p class="text-sm text-muted">Choose two relevant pages or game pages and two related blog posts from the Content Library.</p>
+          <p class="text-sm text-muted">Choose 2 to 4 relevant pages or blog posts from the Content Library (3 to 5 internal links total including the homepage).</p>
           <div class="grid gap-3 md:grid-cols-2">
             <div class="min-w-0 space-y-1">
-              <label for="blog-generation-pages" class="block text-sm">Pages and game pages ({{ pages.length }}/2)</label>
+              <label for="blog-generation-pages" class="block text-sm">Pages and game pages ({{ pages.length }} selected · {{ totalAdditionalSelected + 1 }}/5 total)</label>
               <USelectMenu
                 id="blog-generation-pages"
                 v-model="pages"
                 :items="pageOptions"
                 :filter-fields="['label', 'description']"
                 value-key="value"
-                placeholder="Choose two pages"
+                placeholder="Choose pages"
                 class="w-full"
                 multiple
                 :virtualize="pageOptions.length > 100"
@@ -195,14 +197,14 @@ watch(() => props.generationActive, (active) => {
               />
             </div>
             <div class="min-w-0 space-y-1">
-              <label for="blog-generation-posts" class="block text-sm">Existing blog posts ({{ blogs.length }}/2)</label>
+              <label for="blog-generation-posts" class="block text-sm">Existing blog posts ({{ blogs.length }} selected)</label>
               <USelectMenu
                 id="blog-generation-posts"
                 v-model="blogs"
                 :items="blogOptions"
                 :filter-fields="['label', 'description']"
                 value-key="value"
-                placeholder="Choose two blog posts"
+                placeholder="Choose blog posts"
                 class="w-full"
                 multiple
                 :virtualize="blogOptions.length > 100"
@@ -210,8 +212,8 @@ watch(() => props.generationActive, (active) => {
               />
             </div>
           </div>
-          <p v-if="pageOptions.length < 2 || blogOptions.length < 2" class="text-sm text-muted">
-            The Content Library has fewer than two eligible links in one or both groups.
+          <p v-if="pageOptions.length + blogOptions.length < 2" class="text-sm text-muted">
+            The Content Library has fewer than two eligible pages or blog posts to reach the 3 to 5 internal link target.
           </p>
           <UButton type="submit" size="sm" color="neutral" variant="outline" :disabled="disabled || saveDisabled || loading || !canSave" :loading="saving">
             Save replacement links

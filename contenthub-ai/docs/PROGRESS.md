@@ -3,7 +3,7 @@
 ## Current Phase
 - **Active Phase:** Phase 6.1 — Medium Management and Content Sources
 - **Status:** Phase 6.1 is locally verified. Production deployment and live provider checks remain pending. Phase 5 administrator QA remains deferred.
-- **Last Updated:** 2026-12-09
+- **Last Updated:** 2026-12-10
 - **Phase 3 Formal QA Audit:** **PASS** — see [docs/PHASE_3_VERIFICATION.md](./PHASE_3_VERIFICATION.md) (verified live Gemini `gemini-3.5-flash-lite`, live LocalAI `:8081` reasoning-model keyword refinement fix + offline fallback, isolated MySQL `8.0.45` E2E cache/draft/Resource Guardian flow, `86` backend tests + `22` Vitest tests + authenticated headless Chrome walkthrough).
 
 ## Completed Tasks
@@ -223,4 +223,16 @@
   Frontend tests, type checking, the production build, and Ruff on the changed
   Python files passed. The local smoke test verified login rendering, API
   health through Nuxt, and authentication on the indexing status route.
+
+### 2026-12-10 · Exact primary-keyword cannibalization
+
+- Content Approval, Content Library, and Keyword Research flag duplicate
+  primary keywords across pages on a website. The comparison ignores case and
+  extra whitespace.
+- Regression tests cover the SG77 sports-betting phrase, both slot-game
+  phrases, a repeated primary keyword, and Search Console evidence for the
+  duplicate pages.
+- Ruff, 327 non-MySQL tests, 60 frontend tests, type checking, the Nuxt
+  build, and a local smoke test passed. The isolated migration check stopped
+  at a duplicate `gsc_property_url` column in an older migration.
 

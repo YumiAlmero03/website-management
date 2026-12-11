@@ -28,9 +28,8 @@ interface Opportunity {
 
 interface KeywordConflict {
   keyword: string
-  similarity: number
   search_intents: string[]
-  competing_urls: Array<{ url: string; title: string; matched_keyword: string; mapping_role: string }>
+  competing_urls: Array<{ url: string; title: string; matched_keyword: string }>
   search_console_evidence: Array<{ url: string; clicks: number; impressions: number }>
   mapping_evidence: string
   recommended_target_url: string | null
@@ -1162,10 +1161,10 @@ onMounted(async () => {
             :description="error"
           />
           <p v-if="!insightsLoaded" class="text-sm text-slate-500">
-            Check approved keywords and any saved Search Console query-to-page evidence.
+            Check content gaps and find approved pages with the same primary keyword.
           </p>
           <p v-else-if="!contentGaps.length && !cannibalization.length && !insightErrors.length" class="text-sm text-slate-500">
-            No gaps or possible conflicts found in the available evidence.
+            No content gaps or shared primary keywords found.
           </p>
           <ul class="space-y-3 text-sm">
             <li v-for="item in contentGaps" :key="`${item.topic}:${item.type}`">
@@ -1174,14 +1173,14 @@ onMounted(async () => {
             <li v-for="(item, index) in cannibalization" :key="`${item.keyword}:${index}`">
               <details class="rounded-md border border-default p-3">
                 <summary class="cursor-pointer font-medium">
-                  {{ item.keyword }} · {{ item.similarity }}% similarity · {{ item.competing_urls.length }} URLs
+                  {{ item.keyword }} · {{ item.competing_urls.length }} pages share this primary keyword
                 </summary>
                 <p class="my-2 text-xs text-slate-500">{{ item.mapping_evidence }}</p>
                 <ul class="space-y-2">
                   <li v-for="(page, pageIndex) in item.competing_urls" :key="page.url" class="text-xs">
                     <span class="break-all">{{ page.url }}</span>
                     <span class="text-slate-500"> · {{ item.search_intents[pageIndex] }} intent</span>
-                    <span v-if="page.matched_keyword"> · {{ page.mapping_role }}: {{ page.matched_keyword }}</span>
+                    <span v-if="page.matched_keyword"> · Primary keyword {{ page.matched_keyword }}</span>
                   </li>
                 </ul>
                 <ul v-if="item.search_console_evidence.length" class="mt-2 space-y-2 text-xs">

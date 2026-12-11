@@ -176,14 +176,54 @@ def test_link_review_rejects_invented_ids_and_allows_manual_replacements() -> No
 
 def test_link_review_reports_shortfalls_before_model_requests() -> None:
     links = _Links()
-    links.rows = [row for row in links.rows if row.content_id not in {1, 3, 5}]
+    # Remove homepage and leave only 1 eligible additional candidate (<2 required for 3-5 total)
+    links.rows = [row for row in links.rows if row.content_id not in {1, 3, 4, 5}]
     localai = _LocalAI([2, 3, 4, 5])
     service = BlogLinkService(None, Settings(), _AiRepo(), localai, link_repo=links)
 
     with pytest.raises(BlogLinkReviewError) as error:
         service.select(_site(), **_selection_args())
-    assert len(error.value.issues) == 3
+    assert len(error.value.issues) == 2
     assert localai.calls == 0
+
+
+def test_blog_planner_accepts_three_to_five_internal_links_and_rejects_out_of_range() -> None:
+    localai = _LocalAI([2, 4])
+    service = BlogLinkService(None, Settings(), _AiRepo(), localai, link_repo=_Links())
+    selected_three = service.select(_site(), **_selection_args())
+    assert [link.content_id for link in selected_three] == [1, 2, 4]
+
+    three_link_article = """
+Lead climbing takes practice. Read [Climbing Lab](https://www.climbing.test/) before you start.
+
+## Plan your route
+
+Use [guided climbing lessons](https://www.climbing.test/lessons/) to build skills.
+
+### Rehearse the moves
+
+Work on [belay practice](https://www.climbing.test/belaying/) with a trained partner.
+
+## Conclusion
+
+Follow [climbing safety guidance](https://guide.test/safety) during practice.
+"""
+    assert _validate(three_link_article, approved_links=selected_three) == []
+
+    # Fewer than 3 internal links fails validation
+    two_link_article = three_link_article.replace(
+        "[belay practice](https://www.climbing.test/belaying/)", "belay practice"
+    )
+    two_issues = _validate(two_link_article, approved_links=selected_three)
+    assert any("3 to 5 distinct internal" in issue for issue in two_issues)
+
+    # More than 5 internal links fails validation
+    six_link_article = (
+        _ARTICLE
+        + "\nExtra [bonus route](https://www.climbing.test/extra-route/) link.\n"
+    )
+    six_issues = _validate(six_link_article)
+    assert any("3 to 5 distinct internal" in issue for issue in six_issues)
 
 
 _ARTICLE = """
@@ -249,7 +289,7 @@ def test_validation_details_wrong_titles_malformed_links_repetition_and_ending()
     assert any("descriptive anchor text" in issue for issue in issues)
     assert any("not a valid absolute" in issue for issue in issues)
     assert any("verified reference" in issue for issue in issues)
-    assert any("exactly five distinct" in issue for issue in issues)
+    assert any("Include all 5 selected approved internal links" in issue for issue in issues)
     assert any("The ending is FAQs" in issue for issue in issues)
     assert any("does not end with a complete sentence" in issue for issue in issues)
 

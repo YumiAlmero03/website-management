@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   analyzeArticleStructure,
   articleEditorExtensions,
+  canRegenerateArticle,
   hasArticleBody,
   hydrateArticleEditor,
   isSafeHttpUrl,
@@ -132,5 +133,27 @@ describe('Article editor persistence', () => {
     expect(html).toContain('<h2>Section Heading</h2>')
     expect(html).toContain('href="https://bygame.ph/"')
     expect(html).toContain('ByGame Homepage')
+  })
+
+  it('enables article regeneration only for non-empty non-published articles', () => {
+    expect(canRegenerateArticle(null)).toBe(false)
+    expect(canRegenerateArticle({ status: 'draft', body_html: '', body_markdown: '' })).toBe(false)
+    expect(canRegenerateArticle({ status: 'draft', body_html: '<p></p>', body_markdown: '' })).toBe(false)
+
+    for (const status of ['draft', 'pending_review', 'needs_review', 'approved']) {
+      expect(canRegenerateArticle({
+        status,
+        body_html: '<h2>Section</h2><p>Draft body</p>',
+        body_markdown: '',
+      })).toBe(true)
+    }
+
+    for (const status of ['published', 'archived']) {
+      expect(canRegenerateArticle({
+        status,
+        body_html: '<h2>Section</h2><p>Published body</p>',
+        body_markdown: '',
+      })).toBe(false)
+    }
   })
 })

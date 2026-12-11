@@ -25,7 +25,8 @@ import {
 } from '~/utils/format'
 import {
   buildSyncedAnchors,
-  getSecondaryKeywordCannibalizationSummary,
+  getPrimaryKeywordDuplicates,
+  getSecondaryKeywordOverlapSummary,
   resolveInitialKeywordSuggestion,
 } from '~/utils/keywordSuggestions'
 
@@ -58,6 +59,21 @@ const activeSecondaryCannibalizationWarnings = computed(
     previewSecondaryCannibalizationWarnings.value
     ?? detail.value?.keyword_mapping?.secondary_cannibalization_warnings
     ?? [],
+)
+const savedFocusKeyphrase = computed(
+  () => detail.value?.keyword_mapping?.focus_keyphrase || detail.value?.focus_keyphrase || '',
+)
+const savedPrimaryDuplicates = computed(() => getPrimaryKeywordDuplicates(
+  savedFocusKeyphrase.value,
+  detail.value?.keyword_mapping?.cannibalization_warnings,
+))
+const savedSecondaryKeywordPills = computed(() =>
+  (detail.value?.keyword_mapping?.secondary_keywords ?? detail.value?.keywords ?? [])
+    .slice(0, 6)
+    .map(keyword => ({
+      keyword,
+      ...getSecondaryKeywordOverlapSummary(keyword, detail.value?.keyword_mapping?.secondary_cannibalization_warnings),
+    })),
 )
 const recordIndexRequestOpen = ref(false)
 const recordingIndexRequest = ref(false)
@@ -554,33 +570,33 @@ onMounted(async () => {
           </div>
           <p
             class="mt-2 inline-block rounded px-2 py-0.5 font-medium"
-            :class="(detail.keyword_mapping?.cannibalization_warnings?.length || 0) > 0 ? 'bg-yellow-100 text-yellow-900 dark:bg-yellow-900/60 dark:text-yellow-200' : 'text-teal-700 dark:text-teal-300'"
-            :title="detail.keyword_mapping?.cannibalization_warnings?.some(w => w.severity === 'high') ? 'Exact keyword overlap' : detail.keyword_mapping?.cannibalization_warnings?.length ? 'Possible cannibalization' : undefined"
+            :class="savedPrimaryDuplicates.length > 0 ? 'bg-yellow-100 text-yellow-900 dark:bg-yellow-900/60 dark:text-yellow-200' : 'text-teal-700 dark:text-teal-300'"
+            :title="savedPrimaryDuplicates.length > 0 ? 'Primary cannibalization. Another approved URL uses the same focus keyphrase.' : undefined"
           >
-            {{ detail.keyword_mapping?.focus_keyphrase || detail.focus_keyphrase || 'No focus keyphrase assigned' }}
+            {{ savedFocusKeyphrase || 'No focus keyphrase assigned' }}
           </p>
           <p class="mt-1 line-clamp-2 text-slate-600 dark:text-slate-300">
             {{ detail.meta_description || 'No meta description found.' }}
           </p>
           <div class="mt-2 flex flex-wrap gap-1">
             <UBadge
-              v-for="kw in (detail.keyword_mapping?.secondary_keywords || detail.keywords).slice(0, 6)"
-              :key="kw"
-              :color="getSecondaryKeywordCannibalizationSummary(kw, detail.keyword_mapping?.secondary_cannibalization_warnings).hasConflict ? 'warning' : 'neutral'"
+              v-for="pill in savedSecondaryKeywordPills"
+              :key="pill.keyword"
+              :color="pill.hasOverlap ? 'warning' : 'neutral'"
               variant="subtle"
               size="xs"
-              :title="getSecondaryKeywordCannibalizationSummary(kw, detail.keyword_mapping?.secondary_cannibalization_warnings).tooltip || undefined"
+              :title="pill.tooltip || undefined"
             >
               <AlertTriangle
-                v-if="getSecondaryKeywordCannibalizationSummary(kw, detail.keyword_mapping?.secondary_cannibalization_warnings).hasConflict"
+                v-if="pill.hasOverlap"
                 class="mr-1 h-3 w-3 shrink-0"
               />
-              {{ kw }}
+              {{ pill.keyword }}
               <span
-                v-if="getSecondaryKeywordCannibalizationSummary(kw, detail.keyword_mapping?.secondary_cannibalization_warnings).hasConflict"
+                v-if="pill.hasOverlap"
                 class="ml-1 font-semibold uppercase"
               >
-                · {{ getSecondaryKeywordCannibalizationSummary(kw, detail.keyword_mapping?.secondary_cannibalization_warnings).tagLabel }}
+                · Secondary overlap
               </span>
             </UBadge>
           </div>

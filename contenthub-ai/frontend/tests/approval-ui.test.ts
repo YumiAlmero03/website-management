@@ -9,7 +9,9 @@ import {
   areAnchorsSyncedWithKeywords,
   buildGamePageKeywords,
   buildSyncedAnchors,
-  getSecondaryKeywordCannibalizationSummary,
+  getPrimaryKeywordDuplicates,
+  getSecondaryKeywordOverlapSummary,
+  getSecondaryKeywordOverlaps,
   normalizeKeywordKey,
   resolveInitialKeywordSuggestion,
   shouldAutoSyncAnchorsForMapping,
@@ -200,13 +202,43 @@ describe('approval status helpers', () => {
     expect(preservedManual.anchorTextVariations).toEqual(['Custom Anchor'])
   })
 
-  it('tags secondary keyword pills when exact or fuzzy cannibalization warnings match', () => {
+  it('flags only the same normalized focus keyphrase, including when older warnings are present', () => {
+    const exact = {
+      content_id: 12,
+      title: 'Casino Slot Games',
+      canonical_url: 'https://example.test/casino-slot-games',
+      content_type: 'page',
+      focus_keyphrase: 'Casino Slot Games',
+      approval_status: 'approved' as const,
+      similarity_score: 100,
+      severity: 'high' as const,
+      reason: 'Same focus keyphrase on another URL.',
+    }
+    const unrelated = {
+      ...exact,
+      content_id: 13,
+      focus_keyphrase: 'Online Slot Games',
+      severity: 'medium' as const,
+      reason: 'Old fuzzy match.',
+    }
+
+    expect(getPrimaryKeywordDuplicates('casino   slot games ', [exact, unrelated])).toEqual([exact])
+    expect(getPrimaryKeywordDuplicates('Sports Betting Games at SG77 Online Casino', [exact, unrelated])).toEqual([])
+    expect(getPrimaryKeywordDuplicates('Slot Games Casino', [exact, unrelated])).toEqual([])
+    expect(getPrimaryKeywordDuplicates('', [exact, unrelated])).toEqual([])
+    const maxLengthKeyphrase = 'x'.repeat(255)
+    expect(getPrimaryKeywordDuplicates(`${maxLengthKeyphrase} draft`, [
+      { ...exact, focus_keyphrase: maxLengthKeyphrase },
+    ])).toEqual([])
+  })
+
+  it('identifies exact secondary overlap and ignores fuzzy warnings or removed draft keywords', () => {
     expect(normalizeKeywordKey('  Live   Casino  Guide ')).toBe('live casino guide')
 
     const warnings = [
       {
         secondary_keyword: 'Live Casino Guide',
-        matched_keyword: 'Live Casino Guide',
+        matched_keyword: '  LIVE Casino   Guide  ',
         matched_field: 'focus' as const,
         content_id: 12,
         title: 'Live Casino',
@@ -228,28 +260,26 @@ describe('approval status helpers', () => {
         content_type: 'blog_post',
         focus_keyphrase: 'Casino Promos',
         approval_status: 'pending_review',
-        similarity_score: 86.5,
+        similarity_score: 100,
         severity: 'medium' as const,
         reason: "Possible cannibalization: related to another URL's secondary keyword.",
       },
     ]
 
-    const exact = getSecondaryKeywordCannibalizationSummary('  live casino   guide ', warnings)
-    expect(exact.hasConflict).toBe(true)
-    expect(exact.severity).toBe('high')
-    expect(exact.tagLabel).toBe('Cannibalization')
+    const exact = getSecondaryKeywordOverlapSummary('  live casino   guide ', warnings)
+    expect(exact.hasOverlap).toBe(true)
+    expect(exact.tooltip).toContain('Secondary overlap')
     expect(exact.tooltip).toContain('Live Casino')
-    expect(exact.tooltip).toContain('focus: "Live Casino Guide"')
+    expect(exact.tooltip).toContain('focus keyphrase')
+    expect(exact.matches.map(match => match.content_id)).toEqual([12])
 
-    const fuzzy = getSecondaryKeywordCannibalizationSummary('Slot Bonus Tips', warnings)
-    expect(fuzzy.hasConflict).toBe(true)
-    expect(fuzzy.severity).toBe('medium')
-    expect(fuzzy.tagLabel).toBe('Possible cannibalization')
-    expect(fuzzy.tooltip).toContain('secondary: "slot bonuses guide"')
+    const fuzzy = getSecondaryKeywordOverlapSummary('Slot Bonus Tips', warnings)
+    expect(fuzzy.hasOverlap).toBe(false)
+    expect(fuzzy.tooltip).toBe('')
+    expect(getSecondaryKeywordOverlaps(['Slot Bonus Tips'], warnings)).toEqual([])
 
-    const clean = getSecondaryKeywordCannibalizationSummary('Unique Keyword', warnings)
-    expect(clean.hasConflict).toBe(false)
-    expect(clean.severity).toBeNull()
-    expect(clean.tagLabel).toBe('')
+    const clean = getSecondaryKeywordOverlapSummary('Unique Keyword', warnings)
+    expect(clean.hasOverlap).toBe(false)
+    expect(clean.tooltip).toBe('')
   })
 })

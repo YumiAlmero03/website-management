@@ -193,9 +193,11 @@ class _ProviderClient:
         self.response = _output()
         self.on_generate = None
         self.calls = 0
+        self.last_kwargs: dict = {}
 
-    def generate_structured(self, **_kwargs):
+    def generate_structured(self, **kwargs):
         self.calls += 1
+        self.last_kwargs = kwargs
         if self.on_generate:
             self.on_generate()
         return ProviderGenerationResult(
@@ -598,3 +600,197 @@ def test_article_generation_auto_adds_headings_and_approved_internal_links() -> 
     assert "<h2>" in body
     assert 'href="https://example.test/"' in body
     assert ">example platform</a>" in body
+
+
+def test_article_generation_enforces_three_to_five_internal_links() -> None:
+    from bs4 import BeautifulSoup
+
+    service, _ai_repo, editorial_repo, provider = _service()
+    approved_entries = []
+    for idx, (slug, anchor) in enumerate(
+        [
+            ("/", "example home"),
+            ("/guides", "beginner guides"),
+            ("/slots", "slot strategy"),
+            ("/bonuses", "welcome bonuses"),
+            ("/vip", "vip program"),
+            ("/faq", "common questions"),
+            ("/contact", "support desk"),
+        ],
+        start=201,
+    ):
+        approved_entries.append(
+            (
+                SimpleNamespace(
+                    id=idx,
+                    url=f"https://example.test{slug}",
+                    canonical_url=f"https://example.test{slug}",
+                    title=anchor.title(),
+                    content_type="homepage" if slug == "/" else "page",
+                ),
+                SimpleNamespace(
+                    focus_keyphrase=anchor,
+                    secondary_keywords_json=[],
+                    anchor_text_variations_json=[anchor],
+                ),
+                None,
+            )
+        )
+    service.keyword_approval_repo = SimpleNamespace(
+        list_approved_keyword_entries=lambda **_kw: (approved_entries, len(approved_entries))
+    )
+
+    # Case 1: Model emits 7 internal links (including a duplicate) -> trimmed to max 5 distinct
+    provider.response = {
+        "title": "Internal Link Cap Test",
+        "seo_title": "Internal Link Cap Test",
+        "meta_description": "Verify article generation trims internal links above 5.",
+        "body_html": (
+            "<h2>Overview</h2>"
+            '<p>Visit <a href="https://example.test/">example home</a>, '
+            '<a href="https://example.test/guides">beginner guides</a>, '
+            '<a href="https://example.test/slots">slot strategy</a>, and '
+            '<a href="https://example.test/bonuses">welcome bonuses</a>. '
+            + ("Helpful guidance for readers. " * 35)
+            + "</p>"
+            "<h2>More Resources</h2>"
+            '<p>Also read <a href="https://example.test/vip">vip program</a>, '
+            '<a href="https://example.test/faq">common questions</a>, '
+            '<a href="https://example.test/contact">support desk</a>, '
+            '<a href="https://example.test/">duplicate home</a>, and '
+            '<a href="https://external.org/ref">external study</a>. '
+            + ("Additional context for thorough coverage. " * 35)
+            + "</p>"
+        ),
+    }
+    done = service.execute_job(_enqueue(service).id)
+    assert done.status == "completed"
+    # Context supplied to LLM was capped at 5 approved links
+    prompt_ctx = json.loads(provider.last_kwargs["user_prompt"])
+    assert len(prompt_ctx["approved_internal_links"]) == 5
+
+    soup = BeautifulSoup(editorial_repo.article.body_html, "html.parser")
+    hrefs = [str(a["href"]) for a in soup.find_all("a", href=True)]
+    internal_hrefs = [h for h in hrefs if "example.test" in h]
+    assert len(internal_hrefs) == 5
+    assert len(set(internal_hrefs)) == 5
+    assert "https://external.org/ref" in hrefs
+    assert "common questions" in soup.get_text(" ")
+
+    # Case 2: Model emits 0 internal links -> post-processing ensures at least 3 distinct links
+    service2, _ai2, editorial_repo2, provider2 = _service()
+    service2.keyword_approval_repo = SimpleNamespace(
+        list_approved_keyword_entries=lambda **_kw: (approved_entries, len(approved_entries))
+    )
+    provider2.response = {
+        "title": "Internal Link Minimum Test",
+        "seo_title": "Internal Link Minimum Test",
+        "meta_description": "Verify article generation ensures at least 3 internal links.",
+        "body_html": (
+            "<h2>Getting Started</h2>"
+            "<p>Check example home and read beginner guides for clear slot strategy. "
+            + ("Thorough explanations help every reader follow along. " * 60)
+            + "</p>"
+        ),
+    }
+    done2 = service2.execute_job(_enqueue(service2).id)
+    assert done2.status == "completed"
+    soup2 = BeautifulSoup(editorial_repo2.article.body_html, "html.parser")
+    internal_hrefs2 = [
+        str(a["href"]) for a in soup2.find_all("a", href=True) if "example.test" in str(a["href"])
+    ]
+    assert 3 <= len(internal_hrefs2) <= 5
+    assert len(set(internal_hrefs2)) == len(internal_hrefs2)
+
+
+def test_article_regeneration_replaces_existing_draft_bypasses_cache_and_blocks_published() -> None:
+    service, ai_repo, editorial_repo, provider = _service()
+    editorial_repo.article.body_html = "<h2>Old Draft</h2><p>Original article text.</p>"
+    editorial_repo.article.body_markdown = "## Old Draft\n\nOriginal article text."
+    editorial_repo.article.seo_title = "Old SEO Title"
+    editorial_repo.article.meta_description = "Old meta description."
+    editorial_repo.article.status = "approved"
+    ai_repo.provider.response_caching_enabled = True
+
+    cache_reads = 0
+    cache_writes = 0
+
+    def _fail_cache_read(**_kwargs):
+        nonlocal cache_reads
+        cache_reads += 1
+        raise AssertionError("Regeneration must bypass AI response cache reads.")
+
+    def _fail_cache_write(**_kwargs):
+        nonlocal cache_writes
+        cache_writes += 1
+        raise AssertionError("Regeneration must not overwrite AI response cache.")
+
+    service.cache_service = SimpleNamespace(get_valid=_fail_cache_read, store=_fail_cache_write)
+
+    fresh_words = " ".join(["regenerated"] * 320)
+    provider.response = {
+        "title": "Regenerated Article Title",
+        "seo_title": "Fresh Regenerated SEO Title",
+        "meta_description": "Fresh regenerated meta description for review.",
+        "body_html": f"<h2>Fresh Angle</h2><p>{fresh_words}</p>",
+    }
+
+    queued = service.enqueue_article_generation(
+        7,
+        3,
+        provider_id=None,
+        user_id=11,
+        ip_address="127.0.0.1",
+        dispatch=False,
+        force_regenerate=True,
+    )
+    assert queued.force_regenerate is True
+    assert queued.trigger_type == "regenerate"
+
+    finished = service.execute_job(queued.id)
+    assert finished.status == "completed"
+    assert finished.force_regenerate is True
+    assert provider.calls == 1
+    assert cache_reads == 0
+    assert cache_writes == 0
+    assert "Fresh Angle" in editorial_repo.article.body_html
+    assert "Old Draft" not in editorial_repo.article.body_html
+    assert editorial_repo.article.seo_title == "Fresh Regenerated SEO Title"
+    assert editorial_repo.article.meta_description == (
+        "Fresh regenerated meta description for review."
+    )
+    assert editorial_repo.article.status == "draft"
+
+    # Concurrent edits during regeneration still abort and preserve live edits
+    queued2 = service.enqueue_article_generation(
+        7,
+        3,
+        provider_id=None,
+        user_id=11,
+        ip_address="127.0.0.1",
+        dispatch=False,
+        force_regenerate=True,
+    )
+
+    def _edit_mid_flight() -> None:
+        editorial_repo.article.body_html = "<h2>Admin Manual Edit</h2><p>Keep me.</p>"
+
+    provider.on_generate = _edit_mid_flight
+    aborted = service.execute_job(queued2.id)
+    assert aborted.status == "failed"
+    assert aborted.error_code == "ARTICLE_CHANGED"
+    assert "Admin Manual Edit" in editorial_repo.article.body_html
+
+    # Published and archived articles cannot be regenerated
+    for locked_status in ("published", "archived"):
+        editorial_repo.article.status = locked_status
+        with pytest.raises(ConflictError, match="Published or archived"):
+            service.enqueue_article_generation(
+                7,
+                3,
+                provider_id=None,
+                user_id=11,
+                ip_address="127.0.0.1",
+                dispatch=False,
+                force_regenerate=True,
+            )

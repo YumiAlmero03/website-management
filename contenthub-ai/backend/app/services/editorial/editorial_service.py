@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session
 
 from app.config import Settings
 from app.core.exceptions import ConflictError, NotFoundError, ValidationAppError
+from app.core.logging import get_logger
 from app.models.backlink_indexing import BacklinkRecord
 from app.models.base import utc_now_naive
 from app.models.editorial import (
@@ -83,6 +84,8 @@ if TYPE_CHECKING:
     from app.services.ai.generation_service import AiGenerationService
     from app.services.editorial.article_publishing_service import ArticlePublishingService
     from app.services.mediums import MediumService
+
+logger = get_logger("editorial.service")
 
 EDITORIAL_DEFAULT_SETTINGS: dict[str, Any] = {
     "primary_language": "en",
@@ -338,10 +341,39 @@ def validate_article_seo(
                 internal_links += 1
             else:
                 external_links += 1
-        add(
-            "internal_links",
-            "passed" if internal_links else "warning",
-            f"Found {internal_links} internal link(s); {external_links} external link(s).",
+        if 3 <= internal_links <= 5:
+            link_status = "passed"
+            link_message = (
+                f"Found {internal_links} internal link(s) (target: 3-5); "
+                f"{external_links} external link(s)."
+            )
+        elif internal_links > 5:
+            link_status = "warning"
+            link_message = (
+                f"Found {internal_links} internal link(s); keep internal links between 3 and 5 "
+                f"({external_links} external link(s))."
+            )
+        else:
+            link_status = "warning"
+            link_message = (
+                f"Found {internal_links} internal link(s); target 3 to 5 internal links "
+                f"({external_links} external link(s))."
+            )
+        add("internal_links", link_status, link_message)
+        logger.info(
+            "Evaluated article SEO internal links for %s: %s internal, %s external (%s)",
+            domain,
+            internal_links,
+            external_links,
+            link_status,
+            extra={
+                "structured_extra": {
+                    "domain": domain,
+                    "internal_links": internal_links,
+                    "external_links": external_links,
+                    "status": link_status,
+                }
+            },
         )
     else:
         add(
@@ -3988,7 +4020,9 @@ class EditorialService:
                         "reference_notes": "Verify the source facts and use your own words.",
                     }
                 )
-        if getattr(topic, "post_type", None) != "random_post" and getattr(topic, "target_url", None):
+        if getattr(topic, "post_type", None) != "random_post" and getattr(
+            topic, "target_url", None
+        ):
             target_url = str(topic.target_url).strip()
             existing_links = self.editorial_repo.list_links(article.id)
             if target_url and not any(
@@ -3996,7 +4030,9 @@ class EditorialService:
                 == target_url.rstrip("/").casefold()
                 for link in existing_links
             ):
-                anchors = (getattr(topic, "brief_json", None) or {}).get("approved_anchor_text") or []
+                anchors = (
+                    (getattr(topic, "brief_json", None) or {}).get("approved_anchor_text") or []
+                )
                 anchor_text = (
                     str(anchors[0]).strip()
                     if anchors and str(anchors[0]).strip()
@@ -4386,7 +4422,7 @@ class EditorialService:
             website_id=website_id,
             exclude_content_id=0,
             query_phrases=phrases,
-            limit=10,
+            limit=5,
         )
         existing_keywords, _total = self.keyword_repo.list_approved_keyword_entries(
             page=1,
@@ -4422,7 +4458,11 @@ class EditorialService:
             status_val: str = "suggested",
         ) -> None:
             norm_url = target_url.strip().rstrip("/").casefold()
-            if not norm_url or norm_url in seen_urls or (skip_self_url and norm_url == skip_self_url):
+            if (
+                not norm_url
+                or norm_url in seen_urls
+                or (skip_self_url and norm_url == skip_self_url)
+            ):
                 return
             seen_urls.add(norm_url)
             saved.append(
@@ -4466,6 +4506,8 @@ class EditorialService:
             )
 
         for item in candidates:
+            if len(saved) >= 5:
+                break
             target_url = str(item["url"])
             _append_link(
                 target_url=target_url,
@@ -4474,10 +4516,10 @@ class EditorialService:
                 focus_kw=str(item.get("focus_keyphrase") or ""),
             )
 
-        # If token-overlap candidates are sparse, backfill from approved website pages (homepage first).
+        # If token-overlap candidates are sparse, backfill from approved pages (homepage first).
         if len(saved) < 5:
             for content, kw, _ap in existing_keywords:
-                if len(saved) >= 8:
+                if len(saved) >= 5:
                     break
                 anchors = list(kw.anchor_text_variations_json or [])
                 anchor = (
@@ -4491,6 +4533,19 @@ class EditorialService:
                     content_id=content.id,
                     focus_kw=kw.focus_keyphrase or "",
                 )
+        logger.info(
+            "Recommended %s internal link(s) for article #%s on website #%s",
+            len(saved),
+            article_id,
+            website_id,
+            extra={
+                "structured_extra": {
+                    "website_id": website_id,
+                    "article_id": article_id,
+                    "recommended_links": len(saved),
+                }
+            },
+        )
         return saved
 
     def list_links(self, website_id: int, article_id: int) -> list[Any]:

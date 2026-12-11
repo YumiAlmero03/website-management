@@ -435,6 +435,7 @@ def generate_editorial_article(
         user_id=admin.user.id,
         ip_address=extract_client_ip(request),
         ending_section=payload.ending_section if payload else None,
+        force_regenerate=bool(payload.force_regenerate if payload else False),
     )
 
 

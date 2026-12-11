@@ -337,8 +337,8 @@ class ArticleResponse(BaseModel):
 
 
 class BlogLinkSelectionRequest(BaseModel):
-    page_ids: list[Annotated[int, Field(gt=0)]] = Field(min_length=2, max_length=2)
-    blog_ids: list[Annotated[int, Field(gt=0)]] = Field(min_length=2, max_length=2)
+    page_ids: list[Annotated[int, Field(gt=0)]] = Field(default_factory=list, max_length=4)
+    blog_ids: list[Annotated[int, Field(gt=0)]] = Field(default_factory=list, max_length=4)
 
 
 class BlogLinkCandidateResponse(BaseModel):

@@ -308,6 +308,7 @@ class BannedWordViolationResponse(BaseModel):
 class GenerateArticleRequest(BaseModel):
     provider_id: int | None = Field(default=None, ge=1)
     ending_section: BlogEndingSection | None = None
+    force_regenerate: bool = False
 
 
 class GenerateSocialDestinationsPreview(BaseModel):

@@ -7,7 +7,9 @@ import unicodedata
 from collections import defaultdict
 from typing import Any
 
-from rapidfuzz import fuzz, process
+from rapidfuzz import fuzz
+
+from app.repositories.keyword_approval_repo import normalize_keyphrase
 
 
 def normalize_keyword(value: str | None) -> str:
@@ -238,142 +240,81 @@ def detect_keyword_competition(
     entries: list[dict[str, Any]],
     metrics: list[Any],
     *,
-    similarity_threshold: int = 88,
     limit: int = 100,
 ) -> list[dict[str, Any]]:
-    terms: dict[str, dict[str, tuple[str, str]]] = defaultdict(dict)
+    """Find exact primary keyword matches across distinct approved page URLs."""
+    terms: dict[str, dict[str, str]] = defaultdict(dict)
     intents: dict[str, str] = {}
     titles: dict[str, str] = {}
     for entry in entries:
         url = str(entry.get("url") or entry.get("canonical_url") or "").strip()
-        if not url:
+        focus = str(entry.get("focus_keyphrase") or "").strip()
+        normalized = normalize_keyphrase(focus)
+        if not url or not normalized:
             continue
+        terms[normalized].setdefault(url, focus)
         titles[url] = str(entry.get("title") or "")
-        focus = str(entry.get("focus_keyphrase") or "")
         intents[url] = str(entry.get("search_intent") or classify_search_intent(focus))
-        for keyword, role in [
-            (focus, "primary"),
-            *((term, "secondary") for term in entry.get("secondary_keywords") or []),
-        ]:
-            text = str(keyword).strip()
-            normalized = normalize_keyword(text)
-            if normalized:
-                terms[normalized].setdefault(url, (text, role))
+
+    duplicates = {keyword: pages for keyword, pages in terms.items() if len(pages) > 1}
+    if not duplicates:
+        return []
 
     metric_pages: dict[str, dict[str, dict[str, int]]] = defaultdict(
         lambda: defaultdict(lambda: {"clicks": 0, "impressions": 0})
     )
-    observed_labels = {}
     for row in metrics:
         query = str(getattr(row, "query", None) or "").strip()
-        normalized = normalize_keyword(query)
+        normalized = normalize_keyphrase(query)
         page = str(getattr(row, "page_url", None) or "").strip()
         impressions = int(getattr(row, "impressions", 0) or 0)
-        if normalized and page and impressions > 0:
-            observed_labels.setdefault(normalized, query)
+        if impressions > 0 and page in duplicates.get(normalized, {}):
             metric_pages[normalized][page]["clicks"] += int(getattr(row, "clicks", 0) or 0)
             metric_pages[normalized][page]["impressions"] += impressions
 
-    def candidate(
-        keyword: str,
-        matched: dict[str, tuple[str, str]],
-        observations: dict[str, dict[str, int]],
-        similarity: int,
-        reason: str,
-    ) -> dict[str, Any]:
-        urls = sorted(matched.keys() | observations.keys())
+    candidates = []
+    for key, matched in duplicates.items():
+        urls = sorted(matched)
+        keyword = matched[urls[0]]
+        observations = metric_pages[key]
         observed = [
             {"query": keyword, "url": url, **observations[url]}
             for url in urls
             if url in observations
         ]
-
-        def rank(url: str) -> tuple[int, int, bool]:
-            metric = observations.get(url, {})
-            return (
-                metric.get("clicks", 0),
-                metric.get("impressions", 0),
-                matched.get(url, ("", ""))[1] == "primary",
-            )
-
-        ranked = sorted(urls, key=rank, reverse=True)
-        target = ranked[0] if rank(ranked[0]) > rank(ranked[1]) else None
-        return {
+        ranks = {url: (0, 0) for url in urls}
+        ranks.update({
+            url: (metric["clicks"], metric["impressions"]) for url, metric in observations.items()
+        })
+        ranked = sorted(urls, key=ranks.__getitem__, reverse=True)
+        target = ranked[0] if ranks[ranked[0]] > ranks[ranked[1]] else None
+        candidates.append({
             "keyword": keyword,
-            "similarity": similarity,
-            "search_intents": [intents.get(url, classify_search_intent(keyword)) for url in urls],
+            "similarity": 100,
+            "search_intents": [intents[url] for url in urls],
             "competing_urls": [
                 {
                     "url": url,
-                    "title": titles.get(url, ""),
-                    "matched_keyword": matched.get(url, ("", ""))[0],
-                    "mapping_role": matched.get(url, ("", ""))[1],
+                    "title": titles[url],
+                    "matched_keyword": matched[url],
+                    "mapping_role": "primary",
                 }
                 for url in urls
             ],
             "search_console_evidence": observed,
-            "mapping_evidence": reason,
+            "mapping_evidence": "Multiple approved pages share the same primary keyword.",
             "recommended_target_url": target,
             "recommendation": (
-                "Review the suggested target and whether the URLs serve distinct search intents."
+                "Review the suggested target and assign distinct primary keywords to related pages."
                 if target
-                else "Compare each page's intent and choose a preferred target if needed."
+                else "Review each page and choose a preferred target for the shared keyword."
             ),
             "status": "possible_competition",
-        }
-
-    candidates = []
-    exact_url_sets = set()
-    for key in terms.keys() | metric_pages.keys():
-        matched = terms.get(key, {})
-        observations = metric_pages.get(key, {})
-        # One editor mapping and one observation on a different URL do not establish overlap.
-        if len(matched) < 2 and len(observations) < 2:
-            continue
-        keyword = next(iter(matched.values()))[0] if matched else observed_labels[key]
-        reason = (
-            "Multiple URLs share the same normalized approved primary or secondary keyword."
-            if len(matched) > 1
-            else "Search Console observed this query on multiple URLs."
-        )
-        item = candidate(keyword, matched, observations, 100, reason)
-        candidates.append(item)
-        exact_url_sets.add(frozenset(matched))
-
-    # Compare unique primary phrases for close variants without multiplying each approved
-    # secondary phrase across every other URL. Secondary phrases are already checked exactly.
-    focus_terms = {
-        key: {url: match for url, match in values.items() if match[1] == "primary"}
-        for key, values in terms.items()
-    }
-    focus_keys = sorted(key for key, values in focus_terms.items() if values)
-    for index, left in enumerate(focus_keys):
-        for right, score, _ in process.extract_iter(
-            left,
-            focus_keys[index + 1 :],
-            scorer=fuzz.token_sort_ratio,
-            score_cutoff=similarity_threshold,
-        ):
-            matched = focus_terms[left] | focus_terms[right]
-            if len(matched) < 2 or frozenset(matched) in exact_url_sets:
-                continue
-            known_intents = {intent for url in matched if (intent := intents[url]) != "unknown"}
-            if len(known_intents) > 1:
-                continue
-            candidates.append(
-                candidate(
-                    next(iter(focus_terms[left].values()))[0],
-                    matched,
-                    {},
-                    round(score),
-                    "Approved primary keywords are similar and have compatible search intents.",
-                )
-            )
+        })
     return sorted(
         candidates,
         key=lambda item: (
             -len(item["search_console_evidence"]),
-            -item["similarity"],
             item["keyword"].casefold(),
         ),
     )[:limit]

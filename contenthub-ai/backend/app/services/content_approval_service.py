@@ -63,7 +63,7 @@ from app.services.ai.token_tracker import estimate_tokens_from_text, resolve_usa
 from app.services.content.keyword_suggester import (
     build_synced_anchor_texts,
     detect_cannibalization_warnings,
-    detect_secondary_cannibalization_warnings,
+    detect_secondary_keyword_overlaps,
     suggest_keywords_for_content,
 )
 from app.services.scanner.classifier import CONTENT_TYPES
@@ -165,13 +165,11 @@ class KeywordReuseService:
                 content_id=content.id,
                 focus_keyphrase=kw.focus_keyphrase,
                 sibling_records=sibling_pairs,
-                current_content_type=content.content_type,
             )
-            secondary_warnings = detect_secondary_cannibalization_warnings(
+            secondary_warnings = detect_secondary_keyword_overlaps(
                 content_id=content.id,
                 secondary_keywords=list(kw.secondary_keywords_json or []),
                 sibling_records=sibling_pairs,
-                current_content_type=content.content_type,
             )
             entries.append(
                 ApprovedKeywordMapEntryResponse(
@@ -578,7 +576,6 @@ class ContentApprovalService:
         kw: ContentKeyword,
         *,
         sibling_pairs: list[tuple[ContentKeyword, WebsiteContent]] | None = None,
-        current_content_type: str | None = None,
     ) -> ContentKeywordResponse:
         warnings: list[CannibalizationMatchResponse] = []
         secondary_warnings: list[SecondaryKeywordCannibalizationMatchResponse] = []
@@ -588,14 +585,12 @@ class ContentApprovalService:
                 content_id=kw.website_content_id,
                 focus_keyphrase=kw.focus_keyphrase,
                 sibling_records=sibling_pairs,
-                current_content_type=current_content_type,
             )
         if sibling_pairs is not None and secondary_list:
-            secondary_warnings = detect_secondary_cannibalization_warnings(
+            secondary_warnings = detect_secondary_keyword_overlaps(
                 content_id=kw.website_content_id,
                 secondary_keywords=secondary_list,
                 sibling_records=sibling_pairs,
-                current_content_type=current_content_type,
             )
         return ContentKeywordResponse(
             id=kw.id,
@@ -652,7 +647,6 @@ class ContentApprovalService:
             self._to_keyword_response(
                 kw,
                 sibling_pairs=sibling_pairs,
-                current_content_type=content.content_type,
             )
             if kw is not None
             else None
@@ -732,7 +726,6 @@ class ContentApprovalService:
                     content_id=c.id,
                     focus_keyphrase=kw.focus_keyphrase,
                     sibling_records=approved_pairs,
-                    current_content_type=c.content_type,
                 ):
                     flagged += 1
         return ContentApprovalStatsResponse(**counts, cannibalization_flagged=flagged)
@@ -1462,13 +1455,11 @@ class ContentApprovalService:
                 content_id=content.id,
                 focus_keyphrase=kw.focus_keyphrase,
                 sibling_records=sibling_cache[content.website_id],
-                current_content_type=content.content_type,
             )
-            secondary_warnings = detect_secondary_cannibalization_warnings(
+            secondary_warnings = detect_secondary_keyword_overlaps(
                 content_id=content.id,
                 secondary_keywords=list(kw.secondary_keywords_json or []),
                 sibling_records=sibling_cache[content.website_id],
-                current_content_type=content.content_type,
             )
             if warnings:
                 conflicts += 1
@@ -2073,13 +2064,11 @@ class ContentApprovalService:
             content_id=content.id,
             focus_keyphrase=focus,
             sibling_records=sibling_pairs,
-            current_content_type=content.content_type,
         )
-        secondary_warnings = detect_secondary_cannibalization_warnings(
+        secondary_warnings = detect_secondary_keyword_overlaps(
             content_id=content.id,
             secondary_keywords=secondary,
             sibling_records=sibling_pairs,
-            current_content_type=content.content_type,
         )
 
         return AiKeywordSuggestionPreviewResponse(

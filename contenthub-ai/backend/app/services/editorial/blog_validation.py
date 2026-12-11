@@ -6,15 +6,18 @@ from dataclasses import dataclass
 from html import unescape
 from typing import Any
 
+from app.core.logging import get_logger
 from app.services.editorial.blog_links import (
-    BLOG_TYPE,
-    PAGE_TYPES,
+    MAX_BLOG_INTERNAL_LINKS,
+    MIN_BLOG_INTERNAL_LINKS,
     BlogLink,
     descriptive_anchor,
     link_url_identity,
     valid_article_url,
 )
 from app.services.scanner.url_normalizer import is_same_site
+
+logger = get_logger("editorial.blog_validation")
 
 MARKDOWN_LINK = re.compile(
     r"(?<![!\\])\[(?P<anchor>(?:\\.|[^\[\]\\\n]|\[[^\[\]\n]*\])*)\]"
@@ -316,19 +319,28 @@ def _link_issues(
     unparsed = MARKDOWN_LINK.sub("", markdown)
     if re.search(r"\]\s*\(|\]\s*\[|<\s*a\b|https?://|^ {0,3}\[[^\]]+\]:", unparsed, re.I | re.M):
         issues.append("Write each link as [descriptive anchor text](absolute URL) in Markdown.")
-    if len(internal) != 5 or len(set(internal)) != 5:
+    if (
+        not (MIN_BLOG_INTERNAL_LINKS <= len(internal) <= MAX_BLOG_INTERNAL_LINKS)
+        or len(set(internal)) != len(internal)
+    ):
         issues.append(
-            f"Use exactly five distinct internal Markdown links. Found {len(internal)} "
-            f"links across {len(set(internal))} URLs."
+            f"Use {MIN_BLOG_INTERNAL_LINKS} to {MAX_BLOG_INTERNAL_LINKS} distinct internal "
+            f"Markdown links. Found {len(internal)} links across {len(set(internal))} URLs."
         )
-    counts = (
-        (kinds.count("homepage"), 1, "homepage link"),
-        (sum(kind in PAGE_TYPES for kind in kinds), 2, "regular or game page links"),
-        (kinds.count(BLOG_TYPE), 2, "existing blog post links"),
-    )
-    for count, required, label in counts:
-        if count != required:
-            issues.append(f"Expected {required} approved {label}. Found {count}.")
+    if (
+        MIN_BLOG_INTERNAL_LINKS <= len(approved) <= MAX_BLOG_INTERNAL_LINKS
+        and set(internal) != set(approved)
+    ):
+        missing = len(set(approved) - set(internal))
+        if missing:
+            issues.append(
+                f"Include all {len(approved)} selected approved internal links once each "
+                f"(missing {missing})."
+            )
+    if kinds.count("homepage") != 1:
+        issues.append(
+            f"Expected 1 approved homepage link. Found {kinds.count('homepage')}."
+        )
     intro_home = sum(
         link_url_identity(markdown_link_parts(match)[1]) in home_urls
         for match in MARKDOWN_LINK.finditer(intro)
@@ -337,4 +349,20 @@ def _link_issues(
         issues.append(
             f"Place exactly one approved homepage link in the introduction. Found {intro_home}."
         )
+    logger.info(
+        "Checked blog Markdown internal links for %s: %s internal (%s unique), %s issue(s)",
+        domain,
+        len(internal),
+        len(set(internal)),
+        len(issues),
+        extra={
+            "structured_extra": {
+                "domain": domain,
+                "internal_link_count": len(internal),
+                "unique_internal_link_count": len(set(internal)),
+                "approved_link_count": len(approved),
+                "issue_count": len(issues),
+            }
+        },
+    )
     return issues

@@ -127,3 +127,11 @@ export function hasArticleBody(article: { body_html: string, body_markdown: stri
   const html = article.body_html.trim()
   return !!article.body_markdown.trim() || (!!html && !/^(?:<p>\s*(?:<br\s*\/?>\s*)?<\/p>\s*)+$/i.test(html))
 }
+
+const REGENERABLE_ARTICLE_STATUSES = new Set(['draft', 'pending_review', 'needs_review', 'approved'])
+
+export function canRegenerateArticle(
+  article: { status: string, body_html: string, body_markdown: string } | null | undefined,
+): boolean {
+  return Boolean(article && hasArticleBody(article) && REGENERABLE_ARTICLE_STATUSES.has(article.status))
+}

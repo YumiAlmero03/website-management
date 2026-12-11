@@ -577,7 +577,6 @@ class SearchConsoleResearchService:
                     "url": content.url,
                     "title": content.title,
                     "focus_keyphrase": mapping.focus_keyphrase,
-                    "secondary_keywords": mapping.secondary_keywords_json or [],
                     "search_intent": classify_search_intent(mapping.focus_keyphrase),
                 }
             )
@@ -588,10 +587,7 @@ class SearchConsoleResearchService:
         return {
             "website_id": website_id,
             "items": items,
-            "notice": (
-                "These are possible topic/search-intent conflicts, not proof of harmful "
-                "cannibalization. No URLs, redirects, or canonicals are changed automatically."
-            ),
+            "notice": "Cannibalization flags show approved pages that share a primary keyword.",
         }
 
     def content_gaps(self, website_id: int) -> dict[str, Any]:

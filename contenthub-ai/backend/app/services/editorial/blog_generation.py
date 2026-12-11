@@ -11,6 +11,7 @@ from markdownify import markdownify
 from pydantic import ValidationError
 
 from app.core.exceptions import ConflictError, NotFoundError, ValidationAppError
+from app.core.logging import get_logger
 from app.models.base import utc_now_naive
 from app.models.editorial import is_blog_planner_topic
 from app.services.ai.banned_word_matching import BannedWordViolation
@@ -46,6 +47,8 @@ from app.services.editorial.blog_validation import (
 )
 from app.services.publishers.media import editorial_media_url
 from app.services.scanner.url_normalizer import is_same_site
+
+logger = get_logger("editorial.blog_generation")
 
 if TYPE_CHECKING:
     from app.models.ai_generation_job import AiGenerationJob
@@ -178,8 +181,10 @@ class BlogGenerationWorkflow:
                 raise ConflictError("Wait for the current generation job to finish.")
             page_ids, blog_ids = selection
             by_id = {candidate.content_id: candidate for candidate in candidates}
+            combined_ids = page_ids + blog_ids
             if (
-                len(set(page_ids + blog_ids)) != 4
+                not (2 <= len(combined_ids) <= 4)
+                or len(set(combined_ids)) != len(combined_ids)
                 or any(
                     item not in by_id or by_id[item].content_type not in {"page", "game_page"}
                     for item in page_ids
@@ -190,9 +195,10 @@ class BlogGenerationWorkflow:
                 )
             ):
                 raise ValidationAppError(
-                    "Select two distinct regular or game pages and two distinct blog posts."
+                    "Select 2 to 4 distinct pages or blog posts (3 to 5 internal links total "
+                    "including the homepage)."
                 )
-            manual_ids = page_ids + blog_ids
+            manual_ids = combined_ids
             previous_selection = state.get("manual_content_ids")
             state["manual_content_ids"] = manual_ids
             if self.service._article_has_body(article) and (
@@ -220,6 +226,20 @@ class BlogGenerationWorkflow:
                     {"blog_generation_json": state},
                     user_id=user_id,
                 )
+            logger.info(
+                "Saved manual blog link selection for article #%s (%s additional links)",
+                article_id,
+                len(manual_ids),
+                extra={
+                    "structured_extra": {
+                        "website_id": website_id,
+                        "article_id": article_id,
+                        "page_count": len(page_ids),
+                        "blog_count": len(blog_ids),
+                        "total_internal_links": len(manual_ids) + (1 if homepage else 0),
+                    }
+                },
+            )
         if manual_ids is None:
             manual_ids = [row["content_id"] for row in links if row.get("content_id")]
         allowed_types = {candidate.content_id: candidate.content_type for candidate in candidates}
@@ -279,8 +299,11 @@ class BlogGenerationWorkflow:
                 issues.append(f"Selected Content Library link #{content_id} is no longer eligible.")
             else:
                 selected.append(candidate.to_dict())
-        if len(selected) != 5:
-            issues.append("Select two eligible regular or game pages and two eligible blog posts.")
+        if not (3 <= len(selected) <= 5):
+            issues.append(
+                "Select 2 to 4 eligible pages or blog posts (3 to 5 internal links total "
+                "including the homepage)."
+            )
         issues.extend(
             validate_blog_article(
                 seo_title=article.seo_title,
@@ -295,7 +318,22 @@ class BlogGenerationWorkflow:
                 minimum_word_count=300,
             )
         )
-        return list(dict.fromkeys(issues))
+        deduped_issues = list(dict.fromkeys(issues))
+        logger.info(
+            "Validated saved blog article #%s: %s selected internal links, %s issue(s)",
+            article.id,
+            len(selected),
+            len(deduped_issues),
+            extra={
+                "structured_extra": {
+                    "website_id": site.id,
+                    "article_id": article.id,
+                    "selected_internal_links": len(selected),
+                    "issue_count": len(deduped_issues),
+                }
+            },
+        )
+        return deduped_issues
 
     def execute(
         self,
@@ -314,6 +352,22 @@ class BlogGenerationWorkflow:
             result_summary_json=dict(claimed.result_summary_json or {}),
         )
         payload = job.job_payload_json
+        logger.info(
+            "Executing Blog Planner %s job #%s for article #%s (website #%s)",
+            "regeneration" if payload.get("force_regenerate") else "generation",
+            job.id,
+            article.id,
+            site.id,
+            extra={
+                "structured_extra": {
+                    "job_id": job.id,
+                    "website_id": site.id,
+                    "article_id": article.id,
+                    "force_regenerate": bool(payload.get("force_regenerate")),
+                    "fix_with_ai": bool(payload.get("fix_with_ai")),
+                }
+            },
+        )
         if not self._matches(job, article, topic):
             return self._changed(job)
         state = dict(getattr(article, "blog_generation_json", None) or {})
@@ -864,6 +918,13 @@ class BlogGenerationWorkflow:
                 "approved",
                 "needs_review",
             }
+        elif payload.get("force_regenerate"):
+            eligible = article.status in {
+                "draft",
+                "pending_review",
+                "needs_review",
+                "approved",
+            } and topic.status in {"approved", "needs_review"}
         else:
             eligible = (
                 article.status == "draft"
@@ -985,14 +1046,38 @@ class BlogGenerationWorkflow:
                     body_markdown=current_article.body_markdown,
                     body_html=current_article.body_html,
                 )
+        regenerating = bool((job.job_payload_json or {}).get("force_regenerate"))
         self.editorial_repo.save_article(
             current_article,
             updates,
             user_id=job.created_by,
             commit=False,
             change_note=(
-                "Blog Planner needs review" if review_messages else "Blog Planner draft updated"
+                "Blog Planner needs review"
+                if review_messages
+                else (
+                    "Blog Planner draft regenerated"
+                    if regenerating
+                    else "Blog Planner draft updated"
+                )
             ),
+        )
+        logger.info(
+            "Finished Blog Planner %s job #%s for article #%s (%s review message(s))",
+            "regeneration" if regenerating else "generation",
+            job.id,
+            article.id,
+            len(review_messages),
+            extra={
+                "structured_extra": {
+                    "job_id": job.id,
+                    "website_id": article.website_id,
+                    "article_id": article.id,
+                    "force_regenerate": regenerating,
+                    "review_message_count": len(review_messages),
+                    "status": updates["status"],
+                }
+            },
         )
         brief = dict(current_topic.brief_json or {})
         had_preflight_issues = "blog_generation_issues" in brief

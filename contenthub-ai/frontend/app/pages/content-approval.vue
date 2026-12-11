@@ -36,7 +36,9 @@ import {
 import {
   buildGamePageKeywords,
   buildSyncedAnchors,
-  getSecondaryKeywordCannibalizationSummary,
+  getPrimaryKeywordDuplicates,
+  getSecondaryKeywordOverlapSummary,
+  getSecondaryKeywordOverlaps,
   resolveInitialKeywordSuggestion,
   shouldAutoSyncAnchorsForMapping,
 } from '~/utils/keywordSuggestions'
@@ -193,6 +195,26 @@ function resetRowInlineEdit(item: ContentApprovalItem) {
   }
 }
 
+const rowKeywordMatches = computed(() => new Map(items.value.map((item) => {
+  const draft = rowEdits.value[item.content_id]
+  const primaryDuplicates = getPrimaryKeywordDuplicates(
+    draft?.focus_keyphrase,
+    item.cannibalization_warnings,
+  )
+  const secondaryOverlaps = getSecondaryKeywordOverlaps(
+    parseSecondaryText(draft?.secondary_keywords_text ?? ''),
+    item.secondary_cannibalization_warnings,
+  )
+  return [item.content_id, {
+    hasPrimaryDuplicate: primaryDuplicates.length > 0,
+    hasSecondaryOverlap: secondaryOverlaps.length > 0,
+    secondaryTooltip: secondaryOverlaps.slice(0, 3).map((match) => {
+      const target = match.matched_field === 'focus' ? 'focus keyphrase' : 'secondary keyword'
+      return `${match.title} (${target} “${match.matched_keyword}”)`
+    }).join('; '),
+  }] as const
+})))
+
 // Keyword Map View State
 const mapEntries = ref<ApprovedKeywordMapEntry[]>([])
 const mapTotal = ref(0)
@@ -200,6 +222,19 @@ const mapConflicts = ref(0)
 const mapPage = ref(1)
 const mapApprovedOnly = ref(true)
 const mapLoading = ref(false)
+const mapEntriesWithKeywordMatches = computed(() => mapEntries.value.map((entry) => {
+  const primaryDuplicates = getPrimaryKeywordDuplicates(entry.focus_keyphrase, entry.cannibalization_warnings)
+  const secondaryKeywordPills = entry.secondary_keywords.map(keyword => ({
+    keyword,
+    ...getSecondaryKeywordOverlapSummary(keyword, entry.secondary_cannibalization_warnings),
+  }))
+  return {
+    ...entry,
+    hasPrimaryDuplicate: primaryDuplicates.length > 0,
+    hasSecondaryOverlap: secondaryKeywordPills.some(pill => pill.hasOverlap),
+    secondaryKeywordPills,
+  }
+}))
 
 // Review & Inline Keyword Editing Drawer/Modal State
 const reviewModalOpen = ref(false)
@@ -933,7 +968,7 @@ onMounted(async () => {
           Content Approval & SEO Keyword Map
         </h1>
         <p class="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-          Review newly discovered pages & blog posts, edit focus & secondary keywords inline while approving, and prevent duplicate keyphrase cannibalization.
+          Review newly discovered pages and blog posts, edit keywords, and find pages that use the same focus keyphrase.
         </p>
       </div>
       <div class="flex flex-wrap items-center gap-2">
@@ -1009,7 +1044,7 @@ onMounted(async () => {
         </p>
       </div>
       <div class="rounded-lg border border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-900">
-        <p class="text-[11px] text-slate-500">Cannibalization Flags</p>
+        <p class="text-[11px] text-slate-500">Primary Cannibalization Flags</p>
         <p class="mt-1 text-lg font-semibold text-amber-600 dark:text-amber-400">
           {{ viewMode === 'keyword_map' ? mapConflicts : stats.cannibalization_flagged }}
         </p>
@@ -1265,11 +1300,12 @@ onMounted(async () => {
                           Unsaved
                         </span>
                         <span
-                          v-if="item.cannibalization_warnings.length > 0"
+                          v-if="rowKeywordMatches.get(item.content_id)?.hasPrimaryDuplicate"
+                          title="Same focus keyphrase as another approved URL"
                           class="inline-flex items-center gap-0.5 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:bg-amber-900/50 dark:text-amber-300"
                         >
                           <AlertTriangle class="h-3 w-3" />
-                          {{ item.cannibalization_warnings.some(w => w.severity === 'high') ? 'Exact overlap' : 'Possible cannibalization' }}
+                          Primary cannibalization
                         </span>
                       </div>
                     </div>
@@ -1280,7 +1316,7 @@ onMounted(async () => {
                       aria-label="Focus keyphrase"
                       placeholder="Enter primary focus keyphrase..."
                       class="w-full resize-y rounded border border-teal-300 bg-white px-2.5 py-1.5 text-xs font-medium leading-snug text-slate-900 focus:border-teal-600 focus:outline-none dark:border-teal-800 dark:bg-slate-950 dark:text-slate-100"
-                      :class="item.cannibalization_warnings.length && rowEdits[item.content_id]!.focus_keyphrase.trim() === item.keyword_mapping?.focus_keyphrase?.trim() ? '!border-yellow-400 !bg-yellow-100 dark:!border-yellow-600 dark:!bg-yellow-950' : ''"
+                      :class="rowKeywordMatches.get(item.content_id)?.hasPrimaryDuplicate ? '!border-yellow-400 !bg-yellow-100 dark:!border-yellow-600 dark:!bg-yellow-950' : ''"
                     />
                   </div>
                   <div>
@@ -1292,12 +1328,12 @@ onMounted(async () => {
                         Secondary Keywords (comma or newline separated)
                       </label>
                       <span
-                        v-if="(item.secondary_cannibalization_warnings?.length || 0) > 0"
-                        :title="(item.secondary_cannibalization_warnings || []).slice(0, 3).map(w => `${w.secondary_keyword} → ${w.title} (${w.matched_field}: ${w.matched_keyword})`).join('; ')"
+                        v-if="rowKeywordMatches.get(item.content_id)?.hasSecondaryOverlap"
+                        :title="rowKeywordMatches.get(item.content_id)?.secondaryTooltip"
                         class="inline-flex items-center gap-0.5 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:bg-amber-900/50 dark:text-amber-300"
                       >
                         <AlertTriangle class="h-3 w-3" />
-                        {{ (item.secondary_cannibalization_warnings || []).some(w => w.severity === 'high') ? 'Secondary overlap' : 'Possible secondary cannibalization' }}
+                        Secondary overlap
                       </span>
                     </div>
                     <textarea
@@ -1497,14 +1533,14 @@ onMounted(async () => {
               <th class="px-3 py-2.5 font-medium">Focus Keyphrase</th>
               <th class="px-3 py-2.5 font-medium">Secondary Keywords</th>
               <th class="px-3 py-2.5 font-medium">Approved Anchors</th>
-              <th class="px-3 py-2.5 font-medium">Status & Cannibalization</th>
+              <th class="px-3 py-2.5 font-medium">Status & Keyword Matches</th>
               <th class="px-3 py-2.5 font-medium whitespace-nowrap">Exclude Backlink</th>
               <th class="px-3 py-2.5 font-medium text-right">Edit</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-slate-100 dark:divide-slate-800/80">
             <tr
-              v-for="entry in mapEntries"
+              v-for="entry in mapEntriesWithKeywordMatches"
               :key="entry.content_id"
               class="hover:bg-slate-50/70 dark:hover:bg-slate-800/40"
             >
@@ -1527,8 +1563,8 @@ onMounted(async () => {
               <td class="px-3 py-3 align-top">
                 <span
                   class="rounded px-2 py-0.5 text-xs font-semibold"
-                  :class="entry.cannibalization_warnings.length > 0 ? 'bg-yellow-100 text-yellow-900 dark:bg-yellow-900/60 dark:text-yellow-200' : 'bg-teal-50 text-teal-800 dark:bg-teal-950/60 dark:text-teal-200'"
-                  :title="entry.cannibalization_warnings.some(w => w.severity === 'high') ? 'Exact keyword overlap' : entry.cannibalization_warnings.length ? 'Possible cannibalization' : undefined"
+                  :class="entry.hasPrimaryDuplicate ? 'bg-yellow-100 text-yellow-900 dark:bg-yellow-900/60 dark:text-yellow-200' : 'bg-teal-50 text-teal-800 dark:bg-teal-950/60 dark:text-teal-200'"
+                  :title="entry.hasPrimaryDuplicate ? 'Same focus keyphrase as another approved URL' : undefined"
                 >
                   {{ entry.focus_keyphrase }}
                 </span>
@@ -1539,28 +1575,26 @@ onMounted(async () => {
               <td class="max-w-xs px-3 py-3 align-top">
                 <div class="flex flex-wrap gap-1">
                   <span
-                    v-for="sk in entry.secondary_keywords"
-                    :key="sk"
-                    :title="getSecondaryKeywordCannibalizationSummary(sk, entry.secondary_cannibalization_warnings).tooltip || undefined"
+                    v-for="pill in entry.secondaryKeywordPills"
+                    :key="pill.keyword"
+                    :title="pill.tooltip || undefined"
                     class="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px]"
                     :class="
-                      getSecondaryKeywordCannibalizationSummary(sk, entry.secondary_cannibalization_warnings).hasConflict
-                        ? getSecondaryKeywordCannibalizationSummary(sk, entry.secondary_cannibalization_warnings).severity === 'high'
-                          ? 'border border-amber-400 bg-amber-100 text-amber-950 dark:border-amber-600 dark:bg-amber-950/70 dark:text-amber-200'
-                          : 'border border-yellow-400 bg-yellow-100 text-yellow-950 dark:border-yellow-600 dark:bg-yellow-950/60 dark:text-yellow-200'
+                      pill.hasOverlap
+                        ? 'border border-amber-400 bg-amber-100 text-amber-950 dark:border-amber-600 dark:bg-amber-950/70 dark:text-amber-200'
                         : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
                     "
                   >
                     <AlertTriangle
-                      v-if="getSecondaryKeywordCannibalizationSummary(sk, entry.secondary_cannibalization_warnings).hasConflict"
+                      v-if="pill.hasOverlap"
                       class="h-2.5 w-2.5 shrink-0 text-amber-600 dark:text-amber-400"
                     />
-                    <span>{{ sk }}</span>
+                    <span>{{ pill.keyword }}</span>
                     <span
-                      v-if="getSecondaryKeywordCannibalizationSummary(sk, entry.secondary_cannibalization_warnings).hasConflict"
+                      v-if="pill.hasOverlap"
                       class="rounded bg-amber-200/90 px-1 py-0.5 text-[8px] font-semibold uppercase leading-none text-amber-950 dark:bg-amber-900 dark:text-amber-100"
                     >
-                      {{ getSecondaryKeywordCannibalizationSummary(sk, entry.secondary_cannibalization_warnings).tagLabel }}
+                      Secondary overlap
                     </span>
                   </span>
                 </div>
@@ -1585,18 +1619,18 @@ onMounted(async () => {
                   {{ getApprovalStatusMeta(entry.approval_status).label }}
                 </UBadge>
                 <div
-                  v-if="entry.cannibalization_warnings.length > 0"
+                  v-if="entry.hasPrimaryDuplicate"
                   class="mt-1 flex items-center gap-1 text-[11px] text-amber-600 dark:text-amber-400"
                 >
                   <AlertTriangle class="h-3.5 w-3.5 shrink-0" />
-                  <span>{{ entry.cannibalization_warnings.some(w => w.severity === 'high') ? 'Exact overlap' : 'Possible cannibalization' }}</span>
+                  <span>Primary cannibalization</span>
                 </div>
                 <div
-                  v-if="(entry.secondary_cannibalization_warnings?.length || 0) > 0"
+                  v-if="entry.hasSecondaryOverlap"
                   class="mt-1 flex items-center gap-1 text-[11px] text-amber-600 dark:text-amber-400"
                 >
                   <AlertTriangle class="h-3.5 w-3.5 shrink-0" />
-                  <span>{{ (entry.secondary_cannibalization_warnings || []).some(w => w.severity === 'high') ? 'Secondary overlap' : 'Possible secondary cannibalization' }}</span>
+                  <span>Secondary overlap</span>
                 </div>
               </td>
               <td class="px-3 py-3 align-top">

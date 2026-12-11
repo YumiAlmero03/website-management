@@ -1,4 +1,5 @@
 import type {
+  CannibalizationMatch,
   ContentKeywordMapping,
   SecondaryKeywordCannibalizationMatch,
 } from '~/types/api'
@@ -606,64 +607,52 @@ export function resolveInitialKeywordSuggestion(options: {
   }
 }
 
-export interface SecondaryKeywordCannibalizationSummary {
-  hasConflict: boolean
-  severity: 'high' | 'medium' | null
-  tagLabel: string
-  tooltip: string
-  matches: SecondaryKeywordCannibalizationMatch[]
-}
-
 export function normalizeKeywordKey(value: string | null | undefined): string {
   if (!value) {
     return ''
   }
-  return value.replace(/\s+/g, ' ').trim().toLowerCase().slice(0, 255)
+  return value.replace(/\s+/g, ' ').trim().toLowerCase()
 }
 
-export function getSecondaryKeywordCannibalization(
-  keyword: string,
-  warnings: SecondaryKeywordCannibalizationMatch[] | null | undefined,
-): SecondaryKeywordCannibalizationMatch[] {
+export function getPrimaryKeywordDuplicates(
+  keyword: string | null | undefined,
+  warnings: readonly CannibalizationMatch[] | null | undefined,
+): CannibalizationMatch[] {
   const norm = normalizeKeywordKey(keyword)
-  if (!norm || !warnings?.length) {
-    return []
-  }
-  return warnings.filter(
-    (match) => normalizeKeywordKey(match.secondary_keyword) === norm,
-  )
+  if (!norm) return []
+  return (warnings ?? []).filter(match => normalizeKeywordKey(match.focus_keyphrase) === norm)
 }
 
-export function getSecondaryKeywordCannibalizationSummary(
+export function getSecondaryKeywordOverlaps(
+  keywords: readonly string[],
+  warnings: readonly SecondaryKeywordCannibalizationMatch[] | null | undefined,
+): SecondaryKeywordCannibalizationMatch[] {
+  const keys = new Set(keywords.map(normalizeKeywordKey))
+  return (warnings ?? []).filter((match) => {
+    const key = normalizeKeywordKey(match.secondary_keyword)
+    return key && keys.has(key) && normalizeKeywordKey(match.matched_keyword) === key
+  })
+}
+
+export function getSecondaryKeywordOverlapSummary(
   keyword: string,
-  warnings: SecondaryKeywordCannibalizationMatch[] | null | undefined,
-): SecondaryKeywordCannibalizationSummary {
-  const matches = getSecondaryKeywordCannibalization(keyword, warnings)
+  warnings: readonly SecondaryKeywordCannibalizationMatch[] | null | undefined,
+) {
+  const matches = getSecondaryKeywordOverlaps([keyword], warnings)
   if (!matches.length) {
-    return {
-      hasConflict: false,
-      severity: null,
-      tagLabel: '',
-      tooltip: '',
-      matches: [],
-    }
+    return { hasOverlap: false, tooltip: '', matches }
   }
-  const hasHigh = matches.some((match) => match.severity === 'high')
-  const severity: 'high' | 'medium' = hasHigh ? 'high' : 'medium'
-  const tagLabel = hasHigh ? 'Cannibalization' : 'Possible cannibalization'
   const details = matches
     .slice(0, 3)
     .map((match) => {
-      const targetKind = match.matched_field === 'focus' ? 'focus' : 'secondary'
-      return `${match.title} (${targetKind}: "${match.matched_keyword}", ${match.similarity_score}%)`
+      const targetKind = match.matched_field === 'focus' ? 'focus keyphrase' : 'secondary keyword'
+      return `${match.title} (${targetKind} “${match.matched_keyword}”)`
     })
     .join('; ')
   const extra = matches.length > 3 ? ` +${matches.length - 3} more` : ''
   return {
-    hasConflict: true,
-    severity,
-    tagLabel,
-    tooltip: `${tagLabel}: overlaps with ${details}${extra}`,
+    hasOverlap: true,
+    tooltip: `Secondary overlap with ${details}${extra}`,
     matches,
   }
 }

@@ -200,7 +200,7 @@ def test_invalid_blog_draft_is_saved_without_automatic_repair(strict_blog) -> No
     assert repo.article.status == "needs_review"
     assert repo.article.body_markdown == provider.response["body_markdown"].strip()
     issues = repo.article.blog_generation_json["issues"]
-    assert "Expected 2 approved existing blog post links. Found 1." in issues
+    assert "Include all 5 selected approved internal links once each (missing 1)." in issues
     assert finished.result_summary["validation_issues"] == issues
     with pytest.raises(ConflictError, match="Fix with AI"):
         service.retry_job(queued.id, user_id=11, ip_address="127.0.0.1", dispatch=False)
@@ -371,3 +371,41 @@ def test_blog_checks_banned_primary_keyword_before_links_or_research(strict_blog
     select_links.assert_not_called()
     prepare_research.assert_not_called()
     provider.generate_structured.assert_not_called()
+
+
+def test_blog_planner_regeneration_replaces_existing_draft_and_resets_to_draft(strict_blog) -> None:
+    service, _ai_repo, repo, provider, *_ = strict_blog
+    first = service.execute_job(_enqueue(service).id)
+    assert first.status == "completed"
+    assert provider.calls == 1
+
+    repo.article.status = "approved"
+    provider.response["meta_description"] = (
+        "Freshly regenerated guide metadata for editorial review."
+    )
+    provider.response["body_markdown"] = MARKDOWN.replace(
+        "a quiet moment", "a fresh perspective"
+    )
+
+    queued = service.enqueue_article_generation(
+        7,
+        3,
+        provider_id=None,
+        user_id=11,
+        ip_address="127.0.0.1",
+        dispatch=False,
+        ending_section="conclusion",
+        force_regenerate=True,
+    )
+    assert queued.force_regenerate is True
+    assert queued.trigger_type == "regenerate"
+
+    regenerated = service.execute_job(queued.id)
+    assert regenerated.status == "completed"
+    assert regenerated.force_regenerate is True
+    assert provider.calls == 2
+    assert repo.article.status == "draft"
+    assert "a fresh perspective" in repo.article.body_html
+    assert repo.article.meta_description == (
+        "Freshly regenerated guide metadata for editorial review."
+    )

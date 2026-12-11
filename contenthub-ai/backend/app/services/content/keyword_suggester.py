@@ -643,67 +643,25 @@ def suggest_keywords_for_content(
     )
 
 
-_GAME_GENERIC_TERMS: frozenset[str] = frozenset(
-    {"slot", "slots", "game", "games", "online", "play"}
-)
-
-
-def _evaluate_keyphrase_overlap(
-    norm: str,
-    sib_norm: str,
-    *,
-    both_games: bool,
-) -> tuple[Literal["high", "medium"], float] | None:
-    if sib_norm == norm:
-        return "high", 100.0
-    if both_games:
-        game_tokens = set(norm.split()) - _GAME_GENERIC_TERMS
-        sibling_game_tokens = set(sib_norm.split()) - _GAME_GENERIC_TERMS
-        shared = game_tokens & sibling_game_tokens
-        # Shared generic words or a single name fragment do not identify the same game.
-        if not (game_tokens == sibling_game_tokens and game_tokens) and len(shared) < 2:
-            return None
-        score = float(fuzz.ratio(norm, sib_norm))
-    else:
-        score = float(fuzz.token_set_ratio(norm, sib_norm))
-    if (score >= 82.0 or both_games) and (len(norm.split()) >= 2 or len(sib_norm.split()) >= 2):
-        return "medium", round(score, 1)
-    return None
-
-
 def detect_cannibalization_warnings(
     *,
     content_id: int,
     focus_keyphrase: str,
     sibling_records: list[tuple[ContentKeyword, WebsiteContent]],
-    current_content_type: str | None = None,
 ) -> list[CannibalizationMatchResponse]:
-    """Detect non-blocking focus keyphrase overlap against approved URLs of the same website."""
+    """Find other approved URLs on the website targeting the same primary keyword."""
     norm = normalize_keyphrase(focus_keyphrase)
     if not norm or len(norm) < 2:
         return []
 
-    resolved_content_type = current_content_type or next(
-        (content.content_type for _, content in sibling_records if content.id == content_id),
-        None,
-    )
     warnings: list[CannibalizationMatchResponse] = []
     for sib_kw, sib_content in sibling_records:
         if sib_content.id == content_id or sib_content.is_excluded:
             continue
         if sib_kw.approval_status != "approved":
             continue
-        sib_norm = normalize_keyphrase(sib_kw.focus_keyphrase)
-        if not sib_norm:
+        if normalize_keyphrase(sib_kw.focus_keyphrase) != norm:
             continue
-
-        both_games = bool(
-            resolved_content_type == "game_page" and sib_content.content_type == "game_page"
-        )
-        overlap = _evaluate_keyphrase_overlap(norm, sib_norm, both_games=both_games)
-        if overlap is None:
-            continue
-        severity, score = overlap
         warnings.append(
             CannibalizationMatchResponse(
                 content_id=sib_content.id,
@@ -712,132 +670,62 @@ def detect_cannibalization_warnings(
                 content_type=sib_content.content_type,
                 focus_keyphrase=sib_kw.focus_keyphrase,
                 approval_status=sib_kw.approval_status,
-                similarity_score=score,
-                severity=severity,
-                reason=(
-                    "Exact focus keyphrase match on another URL in this website."
-                    if severity == "high"
-                    else "Possible cannibalization: another URL uses a related focus keyphrase."
-                ),
+                similarity_score=100.0,
+                severity="high",
+                reason="Another approved page uses the same primary keyword.",
             )
         )
 
-    warnings.sort(key=lambda w: (-w.similarity_score, w.content_id))
+    warnings.sort(key=lambda w: w.content_id)
     return warnings[:10]
 
 
-def detect_secondary_cannibalization_warnings(
+def detect_secondary_keyword_overlaps(
     *,
     content_id: int,
     secondary_keywords: list[str],
     sibling_records: list[tuple[ContentKeyword, WebsiteContent]],
-    current_content_type: str | None = None,
 ) -> list[SecondaryKeywordCannibalizationMatchResponse]:
-    """Detect secondary keyword cannibalization against approved URLs of the same website."""
-    candidates: list[tuple[str, str]] = []
-    seen_norms: set[str] = set()
-    for raw_kw in secondary_keywords or []:
+    """Find exact secondary keyword reuse for the informational overlap display."""
+    candidates: dict[str, str] = {}
+    for raw_kw in secondary_keywords:
         text = str(raw_kw or "").strip()
         norm = normalize_keyphrase(text)
-        if not norm or len(norm) < 2 or norm in seen_norms:
-            continue
-        seen_norms.add(norm)
-        candidates.append((text, norm))
+        if len(norm) >= 2:
+            candidates.setdefault(norm, text)
     if not candidates:
         return []
 
-    resolved_content_type = current_content_type or next(
-        (content.content_type for _, content in sibling_records if content.id == content_id),
-        None,
-    )
-    eligible_siblings: list[
-        tuple[ContentKeyword, WebsiteContent, str, list[tuple[str, str]], bool]
-    ] = []
+    matches: dict[str, list[SecondaryKeywordCannibalizationMatchResponse]] = {
+        norm: [] for norm in candidates
+    }
     for sib_kw, sib_content in sibling_records:
         if sib_content.id == content_id or sib_content.is_excluded:
             continue
         if sib_kw.approval_status != "approved":
             continue
         sib_focus_norm = normalize_keyphrase(sib_kw.focus_keyphrase or "")
-        sib_secs: list[tuple[str, str]] = []
-        seen_sib_secs: set[str] = set()
+        sib_secs: dict[str, str] = {}
         for raw_sec in sib_kw.secondary_keywords_json or []:
             sec_text = str(raw_sec or "").strip()
             sec_norm = normalize_keyphrase(sec_text)
-            if not sec_norm or len(sec_norm) < 2 or sec_norm in seen_sib_secs:
-                continue
-            seen_sib_secs.add(sec_norm)
-            sib_secs.append((sec_text, sec_norm))
-        if not sib_focus_norm and not sib_secs:
-            continue
-        both_games = bool(
-            resolved_content_type == "game_page" and sib_content.content_type == "game_page"
-        )
-        eligible_siblings.append((sib_kw, sib_content, sib_focus_norm, sib_secs, both_games))
-
-    if not eligible_siblings:
-        return []
-
-    all_warnings: list[SecondaryKeywordCannibalizationMatchResponse] = []
-    for raw_kw, norm in candidates:
-        per_kw_matches: list[SecondaryKeywordCannibalizationMatchResponse] = []
-        for sib_kw, sib_content, sib_focus_norm, sib_secs, both_games in eligible_siblings:
-            best_match: tuple[
-                int, int, float, Literal["high", "medium"], Literal["focus", "secondary"], str
-            ] | None = None
-
-            if sib_focus_norm:
-                focus_overlap = _evaluate_keyphrase_overlap(
-                    norm, sib_focus_norm, both_games=both_games
-                )
-                if focus_overlap is not None:
-                    sev, score = focus_overlap
-                    rank = (1 if sev == "high" else 0, 1, score)
-                    best_match = (
-                        rank[0],
-                        rank[1],
-                        rank[2],
-                        sev,
-                        "focus",
-                        sib_kw.focus_keyphrase,
-                    )
-
-            for sib_sec_text, sib_sec_norm in sib_secs:
-                sec_overlap = _evaluate_keyphrase_overlap(
-                    norm, sib_sec_norm, both_games=both_games
-                )
-                if sec_overlap is None:
-                    continue
-                sev, score = sec_overlap
-                rank = (1 if sev == "high" else 0, 0, score)
-                if best_match is None or rank > (best_match[0], best_match[1], best_match[2]):
-                    best_match = (
-                        rank[0],
-                        rank[1],
-                        rank[2],
-                        sev,
-                        "secondary",
-                        sib_sec_text,
-                    )
-
-            if best_match is None:
-                continue
-            _, _, score, severity, matched_field, matched_keyword = best_match
-            if matched_field == "focus":
-                reason = (
-                    "Exact overlap with another URL's focus keyphrase."
-                    if severity == "high"
-                    else "Possible cannibalization: related to another URL's focus keyphrase."
-                )
+            if sec_norm in candidates:
+                sib_secs.setdefault(sec_norm, sec_text)
+        for norm, text in candidates.items():
+            matched_field: Literal["focus", "secondary"]
+            if norm == sib_focus_norm:
+                matched_field = "focus"
+                matched_keyword = sib_kw.focus_keyphrase
+                reason = "This secondary keyword matches another page's primary keyword."
+            elif norm in sib_secs:
+                matched_field = "secondary"
+                matched_keyword = sib_secs[norm]
+                reason = "Another page uses the same secondary keyword."
             else:
-                reason = (
-                    "Exact overlap with another URL's secondary keyword."
-                    if severity == "high"
-                    else "Possible cannibalization: related to another URL's secondary keyword."
-                )
-            per_kw_matches.append(
+                continue
+            matches[norm].append(
                 SecondaryKeywordCannibalizationMatchResponse(
-                    secondary_keyword=raw_kw,
+                    secondary_keyword=text,
                     matched_keyword=matched_keyword,
                     matched_field=matched_field,
                     content_id=sib_content.id,
@@ -846,20 +734,15 @@ def detect_secondary_cannibalization_warnings(
                     content_type=sib_content.content_type,
                     focus_keyphrase=sib_kw.focus_keyphrase,
                     approval_status=sib_kw.approval_status,
-                    similarity_score=score,
-                    severity=severity,
+                    similarity_score=100.0,
+                    severity="high",
                     reason=reason,
                 )
             )
 
-        per_kw_matches.sort(
-            key=lambda w: (
-                0 if w.severity == "high" else 1,
-                0 if w.matched_field == "focus" else 1,
-                -w.similarity_score,
-                w.content_id,
-            )
-        )
+    all_warnings: list[SecondaryKeywordCannibalizationMatchResponse] = []
+    for per_kw_matches in matches.values():
+        per_kw_matches.sort(key=lambda w: (w.matched_field != "focus", w.content_id))
         all_warnings.extend(per_kw_matches[:5])
 
     return all_warnings

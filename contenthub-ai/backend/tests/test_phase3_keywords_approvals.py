@@ -29,7 +29,7 @@ from app.models.website_content import WebsiteContent
 from app.services.ai.generation_service import AiGenerationService
 from app.services.content.keyword_suggester import (
     detect_cannibalization_warnings,
-    detect_secondary_cannibalization_warnings,
+    detect_secondary_keyword_overlaps,
     suggest_keywords_for_content,
 )
 from app.services.content_approval_service import ContentApprovalService
@@ -40,7 +40,7 @@ from app.services.settings_service import SettingsService
 from tests.conftest import public_dns_resolver
 
 
-def test_game_keyword_overlap_distinguishes_related_titles() -> None:
+def test_game_cannibalization_requires_the_same_primary_keyword() -> None:
     phrases = [
         "Golden Lamps slots", "Golden Cryptex slots", "Gold Star slots",
         "Golden Cryptex Megawin slots",
@@ -55,20 +55,16 @@ def test_game_keyword_overlap_distinguishes_related_titles() -> None:
         )
         for i, phrase in enumerate(phrases, 1)
     ]
-    for index in (0, 2):
+    for index, phrase in enumerate(phrases, 1):
         assert detect_cannibalization_warnings(
-            content_id=index + 1, focus_keyphrase=phrases[index], sibling_records=pairs
+            content_id=index, focus_keyphrase=phrase, sibling_records=pairs
         ) == []
-    for index, other in ((1, 4), (3, 2)):
-        warnings = detect_cannibalization_warnings(
-            content_id=index + 1, focus_keyphrase=phrases[index], sibling_records=pairs
-        )
-        assert [(w.content_id, w.severity) for w in warnings] == [(other, "medium")]
-        assert "Possible cannibalization" in warnings[0].reason
 
     pairs.append((
         ContentKeyword(
-            website_content_id=5, focus_keyphrase=phrases[1], approval_status="approved"
+            website_content_id=5,
+            focus_keyphrase="  GOLDEN  CRYPTEX Slots ",
+            approval_status="approved",
         ),
         WebsiteContent(id=5, content_type="game_page", title="Duplicate",
                        canonical_url="https://example.com/game/5", is_excluded=False),
@@ -76,10 +72,39 @@ def test_game_keyword_overlap_distinguishes_related_titles() -> None:
     warnings = detect_cannibalization_warnings(
         content_id=2, focus_keyphrase=phrases[1], sibling_records=pairs
     )
-    assert any(w.content_id == 5 and w.severity == "high" for w in warnings)
+    assert [(w.content_id, w.severity, w.similarity_score) for w in warnings] == [(5, "high", 100)]
 
 
-def test_secondary_keyword_cannibalization_detects_focus_and_secondary_overlaps() -> None:
+def test_sg77_sports_and_slot_keywords_only_flag_the_duplicate_slot_phrase() -> None:
+    phrases = [
+        "sports betting games at SG77 online casino",
+        "online slot games",
+        "casino slot games",
+        "Casino Slot  Games",
+    ]
+    pairs = [
+        (
+            ContentKeyword(
+                website_content_id=i, focus_keyphrase=phrase, approval_status="approved"
+            ),
+            WebsiteContent(
+                id=i, content_type="page", title=phrase,
+                canonical_url=f"https://sg77.ph/page/{i}", is_excluded=False,
+            ),
+        )
+        for i, phrase in enumerate(phrases, 1)
+    ]
+    for i in (1, 2):
+        assert detect_cannibalization_warnings(
+            content_id=i, focus_keyphrase=phrases[i - 1], sibling_records=pairs,
+        ) == []
+    warnings = detect_cannibalization_warnings(
+        content_id=3, focus_keyphrase=phrases[2], sibling_records=pairs,
+    )
+    assert [warning.content_id for warning in warnings] == [4]
+
+
+def test_secondary_keyword_overlap_requires_an_exact_match() -> None:
     pairs = [
         (
             ContentKeyword(
@@ -202,7 +227,7 @@ def test_secondary_keyword_cannibalization_detects_focus_and_secondary_overlaps(
     )
     assert focus_warnings == []
 
-    warnings = detect_secondary_cannibalization_warnings(
+    warnings = detect_secondary_keyword_overlaps(
         content_id=1,
         secondary_keywords=[
             "Live Casino Guide",
@@ -227,11 +252,7 @@ def test_secondary_keyword_cannibalization_detects_focus_and_secondary_overlaps(
     assert by_kw["slot bonus tips"].matched_field == "secondary"
     assert by_kw["slot bonus tips"].matched_keyword == "Slot Bonus Tips"
 
-    assert "free spins promo" in by_kw
-    assert by_kw["free spins promo"].content_id == 3
-    assert by_kw["free spins promo"].severity == "medium"
-    assert by_kw["free spins promo"].matched_field == "secondary"
-
+    assert "free spins promo" not in by_kw
     assert "pending overlap phrase" not in by_kw
     assert "completely unique term" not in by_kw
 

@@ -12,6 +12,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from html import escape
 from typing import Any
+from urllib.parse import urlparse
 
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -92,6 +93,8 @@ from app.services.settings_service import SettingsService
 from app.services.social_image_generation_service import SocialImageGenerationService
 
 logger = get_logger("ai.generation")
+MIN_ARTICLE_INTERNAL_LINKS = 3
+MAX_ARTICLE_INTERNAL_LINKS = 5
 
 AiJobDispatcher = Callable[[int], None]
 
@@ -571,6 +574,33 @@ class AiGenerationService:
             f'<a href="{escape(clean_url, quote=True)}">{escape(clean_label)}</a>.</p>'
         )
 
+    @staticmethod
+    def _is_internal_article_href(
+        href: str,
+        *,
+        website_domain: str | None,
+        approved_urls: set[str],
+    ) -> bool:
+        clean = href.strip()
+        if not clean or clean.startswith("#"):
+            return False
+        norm = clean.rstrip("/").casefold()
+        if norm in approved_urls:
+            return True
+        if not website_domain:
+            return False
+        parsed = urlparse(clean)
+        if not parsed.scheme and clean.startswith("/"):
+            return True
+        host = (parsed.hostname or "").lower().removeprefix("www.")
+        site_host = (
+            urlparse(
+                website_domain if "://" in website_domain else f"https://{website_domain}"
+            ).hostname
+            or ""
+        ).lower().removeprefix("www.")
+        return bool(host and site_host and (host == site_host or host.endswith(f".{site_host}")))
+
     @classmethod
     def _ensure_backlink_anchor(
         cls,
@@ -578,6 +608,7 @@ class AiGenerationService:
         topic: Any,
         *,
         internal_links: list[dict[str, str]] | None = None,
+        website_domain: str | None = None,
     ) -> str:
         post_type = getattr(topic, "post_type", None)
         if post_type == "random_post":
@@ -592,29 +623,83 @@ class AiGenerationService:
             )
             return cls._link_anchor_in_html(body_html, target_url, label)
 
-        # For non-random editorial articles with approved internal links, ensure at least one
-        # approved internal link appears in the generated HTML.
+        # For non-random editorial articles with approved internal links, enforce 3 to 5
+        # distinct internal links (trimmed cleanly if >5, filled up to min(3, available) if <3).
         if internal_links:
             from bs4 import BeautifulSoup
 
+            unique_approved: list[dict[str, str]] = []
+            approved_urls: set[str] = set()
+            for item in internal_links:
+                raw_url = str(item.get("url") or "").strip()
+                norm_url = raw_url.rstrip("/").casefold()
+                if not norm_url or norm_url in approved_urls:
+                    continue
+                approved_urls.add(norm_url)
+                unique_approved.append(
+                    {
+                        "url": raw_url,
+                        "anchor": str(item.get("anchor") or raw_url).strip() or raw_url,
+                    }
+                )
+                if len(unique_approved) >= MAX_ARTICLE_INTERNAL_LINKS:
+                    break
+
             soup = BeautifulSoup(body_html or "", "html.parser")
-            existing_hrefs = {
-                str(a.get("href") or "").strip().rstrip("/").casefold()
-                for a in soup.find_all("a", href=True)
-            }
-            approved_urls = {
-                str(item.get("url") or "").strip().rstrip("/").casefold()
-                for item in internal_links
-                if item.get("url")
-            }
-            if approved_urls and not (existing_hrefs & approved_urls):
-                first = next((item for item in internal_links if item.get("url")), None)
-                if first is not None:
-                    return cls._link_anchor_in_html(
-                        body_html,
-                        str(first["url"]),
-                        str(first.get("anchor") or first["url"]),
+            seen_internal: set[str] = set()
+            trimmed = 0
+            for anchor in list(soup.find_all("a", href=True)):
+                href = str(anchor.get("href") or "").strip()
+                if not cls._is_internal_article_href(
+                    href,
+                    website_domain=website_domain,
+                    approved_urls=approved_urls,
+                ):
+                    continue
+                norm_href = href.rstrip("/").casefold()
+                if (
+                    norm_href in seen_internal
+                    or len(seen_internal) >= MAX_ARTICLE_INTERNAL_LINKS
+                ):
+                    anchor.unwrap()
+                    trimmed += 1
+                    continue
+                seen_internal.add(norm_href)
+
+            updated_html = str(soup)
+            min_required = min(MIN_ARTICLE_INTERNAL_LINKS, len(unique_approved))
+            added = 0
+            if len(seen_internal) < min_required:
+                for item in unique_approved:
+                    if len(seen_internal) >= min_required:
+                        break
+                    norm_url = item["url"].rstrip("/").casefold()
+                    if norm_url in seen_internal:
+                        continue
+                    updated_html = cls._link_anchor_in_html(
+                        updated_html,
+                        item["url"],
+                        item["anchor"],
                     )
+                    seen_internal.add(norm_url)
+                    added += 1
+
+            logger.info(
+                "Enforced article internal links: supplied=%s added=%s trimmed=%s final=%s",
+                len(unique_approved),
+                added,
+                trimmed,
+                len(seen_internal),
+                extra={
+                    "structured_extra": {
+                        "supplied_links": len(unique_approved),
+                        "added_links": added,
+                        "trimmed_links": trimmed,
+                        "final_internal_links": len(seen_internal),
+                    }
+                },
+            )
+            return updated_html
         return body_html
 
     def _queue_auto_publish_for_generated_article(
@@ -869,6 +954,7 @@ class AiGenerationService:
         automation_run_id: int | None = None,
         ending_section: BlogEndingSection | None = None,
         fix_with_ai: bool = False,
+        force_regenerate: bool = False,
     ) -> AiGenerationJobResponse:
         if self.editorial_repo is None:
             raise RuntimeError("Editorial repository is required for article generation.")
@@ -883,7 +969,7 @@ class AiGenerationService:
             raise NotFoundError(f"Editorial topic #{article.topic_id} not found.")
         blog_planner = is_blog_planner_topic(topic)
         latest_job = None
-        if blog_planner or fix_with_ai:
+        if blog_planner or fix_with_ai or force_regenerate:
             article = self.editorial_repo.get_article(website_id, article_id, for_update=True)
             if article is None:
                 raise NotFoundError(f"Editorial article #{article_id} not found.")
@@ -895,14 +981,26 @@ class AiGenerationService:
                 return self._to_job_response(latest_job)
             if fix_with_ai and article.status != "needs_review":
                 raise ConflictError("Fix with AI requires a draft marked Needs Review.")
-            if not fix_with_ai and latest_job is not None and self._article_has_body(article):
+            if (
+                not fix_with_ai
+                and not force_regenerate
+                and latest_job is not None
+                and self._article_has_body(article)
+            ):
                 self.ai_repo.rollback()
                 return self._to_job_response(latest_job)
-        if not fix_with_ai and article.status != "draft":
-            raise ConflictError("Only an unapproved draft article can be generated.")
-        if not fix_with_ai and self._article_has_body(article):
-            raise ConflictError("This article already has content. Open the existing draft.")
-        if topic.status != "approved" and not (fix_with_ai and topic.status == "needs_review"):
+        if force_regenerate:
+            if article.status not in {"draft", "pending_review", "needs_review", "approved"}:
+                raise ConflictError("Published or archived articles cannot be regenerated.")
+        else:
+            if not fix_with_ai and article.status != "draft":
+                raise ConflictError("Only an unapproved draft article can be generated.")
+            if not fix_with_ai and self._article_has_body(article):
+                raise ConflictError("This article already has content. Open the existing draft.")
+        if topic.status != "approved" and not (
+            (fix_with_ai or (force_regenerate and blog_planner))
+            and topic.status == "needs_review"
+        ):
             raise ConflictError("Approve the editorial topic before generating an article.")
         provider = (
             self._pick_blog_provider(provider_id) if blog_planner
@@ -914,7 +1012,10 @@ class AiGenerationService:
         article_snapshot = self._article_generation_snapshot(article)
         fingerprint = compute_sha256_json(article_snapshot)
         idempotency_key = f"article:{article.id}:{fingerprint[:48]}"
-        if blog_planner:
+        if force_regenerate:
+            previous_id = latest_job.id if latest_job else 0
+            idempotency_key = f"article:{article.id}:regen:{previous_id}:{uuid.uuid4().hex[:12]}"
+        elif blog_planner:
             idempotency_key = BlogGenerationWorkflow.idempotency_key(
                 article, topic, ending_section, latest_job if fix_with_ai else None,
             )
@@ -923,7 +1024,7 @@ class AiGenerationService:
             idempotency_key = f"article:{article.id}:fix:{previous_id}:{fingerprint[:48]}"
         existing = self.ai_repo.get_job_by_idempotency_key(idempotency_key)
         if existing is not None:
-            if blog_planner or fix_with_ai:
+            if blog_planner or fix_with_ai or force_regenerate:
                 self.ai_repo.rollback()
             return self._to_job_response(existing)
 
@@ -942,6 +1043,8 @@ class AiGenerationService:
         }
         if fix_with_ai:
             payload_json["fix_with_ai"] = True
+        if force_regenerate:
+            payload_json["force_regenerate"] = True
         if blog_planner:
             payload_json.update({
                 "blog_planner": True,
@@ -959,11 +1062,14 @@ class AiGenerationService:
         if automation_run_id is not None:
             payload_json["automation_run_id"] = automation_run_id
 
+        effective_trigger = (
+            "regenerate" if (force_regenerate and trigger_type == "manual") else trigger_type
+        )
         job = self.ai_repo.create_job(
             {
                 "job_uuid": str(uuid.uuid4()),
                 "job_type": "article_generation",
-                "trigger_type": trigger_type,
+                "trigger_type": effective_trigger,
                 "website_id": website_id,
                 "website_content_id": None,
                 "target_profile_ids_json": [],
@@ -971,7 +1077,7 @@ class AiGenerationService:
                 "ai_provider_id": provider.id,
                 "prompt_template_id": None,
                 "context_mode": "optimized",
-                "force_regenerate": False,
+                "force_regenerate": bool(force_regenerate),
                 "regenerate_social_post_id": None,
                 "idempotency_key": idempotency_key,
                 "status": "queued",
@@ -988,17 +1094,46 @@ class AiGenerationService:
         engine_label = (
             "LocalAI" if getattr(provider, "provider_type", "gemini") == "localai" else "Gemini"
         )
+        action_word = "regeneration" if force_regenerate else "generation"
+        logger.info(
+            "Queued %s article %s job #%s for article #%s (website #%s)",
+            engine_label,
+            action_word,
+            job.id,
+            article_id,
+            website_id,
+            extra={
+                "structured_extra": {
+                    "job_id": job.id,
+                    "website_id": website_id,
+                    "article_id": article_id,
+                    "force_regenerate": bool(force_regenerate),
+                    "fix_with_ai": bool(fix_with_ai),
+                    "blog_planner": blog_planner,
+                    "provider_type": getattr(provider, "provider_type", "gemini"),
+                }
+            },
+        )
         self.activity_repo.create(
             user_id=user_id,
             actor_type="scheduler" if trigger_type != "manual" else "admin",
             category="ai",
-            action="editorial.article_generation_queued",
+            action=(
+                "editorial.article_regeneration_queued"
+                if force_regenerate
+                else "editorial.article_generation_queued"
+            ),
             level="info",
             message=(
-                f"Queued {engine_label} article generation job #{job.id} "
+                f"Queued {engine_label} article {action_word} job #{job.id} "
                 f"for article #{article_id}."
             ),
-            metadata={"job_id": job.id, "website_id": website_id, "article_id": article_id},
+            metadata={
+                "job_id": job.id,
+                "website_id": website_id,
+                "article_id": article_id,
+                "force_regenerate": bool(force_regenerate),
+            },
             ip_address=ip_address,
         )
         if dispatch:
@@ -1202,9 +1337,16 @@ class AiGenerationService:
 
     def _matches_editorial_draft(self, article: Any, payload: dict[str, Any]) -> bool:
         fixing = bool(payload.get("fix_with_ai"))
+        regenerating = bool(payload.get("force_regenerate"))
+        if fixing:
+            allowed_statuses = {"needs_review"}
+        elif regenerating:
+            allowed_statuses = {"draft", "pending_review", "needs_review", "approved"}
+        else:
+            allowed_statuses = {"draft"}
         return (
-            article.status == ("needs_review" if fixing else "draft")
-            and (fixing or not self._article_has_body(article))
+            article.status in allowed_statuses
+            and (fixing or regenerating or not self._article_has_body(article))
             and compute_sha256_json(self._article_generation_snapshot(article))
             == payload.get("article_fingerprint")
         )
@@ -1277,6 +1419,7 @@ class AiGenerationService:
             return BlogGenerationWorkflow(self).execute(claimed, site, article, topic)
         payload_meta = claimed.job_payload_json or {}
         fixing = bool(payload_meta.get("fix_with_ai"))
+        regenerating = bool(payload_meta.get("force_regenerate"))
         if (
             topic.status != "approved" or not self._matches_editorial_draft(article, payload_meta)
         ):
@@ -1386,20 +1529,30 @@ class AiGenerationService:
             }
             for source in self.editorial_repo.list_sources(article.id)[:5]
         ]
-        internal_links = (
-            []
-            if is_random_post
-            else [
-                {
-                    "url": link.target_url,
-                    "anchor": sanitize_untrusted_text(link.anchor_text)[:255],
-                }
-                for link in self.editorial_repo.list_links(article.id)
-                if link.status == "approved"
-            ][:10]
-        )
-        if not is_random_post and destination_context is None and not internal_links:
-            seen_urls: set[str] = set()
+        internal_links: list[dict[str, str]] = []
+        seen_urls: set[str] = set()
+        if not is_random_post:
+            for link in self.editorial_repo.list_links(article.id):
+                if link.status != "approved":
+                    continue
+                clean_url = str(link.target_url or "").strip()
+                norm_url = clean_url.rstrip("/").casefold()
+                if not norm_url or norm_url in seen_urls:
+                    continue
+                seen_urls.add(norm_url)
+                internal_links.append(
+                    {
+                        "url": clean_url,
+                        "anchor": sanitize_untrusted_text(link.anchor_text)[:255],
+                    }
+                )
+                if len(internal_links) >= MAX_ARTICLE_INTERNAL_LINKS:
+                    break
+        if (
+            not is_random_post
+            and destination_context is None
+            and len(internal_links) < MAX_ARTICLE_INTERNAL_LINKS
+        ):
             self_url = (
                 topic.target_url.strip().rstrip("/").casefold()
                 if (
@@ -1410,20 +1563,31 @@ class AiGenerationService:
             )
             if getattr(topic, "target_url", None) and not self_url:
                 t_url = str(topic.target_url).strip()
-                anchors = (getattr(topic, "brief_json", None) or {}).get("approved_anchor_text") or []
-                t_anchor = (
-                    str(anchors[0]).strip()
-                    if anchors and str(anchors[0]).strip()
-                    else (article.focus_keyphrase or topic.focus_keyphrase or topic.title or t_url)
-                )
-                seen_urls.add(t_url.rstrip("/").casefold())
-                internal_links.append(
-                    {"url": t_url, "anchor": sanitize_untrusted_text(t_anchor)[:255]}
-                )
+                norm_t = t_url.rstrip("/").casefold()
+                if norm_t and norm_t not in seen_urls:
+                    anchors = (
+                        (getattr(topic, "brief_json", None) or {}).get("approved_anchor_text") or []
+                    )
+                    t_anchor = (
+                        str(anchors[0]).strip()
+                        if anchors and str(anchors[0]).strip()
+                        else (
+                            article.focus_keyphrase
+                            or topic.focus_keyphrase
+                            or topic.title
+                            or t_url
+                        )
+                    )
+                    seen_urls.add(norm_t)
+                    internal_links.append(
+                        {"url": t_url, "anchor": sanitize_untrusted_text(t_anchor)[:255]}
+                    )
             for content, record, _approval in approved_keyword_rows:
-                if len(internal_links) >= 3:
+                if len(internal_links) >= MAX_ARTICLE_INTERNAL_LINKS:
                     break
-                c_url = str(getattr(content, "canonical_url", None) or getattr(content, "url", "") or "").strip()
+                c_url = str(
+                    getattr(content, "canonical_url", None) or getattr(content, "url", "") or ""
+                ).strip()
                 norm_c = c_url.rstrip("/").casefold()
                 if not norm_c or norm_c in seen_urls or (self_url and norm_c == self_url):
                     continue
@@ -1437,6 +1601,21 @@ class AiGenerationService:
                 internal_links.append(
                     {"url": c_url, "anchor": sanitize_untrusted_text(anchor_label)[:255]}
                 )
+        logger.info(
+            "Prepared %s approved internal link(s) for article #%s (target range %s-%s)",
+            len(internal_links),
+            article.id,
+            MIN_ARTICLE_INTERNAL_LINKS,
+            MAX_ARTICLE_INTERNAL_LINKS,
+            extra={
+                "structured_extra": {
+                    "article_id": article.id,
+                    "website_id": site.id,
+                    "internal_link_count": len(internal_links),
+                    "is_random_post": is_random_post,
+                }
+            },
+        )
         editorial_settings_row = (
             None if is_random_post else self.editorial_repo.get_settings(site.id)
         )
@@ -1570,8 +1749,10 @@ class AiGenerationService:
             "section headings, plus <h3> subheadings where helpful), well-paced <p> paragraphs, "
             "and <ul>/<ol> lists where natural; do not include scripts, styles, forms, or "
             "embedded media. When approved_internal_links are provided in the context, naturally "
-            "weave them into body paragraphs using <a href=\"URL\">anchor text</a> tags (and "
-            "never invent other internal links). Keep the article in the requested language and "
+            "weave 3 to 5 distinct approved internal links (or all supplied links when fewer than "
+            "3 are provided; never more than 5) into body paragraphs using "
+            '<a href="URL">anchor text</a> tags (and never invent other internal links). Keep '
+            "the article in the requested language and "
             "tone. Prioritize a complete article and valid JSON within the configured response "
             "limit. Use a concise treatment if the requested length exceeds that limit. "
             "Do not mark the article approved or published."
@@ -1622,7 +1803,7 @@ class AiGenerationService:
         estimated_tokens = estimate_tokens_from_text(system_prompt + user_prompt)
         cached_entry = (
             self.cache_service.get_valid(cache_key_hash=cache_key, website_id=site.id)
-            if provider.response_caching_enabled and not fixing
+            if provider.response_caching_enabled and not fixing and not regenerating
             else None
         )
         result: ProviderGenerationResult | None = None
@@ -1727,6 +1908,7 @@ class AiGenerationService:
                 structured_html,
                 topic,
                 internal_links=prompt_links,
+                website_domain=site.domain,
             )
             safe_html = sanitize_article_html(raw_body_html)
             word_count = len(BeautifulSoup(safe_html, "html.parser").get_text(" ").split())
@@ -1772,14 +1954,18 @@ class AiGenerationService:
             }
             if fixing and active_bans.check(current.title, "Blog title"):
                 article_updates["title"] = generated.title.strip() or current.title
-            if not current.seo_title.strip() or (
-                fixing and active_bans.check(current.seo_title, "SEO title")
+            if (
+                not current.seo_title.strip()
+                or (regenerating and (generated.seo_title.strip() or generated.title.strip()))
+                or (fixing and active_bans.check(current.seo_title, "SEO title"))
             ):
                 article_updates["seo_title"] = (
                     generated.seo_title.strip() or generated.title.strip()
                 )
-            if not current.meta_description.strip() or (
-                fixing and active_bans.check(current.meta_description, "Meta description")
+            if (
+                not current.meta_description.strip()
+                or (regenerating and generated.meta_description.strip())
+                or (fixing and active_bans.check(current.meta_description, "Meta description"))
             ):
                 article_updates["meta_description"] = generated.meta_description.strip()
             violations = check_article(
@@ -1788,14 +1974,16 @@ class AiGenerationService:
                 meta_description=article_updates.get("meta_description", current.meta_description),
                 body_html=safe_html,
             )
-            preserve_draft = bool(violations and fixing and self._article_has_body(current))
+            preserve_draft = bool(
+                violations and (fixing or regenerating) and self._article_has_body(current)
+            )
             if violations:
                 if preserve_draft:
                     article_updates = {}
                 article_updates["status"] = "needs_review"
             elif payload_meta.get("auto_approve") or payload_meta.get("auto_publish_profile_id"):
                 article_updates["status"] = "approved"
-            elif fixing:
+            elif fixing or regenerating:
                 article_updates["status"] = "draft"
             article_updates["banned_word_violations_json"] = (
                 check_article(
@@ -1812,8 +2000,32 @@ class AiGenerationService:
                 current,
                 article_updates,
                 user_id=claimed.created_by,
-                change_note=f"Generated article draft with {engine_label}",
+                change_note=(
+                    f"Regenerated article draft with {engine_label}"
+                    if regenerating
+                    else f"Generated article draft with {engine_label}"
+                ),
                 commit=False,
+            )
+            logger.info(
+                "Completed article %s job #%s for article #%s (%s words, %s violation(s))",
+                "regeneration" if regenerating else "generation",
+                claimed.id,
+                article.id,
+                word_count,
+                len(violations),
+                extra={
+                    "structured_extra": {
+                        "job_id": claimed.id,
+                        "website_id": site.id,
+                        "article_id": article.id,
+                        "force_regenerate": regenerating,
+                        "fix_with_ai": fixing,
+                        "word_count": word_count,
+                        "violation_count": len(violations),
+                        "status": article_updates.get("status", current.status),
+                    }
+                },
             )
             self.ai_repo.create_log(
                 {
@@ -1861,7 +2073,7 @@ class AiGenerationService:
             )
             assert finished is not None
             if (
-                not violations and not fixing and not used_fallback
+                not violations and not fixing and not regenerating and not used_fallback
                 and cached_entry is None
                 and provider.response_caching_enabled
                 and result is not None

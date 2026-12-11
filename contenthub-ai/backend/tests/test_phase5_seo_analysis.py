@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from app.services.seo.analysis import (
     build_keyword_opportunities,
     classify_search_intent,
+    detect_keyword_competition,
     normalize_keyword,
 )
 
@@ -85,53 +86,82 @@ def test_content_opportunities_use_only_existing_site_evidence() -> None:
     assert all("impressions" not in item["evidence"] for item in results)
 
 
-def test_cannibalization_matches_approved_secondary_without_google_data() -> None:
-    from app.services.seo.analysis import detect_keyword_competition
-
+def test_cannibalization_matches_the_same_primary_keyword_on_distinct_pages() -> None:
     guide = "https://example.test/guide"
     offer = "https://example.test/offer"
     results = detect_keyword_competition(
         [
             {
                 "url": guide,
-                "canonical_url": "https://example.test/",
-                "focus_keyphrase": "Trail Guide",
+                "title": "A Guide to Casino Slots",
+                "focus_keyphrase": "Casino slot games",
             },
             {
                 "url": offer,
-                "canonical_url": "https://example.test/",
-                "focus_keyphrase": "Buy boots",
-                "secondary_keywords": ["TRAIL guide!"],
+                "title": "Casino Slots to Play",
+                "focus_keyphrase": "  CASINO   SLOT GAMES  ",
             },
         ],
         [],
     )
     assert len(results) == 1
     overlap = results[0]
+    assert overlap["keyword"] == "Casino slot games"
     assert overlap["similarity"] == 100
-    assert overlap["recommended_target_url"] == guide
-    assert overlap["search_intents"] == ["informational", "transactional"]
+    assert overlap["recommended_target_url"] is None
     assert overlap["search_console_evidence"] == []
     assert {item["url"] for item in overlap["competing_urls"]} == {guide, offer}
+    assert {item["mapping_role"] for item in overlap["competing_urls"]} == {"primary"}
     assert overlap["status"] == "possible_competition"
 
 
-def test_cannibalization_checks_fuzzy_primary_and_observed_query_to_page_data() -> None:
-    from app.services.seo.analysis import detect_keyword_competition
-
+def test_cannibalization_ignores_similar_phrases_secondary_terms_and_query_overlap() -> None:
     guide = "https://example.test/guide"
     offer = "https://example.test/offer"
+    sport = "https://example.test/sports"
     results = detect_keyword_competition(
         [
-            {"url": guide, "focus_keyphrase": "Running training guide"},
-            {"url": offer, "focus_keyphrase": "Running trainer guide"},
+            {"url": guide, "focus_keyphrase": "Casino slot games"},
+            {"url": guide, "focus_keyphrase": "casino SLOT games"},
+            {"url": offer, "focus_keyphrase": "Casino slots games"},
+            {"url": f"{offer}/terms", "focus_keyphrase": "Casino slot games!"},
+            {"url": f"{offer}/online", "focus_keyphrase": "Online slot games"},
+            {
+                "url": sport,
+                "focus_keyphrase": "Sports betting games at SG77 online casino",
+                "secondary_keywords": ["online slot games", "casino slot games"],
+            },
         ],
         [
-            SimpleNamespace(query="shared search", page_url=guide, impressions=9, clicks=2),
-            SimpleNamespace(query="SHARED SEARCH", page_url=offer, impressions=8, clicks=0),
+            SimpleNamespace(query="casino slot games", page_url=guide, impressions=9, clicks=2),
+            SimpleNamespace(query="CASINO SLOT GAMES", page_url=sport, impressions=8, clicks=0),
         ],
     )
-    assert len(results) == 2
+
+    assert results == []
+
+
+def test_search_console_evidence_applies_only_to_exact_duplicate_primary_groups() -> None:
+    guide = "https://example.test/guide"
+    offer = "https://example.test/offer"
+    other = "https://example.test/other"
+    results = detect_keyword_competition(
+        [
+            {"url": guide, "focus_keyphrase": "Casino slot games"},
+            {"url": offer, "focus_keyphrase": "Casino slot games"},
+        ],
+        [
+            SimpleNamespace(query="casino slot games", page_url=guide, impressions=9, clicks=2),
+            SimpleNamespace(query="CASINO SLOT GAMES", page_url=guide, impressions=2, clicks=1),
+            SimpleNamespace(query="casino slot games", page_url=offer, impressions=8, clicks=0),
+            SimpleNamespace(query="casino slot games", page_url=other, impressions=50, clicks=9),
+            SimpleNamespace(query="online slot games", page_url=offer, impressions=40, clicks=8),
+        ],
+    )
+
+    assert len(results) == 1
     assert results[0]["recommended_target_url"] == guide
-    assert len(results[0]["search_console_evidence"]) == 2
-    assert 88 <= results[1]["similarity"] < 100
+    assert results[0]["search_console_evidence"] == [
+        {"url": guide, "query": "Casino slot games", "impressions": 11, "clicks": 3},
+        {"url": offer, "query": "Casino slot games", "impressions": 8, "clicks": 0},
+    ]
