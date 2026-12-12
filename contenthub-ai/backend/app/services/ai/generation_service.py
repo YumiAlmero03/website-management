@@ -87,14 +87,16 @@ from app.services.ai.response_validator import (
 )
 from app.services.ai.token_tracker import estimate_tokens_from_text, resolve_usage_fields
 from app.services.editorial.blog_generation import BlogGenerationWorkflow
+from app.services.editorial.blog_links import anchor_identity
 from app.services.monitoring.health_service import HealthService
 from app.services.monitoring.resource_slots import resource_slot
 from app.services.settings_service import SettingsService
 from app.services.social_image_generation_service import SocialImageGenerationService
 
 logger = get_logger("ai.generation")
-MIN_ARTICLE_INTERNAL_LINKS = 3
-MAX_ARTICLE_INTERNAL_LINKS = 5
+MIN_ARTICLE_INTERNAL_LINKS = 2
+MAX_ARTICLE_INTERNAL_LINKS = 3
+ARTICLE_GENERATION_PROMPT_VERSION = 3
 
 AiJobDispatcher = Callable[[int], None]
 
@@ -533,7 +535,9 @@ class AiGenerationService:
         return str(soup)
 
     @staticmethod
-    def _link_anchor_in_html(body_html: str, target_url: str, label: str) -> str:
+    def _link_anchor_in_html(
+        body_html: str, target_url: str, label: str, *, match_existing_text: bool = True
+    ) -> str:
         from bs4 import BeautifulSoup, NavigableString
 
         clean_url = target_url.strip()
@@ -547,7 +551,7 @@ class AiGenerationService:
             return body_html
 
         # Try naturally linking the first exact case-insensitive mention in a paragraph
-        if clean_label and clean_label != clean_url and len(clean_label) >= 3:
+        if match_existing_text and clean_label != clean_url and len(clean_label) >= 3:
             pattern = re.compile(rf"(?<!\w)({re.escape(clean_label)})(?!\w)", re.IGNORECASE)
             for p_tag in soup.find_all("p"):
                 for node in list(p_tag.contents):
@@ -601,6 +605,26 @@ class AiGenerationService:
         ).lower().removeprefix("www.")
         return bool(host and site_host and (host == site_host or host.endswith(f".{site_host}")))
 
+    @staticmethod
+    def _is_article_homepage_href(href: str, website_domain: str | None) -> bool:
+        if not website_domain:
+            return False
+        try:
+            target = urlparse(href)
+            site = urlparse(
+                website_domain if "://" in website_domain else f"https://{website_domain}"
+            )
+        except ValueError:
+            return False
+        target_host = (target.hostname or "").lower().removeprefix("www.")
+        site_host = (site.hostname or "").lower().removeprefix("www.")
+        return bool(
+            target_host
+            and target_host == site_host
+            and target.path in {"", "/"}
+            and not target.query
+        )
+
     @classmethod
     def _ensure_backlink_anchor(
         cls,
@@ -623,14 +647,13 @@ class AiGenerationService:
             )
             return cls._link_anchor_in_html(body_html, target_url, label)
 
-        # For non-random editorial articles with approved internal links, enforce 3 to 5
-        # distinct internal links (trimmed cleanly if >5, filled up to min(3, available) if <3).
-        if internal_links:
+        # Keep eligible internal destinations and start with the homepage when approved.
+        if internal_links or website_domain:
             from bs4 import BeautifulSoup
 
             unique_approved: list[dict[str, str]] = []
             approved_urls: set[str] = set()
-            for item in internal_links:
+            for item in internal_links or ():
                 raw_url = str(item.get("url") or "").strip()
                 norm_url = raw_url.rstrip("/").casefold()
                 if not norm_url or norm_url in approved_urls:
@@ -647,6 +670,16 @@ class AiGenerationService:
 
             soup = BeautifulSoup(body_html or "", "html.parser")
             seen_internal: set[str] = set()
+            seen_anchors: set[str] = set()
+            homepage = next(
+                (
+                    item for item in unique_approved
+                    if cls._is_article_homepage_href(item["url"], website_domain)
+                ),
+                None,
+            )
+            homepage_url = homepage["url"].rstrip("/").casefold() if homepage else None
+            homepage_anchor = anchor_identity(homepage["anchor"]) if homepage else None
             trimmed = 0
             for anchor in list(soup.find_all("a", href=True)):
                 href = str(anchor.get("href") or "").strip()
@@ -657,31 +690,60 @@ class AiGenerationService:
                 ):
                     continue
                 norm_href = href.rstrip("/").casefold()
+                anchor_key = anchor_identity(anchor.get_text(" ", strip=True))
+                homepage_pending = homepage_url is not None and homepage_url not in seen_internal
                 if (
-                    norm_href in seen_internal
-                    or len(seen_internal) >= MAX_ARTICLE_INTERNAL_LINKS
+                    norm_href not in approved_urls
+                    or norm_href in seen_internal
+                    or not anchor_key
+                    or anchor_key in seen_anchors
+                    or (homepage_pending and norm_href == homepage_url and bool(seen_internal))
+                    or (
+                        homepage_pending and norm_href != homepage_url
+                        and anchor_key == homepage_anchor
+                    )
+                    or len(seen_internal) >= MAX_ARTICLE_INTERNAL_LINKS - int(
+                        homepage_pending and norm_href != homepage_url
+                    )
                 ):
                     anchor.unwrap()
                     trimmed += 1
                     continue
                 seen_internal.add(norm_href)
+                seen_anchors.add(anchor_key)
 
+            added = 0
+            if homepage is not None and homepage_url not in seen_internal:
+                intro = soup.find("p")
+                if intro is None:
+                    intro = soup.new_tag("p")
+                    soup.insert(0, intro)
+                home_link = soup.new_tag("a", href=homepage["url"])
+                home_link.string = homepage["anchor"]
+                intro.insert(0, "Visit ", home_link, " for an overview. ")
+                assert homepage_url is not None
+                seen_internal.add(homepage_url)
+                if homepage_anchor:
+                    seen_anchors.add(homepage_anchor)
+                added += 1
             updated_html = str(soup)
             min_required = min(MIN_ARTICLE_INTERNAL_LINKS, len(unique_approved))
-            added = 0
             if len(seen_internal) < min_required:
                 for item in unique_approved:
                     if len(seen_internal) >= min_required:
                         break
                     norm_url = item["url"].rstrip("/").casefold()
-                    if norm_url in seen_internal:
+                    anchor_key = anchor_identity(item["anchor"])
+                    if norm_url in seen_internal or not anchor_key or anchor_key in seen_anchors:
                         continue
                     updated_html = cls._link_anchor_in_html(
                         updated_html,
                         item["url"],
                         item["anchor"],
+                        match_existing_text=homepage is None,
                     )
                     seen_internal.add(norm_url)
+                    seen_anchors.add(anchor_key)
                     added += 1
 
             logger.info(
@@ -1531,13 +1593,58 @@ class AiGenerationService:
         ]
         internal_links: list[dict[str, str]] = []
         seen_urls: set[str] = set()
+        self_url = (
+            topic.target_url.strip().rstrip("/").casefold()
+            if (
+                getattr(topic, "target_url", None)
+                and getattr(topic, "article_type", None) == "content_update"
+            )
+            else None
+        )
         if not is_random_post:
-            for link in self.editorial_repo.list_links(article.id):
-                if link.status != "approved":
-                    continue
+            approved_links = [
+                link for link in self.editorial_repo.list_links(article.id)
+                if link.status == "approved"
+            ]
+            approved_links.sort(
+                key=lambda link: not self._is_article_homepage_href(
+                    str(link.target_url or "").strip(), site.domain
+                )
+            )
+            if destination_context is None and not (
+                approved_links and self._is_article_homepage_href(
+                    str(approved_links[0].target_url or "").strip(), site.domain
+                )
+            ):
+                for content, record, _approval in approved_keyword_rows:
+                    home_candidate = str(
+                        getattr(content, "canonical_url", None) or getattr(content, "url", "")
+                    ).strip()
+                    home_identity = home_candidate.rstrip("/").casefold()
+                    if home_identity == self_url or not self._is_article_homepage_href(
+                        home_candidate, site.domain
+                    ):
+                        continue
+                    anchors = list(getattr(record, "anchor_text_variations_json", None) or [])
+                    label = (
+                        (anchors[0] if anchors else None)
+                        or getattr(site, "brand_name", None)
+                        or site.name
+                    )
+                    internal_links.append(
+                        {"url": home_candidate, "anchor": sanitize_untrusted_text(label)[:255]}
+                    )
+                    seen_urls.add(home_identity)
+                    break
+            for link in approved_links:
                 clean_url = str(link.target_url or "").strip()
                 norm_url = clean_url.rstrip("/").casefold()
-                if not norm_url or norm_url in seen_urls:
+                if not norm_url or norm_url in seen_urls or norm_url == self_url:
+                    continue
+                if self._is_article_homepage_href(clean_url, site.domain) and any(
+                    self._is_article_homepage_href(item["url"], site.domain)
+                    for item in internal_links
+                ):
                     continue
                 seen_urls.add(norm_url)
                 internal_links.append(
@@ -1553,14 +1660,6 @@ class AiGenerationService:
             and destination_context is None
             and len(internal_links) < MAX_ARTICLE_INTERNAL_LINKS
         ):
-            self_url = (
-                topic.target_url.strip().rstrip("/").casefold()
-                if (
-                    getattr(topic, "target_url", None)
-                    and getattr(topic, "article_type", None) == "content_update"
-                )
-                else None
-            )
             if getattr(topic, "target_url", None) and not self_url:
                 t_url = str(topic.target_url).strip()
                 norm_t = t_url.rstrip("/").casefold()
@@ -1589,7 +1688,12 @@ class AiGenerationService:
                     getattr(content, "canonical_url", None) or getattr(content, "url", "") or ""
                 ).strip()
                 norm_c = c_url.rstrip("/").casefold()
-                if not norm_c or norm_c in seen_urls or (self_url and norm_c == self_url):
+                if not norm_c or norm_c in seen_urls or norm_c == self_url:
+                    continue
+                if self._is_article_homepage_href(c_url, site.domain) and any(
+                    self._is_article_homepage_href(item["url"], site.domain)
+                    for item in internal_links
+                ):
                     continue
                 seen_urls.add(norm_c)
                 anchors = list(getattr(record, "anchor_text_variations_json", None) or [])
@@ -1623,6 +1727,10 @@ class AiGenerationService:
             editorial_settings_row.settings_json if editorial_settings_row else {}
         )
         target_words = max(300, min(int(topic.estimated_word_count or 1200), 3000))
+        medium_min_words = (destination_context or {}).get("article_min_words")
+        medium_max_words = (destination_context or {}).get("article_max_words")
+        if medium_min_words is not None and medium_max_words is not None:
+            target_words = (medium_min_words + medium_max_words) // 2
         generation_context = {
             "topic": {
                 "title": sanitize_untrusted_text(topic.title)[:500],
@@ -1673,6 +1781,7 @@ class AiGenerationService:
                 **{
                     key: sanitize_untrusted_text(value)[:4000]
                     for key, value in destination_context.items()
+                    if isinstance(value, str)
                 },
             }
             if post_type == "backlink_post":
@@ -1713,6 +1822,9 @@ class AiGenerationService:
                         }]
                 generation_context["approved_website_keywords"] = []
                 generation_context["approved_internal_links"] = []
+        if medium_min_words is not None and medium_max_words is not None:
+            generation_context["topic"]["article_min_words"] = medium_min_words
+            generation_context["topic"]["article_max_words"] = medium_max_words
         source_hash = compute_sha256_json(
             {"article": self._article_generation_snapshot(article), "context": generation_context}
         )
@@ -1730,7 +1842,7 @@ class AiGenerationService:
             model_name=provider.selected_model,
             task_type="article_generation",
             prompt_template_id=None,
-            prompt_version=2,
+            prompt_version=ARTICLE_GENERATION_PROMPT_VERSION,
             source_content_hash=source_hash,
             knowledge_version=knowledge_version,
             profile_config_hash=profile_hash,
@@ -1749,8 +1861,9 @@ class AiGenerationService:
             "section headings, plus <h3> subheadings where helpful), well-paced <p> paragraphs, "
             "and <ul>/<ol> lists where natural; do not include scripts, styles, forms, or "
             "embedded media. When approved_internal_links are provided in the context, naturally "
-            "weave 3 to 5 distinct approved internal links (or all supplied links when fewer than "
-            "3 are provided; never more than 5) into body paragraphs using "
+            "weave 2 to 3 distinct approved internal links (or use the only supplied link if "
+            "there is one) into body paragraphs. Use the homepage first when supplied, with "
+            "different descriptive anchor text for each destination. Use "
             '<a href="URL">anchor text</a> tags (and never invent other internal links). Keep '
             "the article in the requested language and "
             "tone. Prioritize a complete article and valid JSON within the configured response "
@@ -1782,6 +1895,11 @@ class AiGenerationService:
                 " This is a standalone Random post from external content sources. Do NOT "
                 "mention, promote, or relate the article to any client website or brand, and "
                 "include NO backlinks or promotional links."
+            )
+        if medium_min_words is not None and medium_max_words is not None:
+            system_prompt += (
+                f" The article body must contain {medium_min_words} to {medium_max_words} "
+                f"words, including its headings. Aim for about {target_words} words."
             )
         system_prompt += banned_prompt(banned_words.phrases)
         if fixing:
@@ -1917,7 +2035,13 @@ class AiGenerationService:
                 if getattr(provider, "provider_type", "gemini") == "localai"
                 else 300
             )
-            if word_count < min_words:
+            if medium_min_words is not None and medium_max_words is not None:
+                if not medium_min_words <= word_count <= medium_max_words:
+                    raise ValidationAppError(
+                        f"Generated article has {word_count} words. "
+                        f"This Medium requires {medium_min_words} to {medium_max_words} words."
+                    )
+            elif word_count < min_words:
                 raise ValidationAppError(
                     f"Generated article is shorter than the minimum of {min_words} words."
                 )
@@ -2086,7 +2210,7 @@ class AiGenerationService:
                     prompt_template_id=None,
                     task_type="article_generation",
                     model_name=result.model_name,
-                    prompt_version=2,
+                    prompt_version=ARTICLE_GENERATION_PROMPT_VERSION,
                     context_mode="optimized",
                     language=site.primary_language,
                     source_content_hash=source_hash,

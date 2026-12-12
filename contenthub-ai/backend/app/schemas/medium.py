@@ -28,6 +28,7 @@ PlatformName = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)
 ]
 PostingLimit = Annotated[int, Field(strict=True, ge=0, le=2_147_483_647)]
+ArticleWordCount = Annotated[int, Field(strict=True, ge=300, le=3000)]
 WebsiteIds = Annotated[list[Annotated[int, Field(gt=0)]], Field(max_length=250)]
 IdempotencyKey = Annotated[
     str,
@@ -84,9 +85,24 @@ class AccountPostingLimits(PostingLimits):
     random_post_frequency: PostingFrequency | None = None
 
 
-class MediumPostingLimitInput(AccountPostingLimits):
+class MediumSettingsInput(AccountPostingLimits):
+    article_min_words: ArticleWordCount | None = None
+    article_max_words: ArticleWordCount | None = None
+
     @model_validator(mode="after")
-    def validate_posting_limits(self) -> MediumPostingLimitInput:
+    def validate_article_length(self) -> MediumSettingsInput:
+        supplied = self.model_fields_set.intersection({"article_min_words", "article_max_words"})
+        if not supplied:
+            return self
+        minimum, maximum = self.article_min_words, self.article_max_words
+        if len(supplied) != 2 or (minimum is None) != (maximum is None):
+            raise ValueError("Set or clear both article length limits together.")
+        if minimum is not None and maximum is not None and minimum > maximum:
+            raise ValueError("Minimum article length must not exceed the maximum.")
+        return self
+
+    @model_validator(mode="after")
+    def validate_posting_limits(self) -> MediumSettingsInput:
         for post in ("backlink", "random"):
             count_key = f"{post}_post_count"
             frequency_key = f"{post}_post_frequency"
@@ -105,7 +121,7 @@ class MediumPostingLimitInput(AccountPostingLimits):
         return self
 
 
-class MediumCreate(MediumPostingLimitInput):
+class MediumCreate(MediumSettingsInput):
     backlink_post_count: PostingLimit | None = 0
     backlink_post_frequency: PostingFrequency | None = "daily"
     random_post_count: PostingLimit | None = 0
@@ -119,7 +135,7 @@ class MediumCreate(MediumPostingLimitInput):
     assigned_website_ids: WebsiteIds = Field(default_factory=list)
 
 
-class MediumUpdate(MediumPostingLimitInput):
+class MediumUpdate(MediumSettingsInput):
     account_name: MediumName | None = None
     platform_id: int | None = Field(default=None, gt=0)
     profile_url: HttpUrl | None = None
@@ -171,6 +187,8 @@ class MediumResponse(AccountPostingLimits):
     profile_url: str | None
     notes: str
     ai_instructions: str | None = None
+    article_min_words: ArticleWordCount | None = None
+    article_max_words: ArticleWordCount | None = None
     is_active: bool
     is_archived: bool
     backlink_post_limits_need_review: bool = False

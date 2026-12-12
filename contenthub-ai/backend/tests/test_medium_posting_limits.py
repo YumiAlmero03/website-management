@@ -10,7 +10,7 @@ from pydantic import ValidationError
 from sqlalchemy.dialects.mysql import dialect as mysql_dialect
 from sqlalchemy.orm import Session
 
-from app.core.exceptions import ConflictError
+from app.core.exceptions import ConflictError, ValidationAppError
 from app.database import create_mysql_engine
 from app.models.medium import Medium, MediumPlatform, MediumReservation
 from app.repositories.medium_repo import MediumRepository
@@ -61,6 +61,53 @@ def _mocked_medium_service(medium: Medium | None = None) -> MediumService:
     service.repo.assignment.return_value = None
     service.repo.reservations_for_window.return_value = []
     return service
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"article_min_words": 300},
+        {"article_min_words": None, "article_max_words": 500},
+        {"article_min_words": 299, "article_max_words": 500},
+        {"article_min_words": 500, "article_max_words": 300},
+        {"article_min_words": 300, "article_max_words": 3001},
+        {"article_min_words": 300.0, "article_max_words": 500},
+    ],
+)
+def test_article_length_requires_an_ordered_pair_of_whole_word_counts(
+    changes: dict[str, object],
+) -> None:
+    with pytest.raises(ValidationError):
+        MediumUpdate.model_validate(changes)
+
+
+def test_editorial_medium_article_length_can_be_set_preserved_and_cleared() -> None:
+    now = datetime(2026, 12, 12, tzinfo=UTC)
+    medium = Medium(
+        id=9, platform_id=4, account_name="Editorial account", notes="", is_active=True,
+        is_archived=False, created_at=now, updated_at=now,
+    )
+    service = _mocked_medium_service(medium)
+    service.repo.platform.return_value = MediumPlatform(
+        id=4, category="editorial", key="wordpress", name="WordPress", is_active=True,
+    )
+    service.repo.editorial_profiles.return_value = []
+    saved = service.update_medium(9, MediumUpdate(article_min_words=300, article_max_words=500))
+    assert (saved.article_min_words, saved.article_max_words) == (300, 500)
+    untouched = service.update_medium(9, MediumUpdate(notes="Updated description"))
+    assert (untouched.article_min_words, untouched.article_max_words) == (300, 500)
+    cleared = service.update_medium(9, MediumUpdate(article_min_words=None, article_max_words=None))
+    assert cleared.article_min_words is cleared.article_max_words is None
+
+
+def test_non_editorial_medium_rejects_an_article_length_range() -> None:
+    service = _mocked_medium_service()
+    with pytest.raises(ValidationAppError, match="editorial Mediums"):
+        service.create_medium(MediumCreate(
+            account_name="Social account", platform_id=4,
+            article_min_words=300, article_max_words=500,
+        ))
+    service.db.add.assert_not_called()
 
 
 def test_new_accounts_default_to_disabled_and_store_independent_frequency() -> None:

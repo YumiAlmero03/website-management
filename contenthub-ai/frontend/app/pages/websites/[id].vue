@@ -110,7 +110,9 @@ const inspectModalOpen = ref(false)
 const inspectedScan = ref<ScanLog | null>(null)
 const inspectItems = ref<ScanItem[]>([])
 const inspectLoading = ref(false)
+const inspectError = ref<string | null>(null)
 const inspectFilter = ref<'all' | 'failures' | 'pending'>('failures')
+let inspectRequestVersion = 0
 
 // URL classification rule modal
 const ruleModalOpen = ref(false)
@@ -557,6 +559,9 @@ async function refreshWebsiteContent() {
 
 async function loadAll() {
   const version = ++workspaceVersion
+  inspectRequestVersion++
+  inspectModalOpen.value = false
+  inspectedScan.value = null
   stopPolling()
   stopIndexingPolling()
   sectionStates.clear()
@@ -727,10 +732,14 @@ async function openInspectModal(scan: ScanLog) {
 }
 
 async function loadInspectedItems() {
-  if (!inspectedScan.value) {
+  const scan = inspectedScan.value
+  if (!scan || !inspectModalOpen.value) {
     return
   }
+  const version = ++inspectRequestVersion
   inspectLoading.value = true
+  inspectItems.value = []
+  inspectError.value = null
   try {
     const query: Record<string, string | number | boolean> = { page: 1, page_size: 100 }
     if (inspectFilter.value === 'failures') {
@@ -739,18 +748,16 @@ async function loadInspectedItems() {
     else if (inspectFilter.value === 'pending') {
       query.status = 'pending'
     }
-    const res = await request<ScanItemListResponse>(`/api/v1/scans/${inspectedScan.value.id}/items`, { query })
-    inspectItems.value = res.items
+    const res = await request<ScanItemListResponse>(`/api/v1/scans/${scan.id}/items`, { query })
+    if (version === inspectRequestVersion) inspectItems.value = res.items
   }
   catch (err) {
-    toast.add({
-      title: 'Could not load scan items',
-      description: extractErrorMessage(err, 'Failed to inspect scan item log.'),
-      color: 'error',
-    })
+    if (version === inspectRequestVersion) {
+      inspectError.value = extractErrorMessage(err, 'Could not load scan item diagnostics.')
+    }
   }
   finally {
-    inspectLoading.value = false
+    if (version === inspectRequestVersion) inspectLoading.value = false
   }
 }
 
@@ -1667,11 +1674,10 @@ onUnmounted(() => {
                   :label="scan.status"
                 />
                 <p
-                  v-if="scan.error_message"
-                  class="mt-1 max-w-xs truncate text-[11px] text-slate-500"
-                  :title="scan.error_message"
+                  v-if="scan.error_message || scan.sources_failed.length"
+                  class="mt-1 line-clamp-2 max-w-xs wrap-anywhere text-[11px] text-slate-500"
                 >
-                  {{ scan.error_message }}
+                  {{ scan.error_message || `${scan.sources_failed.length} discovery source(s) failed.` }}
                 </p>
               </td>
               <td class="px-4 py-2.5 font-mono">
@@ -1691,7 +1697,7 @@ onUnmounted(() => {
                     variant="outline"
                     @click="openInspectModal(scan)"
                   >
-                    Inspect Items
+                    View Logs
                   </UButton>
                   <UButton
                     v-if="['failed', 'partially_completed', 'incomplete', 'paused'].includes(scan.status)"
@@ -2186,13 +2192,50 @@ onUnmounted(() => {
       </template>
     </UModal>
 
-    <!-- Inspect Scan Items Modal -->
+    <!-- Scan Logs Modal -->
     <UModal
       v-model:open="inspectModalOpen"
-      :title="inspectedScan ? `Scan #${inspectedScan.id} URL Diagnostics` : 'Scan URL Diagnostics'"
+      :title="inspectedScan ? `Scan #${inspectedScan.id} Logs` : 'Scan Logs'"
     >
       <template #body>
         <div class="space-y-3 text-xs">
+          <section v-if="inspectedScan" class="space-y-2 rounded border border-slate-200 p-3 dark:border-slate-800">
+            <p class="font-medium">Scan status: {{ inspectedScan.status.replaceAll('_', ' ') }}</p>
+            <p
+              v-if="inspectedScan.error_message"
+              class="whitespace-pre-wrap wrap-anywhere text-rose-700 dark:text-rose-400"
+            >
+              {{ inspectedScan.error_message }}
+            </p>
+            <p
+              v-else-if="inspectedScan.status === 'failed' && !inspectedScan.sources_failed.length"
+              class="text-slate-500"
+            >
+              No scan-level error was recorded for this run. Check the URL diagnostics below.
+            </p>
+            <div v-if="inspectedScan.sources_failed.length" class="space-y-2">
+              <h3 class="font-medium">Discovery errors</h3>
+              <ul class="max-h-48 space-y-2 overflow-y-auto">
+                <li
+                  v-for="(source, index) in inspectedScan.sources_failed"
+                  :key="index"
+                  class="rounded bg-slate-50 p-2 wrap-anywhere dark:bg-slate-950/60"
+                >
+                  <p class="font-medium">
+                    {{ typeof source.source_type === 'string' ? source.source_type.replaceAll('_', ' ') : 'Discovery source' }}
+                  </p>
+                  <p v-if="typeof source.endpoint === 'string'" class="font-mono text-slate-500">
+                    {{ source.endpoint }}
+                  </p>
+                  <p class="whitespace-pre-wrap text-rose-700 dark:text-rose-400">
+                    {{ typeof source.error === 'string' && source.error ? source.error : 'No error message recorded.' }}
+                  </p>
+                </li>
+              </ul>
+            </div>
+          </section>
+
+          <h3 class="font-medium">URL diagnostics</h3>
           <div class="flex flex-wrap gap-1.5">
             <UButton
               size="xs"
@@ -2227,6 +2270,13 @@ onUnmounted(() => {
             Loading scan item diagnostics...
           </p>
           <p
+            v-else-if="inspectError"
+            role="alert"
+            class="py-4 text-rose-700 dark:text-rose-400"
+          >
+            {{ inspectError }}
+          </p>
+          <p
             v-else-if="inspectItems.length === 0"
             class="py-4 text-slate-500"
           >
@@ -2242,7 +2292,7 @@ onUnmounted(() => {
               class="rounded border border-slate-200 p-2.5 dark:border-slate-800"
             >
               <div class="flex items-center justify-between gap-2">
-                <span class="font-mono text-[11px] text-slate-700 dark:text-slate-200">{{ item.normalized_url }}</span>
+                <span class="font-mono text-[11px] wrap-anywhere text-slate-700 dark:text-slate-200">{{ item.normalized_url }}</span>
                 <UBadge
                   :color="item.status === 'failed' ? 'error' : item.status === 'excluded' ? 'neutral' : 'success'"
                   variant="subtle"
@@ -2256,9 +2306,9 @@ onUnmounted(() => {
               </p>
               <p
                 v-if="item.error_detail || item.failure_reason"
-                class="mt-1 text-[11px] text-rose-600 dark:text-rose-400"
+                class="mt-1 text-[11px] whitespace-pre-wrap wrap-anywhere text-rose-600 dark:text-rose-400"
               >
-                {{ item.failure_reason }} — {{ item.error_detail }}
+                {{ [item.failure_reason, item.error_detail].filter(Boolean).join(' — ') }}
               </p>
             </div>
           </div>

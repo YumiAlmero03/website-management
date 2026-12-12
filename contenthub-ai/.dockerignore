@@ -1,0 +1,10 @@
+.git
+.env
+.env.*
+!.env.example
+storage
+docs
+frontend
+**/.DS_Store
+backend/.venv
+**/__pycache__

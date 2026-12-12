@@ -748,11 +748,14 @@ class SQLAlchemyEditorialRepository:
         if destination is None:
             return None
         medium, platform = destination
-        instructions = {
+        instructions: dict[str, Any] = {
             "medium_notes": medium.notes,
             "medium_ai_instructions": medium.ai_instructions or "",
             "platform": platform.key,
         }
+        if medium.article_min_words is not None and medium.article_max_words is not None:
+            instructions["article_min_words"] = medium.article_min_words
+            instructions["article_max_words"] = medium.article_max_words
         if topic.content_source_id is not None:
             sources = self.medium_sources(topic.website_id, medium.id, topic.content_source_id)
             if not sources:

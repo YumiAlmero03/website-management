@@ -407,6 +407,13 @@ onMounted(() => {
         <dl class="grid grid-cols-2 gap-2 rounded-md border border-default p-2.5 text-xs">
           <div><dt class="text-muted">Backlink limit</dt><dd>{{ formatAccountPostingLimit(medium, 'backlink_post') }}</dd></div>
           <div><dt class="text-muted">Random limit</dt><dd>{{ formatAccountPostingLimit(medium, 'random_post') }}</dd></div>
+          <div v-if="medium.category === 'editorial'">
+            <dt class="text-muted">Article length</dt>
+            <dd v-if="medium.article_min_words != null && medium.article_max_words != null">
+              {{ medium.article_min_words }}–{{ medium.article_max_words }} words
+            </dd>
+            <dd v-else>Default</dd>
+          </div>
         </dl>
         <p class="text-xs text-muted">Applies to all active websites</p>
         <p v-if="medium.ai_instructions" class="line-clamp-2 whitespace-pre-wrap text-xs text-muted">

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from urllib.parse import urljoin
+from xml.etree.ElementTree import ParseError
 
 from bs4 import BeautifulSoup
 from defusedxml.common import DefusedXmlException
@@ -198,7 +199,7 @@ class WebsiteAutoDiscovery:
                 content_type_header=resp.headers.get("content-type", ""),
             )
             return _local_tag(root.tag) in {"urlset", "sitemapindex"}
-        except (DefusedXmlException, ValueError, DiscoveryError, ResponseTooLargeError):
+        except (DefusedXmlException, ParseError, ValueError, DiscoveryError, ResponseTooLargeError):
             return False
 
     @staticmethod

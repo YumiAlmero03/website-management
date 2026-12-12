@@ -20,6 +20,12 @@ class RobotsDisallowedError(ScannerError):
 class DiscoveryError(ScannerError):
     """Raised when a discovery adapter fails to parse or reach its target."""
 
+    def __init__(
+        self, message: str, *, sources_failed: list[dict[str, object]] | None = None
+    ) -> None:
+        super().__init__(message)
+        self.sources_failed = sources_failed if sources_failed is not None else []
+
 
 class BrowserUnavailableError(ScannerError):
     """Raised when optional Playwright rendering is disabled or not installed."""

@@ -640,15 +640,15 @@ def test_article_generation_enforces_three_to_five_internal_links() -> None:
         list_approved_keyword_entries=lambda **_kw: (approved_entries, len(approved_entries))
     )
 
-    # Case 1: Model emits 7 internal links (including a duplicate) -> trimmed to max 5 distinct
+    # The worker keeps at most three approved internal destinations and preserves prose.
     provider.response = {
         "title": "Internal Link Cap Test",
         "seo_title": "Internal Link Cap Test",
-        "meta_description": "Verify article generation trims internal links above 5.",
+        "meta_description": "Verify article generation trims internal links above three.",
         "body_html": (
             "<h2>Overview</h2>"
-            '<p>Visit <a href="https://example.test/">example home</a>, '
-            '<a href="https://example.test/guides">beginner guides</a>, '
+            '<p>Visit <a href="https://example.test/guides">beginner guides</a>, '
+            '<a href="https://example.test/">example home</a>, '
             '<a href="https://example.test/slots">slot strategy</a>, and '
             '<a href="https://example.test/bonuses">welcome bonuses</a>. '
             + ("Helpful guidance for readers. " * 35)
@@ -665,19 +665,20 @@ def test_article_generation_enforces_three_to_five_internal_links() -> None:
     }
     done = service.execute_job(_enqueue(service).id)
     assert done.status == "completed"
-    # Context supplied to LLM was capped at 5 approved links
     prompt_ctx = json.loads(provider.last_kwargs["user_prompt"])
-    assert len(prompt_ctx["approved_internal_links"]) == 5
+    assert len(prompt_ctx["approved_internal_links"]) == 3
+    assert prompt_ctx["approved_internal_links"][0]["url"] == "https://example.test/"
 
     soup = BeautifulSoup(editorial_repo.article.body_html, "html.parser")
     hrefs = [str(a["href"]) for a in soup.find_all("a", href=True)]
     internal_hrefs = [h for h in hrefs if "example.test" in h]
-    assert len(internal_hrefs) == 5
-    assert len(set(internal_hrefs)) == 5
+    assert len(internal_hrefs) == 3
+    assert len(set(internal_hrefs)) == 3
+    assert internal_hrefs[0] == "https://example.test/"
     assert "https://external.org/ref" in hrefs
     assert "common questions" in soup.get_text(" ")
 
-    # Case 2: Model emits 0 internal links -> post-processing ensures at least 3 distinct links
+    # The fallback inserts two distinct approved links when generation omits them.
     service2, _ai2, editorial_repo2, provider2 = _service()
     service2.keyword_approval_repo = SimpleNamespace(
         list_approved_keyword_entries=lambda **_kw: (approved_entries, len(approved_entries))
@@ -685,7 +686,7 @@ def test_article_generation_enforces_three_to_five_internal_links() -> None:
     provider2.response = {
         "title": "Internal Link Minimum Test",
         "seo_title": "Internal Link Minimum Test",
-        "meta_description": "Verify article generation ensures at least 3 internal links.",
+        "meta_description": "Verify article generation ensures at least two internal links.",
         "body_html": (
             "<h2>Getting Started</h2>"
             "<p>Check example home and read beginner guides for clear slot strategy. "
@@ -699,8 +700,41 @@ def test_article_generation_enforces_three_to_five_internal_links() -> None:
     internal_hrefs2 = [
         str(a["href"]) for a in soup2.find_all("a", href=True) if "example.test" in str(a["href"])
     ]
-    assert 3 <= len(internal_hrefs2) <= 5
+    assert 2 <= len(internal_hrefs2) <= 3
+    assert internal_hrefs2[0] == "https://example.test/"
     assert len(set(internal_hrefs2)) == len(internal_hrefs2)
+
+
+def test_article_generation_removes_repeated_anchors_and_unapproved_links() -> None:
+    from bs4 import BeautifulSoup
+
+    target = "https://example.test/"
+    guides = "https://example.test/guides"
+    other = "https://example.test/other"
+    body = (
+        f'<p>Start at <a href="{target}">Example Site</a>. '
+        f'Compare the <a href="{guides}"> EXAMPLE  site </a> with '
+        f'<a href="{other}">unapproved content</a>.</p>'
+    )
+    topic = SimpleNamespace()
+    output = AiGenerationService._ensure_backlink_anchor(
+        body,
+        topic,
+        internal_links=[
+            {"url": target, "anchor": "Example Site"},
+            {"url": guides, "anchor": "beginner guide"},
+        ],
+        website_domain="example.test",
+    )
+    anchors = BeautifulSoup(output, "html.parser").find_all("a")
+    assert [(a["href"], a.get_text(strip=True)) for a in anchors] == [
+        (target, "Example Site"),
+        (guides, "beginner guide"),
+    ]
+    without_approvals = AiGenerationService._ensure_backlink_anchor(
+        body, topic, internal_links=[], website_domain="example.test",
+    )
+    assert not BeautifulSoup(without_approvals, "html.parser").find_all("a")
 
 
 def test_article_regeneration_replaces_existing_draft_bypasses_cache_and_blocks_published() -> None:

@@ -11,6 +11,7 @@ from app.services.editorial.blog_links import (
     MAX_BLOG_INTERNAL_LINKS,
     MIN_BLOG_INTERNAL_LINKS,
     BlogLink,
+    anchor_identity,
     descriptive_anchor,
     link_url_identity,
     valid_article_url,
@@ -96,6 +97,7 @@ def validate_blog_article(
     ending_section: str,
     incomplete: bool = False,
     verified_reference_urls: Sequence[str] | None = None,
+    legacy_internal_links: bool = False,
     minimum_word_count: int = 0,
 ) -> list[str]:
     issues = validate_blog_titles(
@@ -168,6 +170,7 @@ def validate_blog_article(
             website_domain,
             approved_links,
             verified_reference_urls,
+            legacy_internal_links=legacy_internal_links,
         )
     )
     if _PLACEHOLDER.search(markdown):
@@ -280,6 +283,8 @@ def _link_issues(
     domain: str,
     approved_links: Sequence[BlogLink | Mapping[str, Any]],
     verified_reference_urls: Sequence[str] | None,
+    *,
+    legacy_internal_links: bool,
 ) -> list[str]:
     issues = []
     approved: dict[str, tuple[str, str]] = {}
@@ -296,6 +301,7 @@ def _link_issues(
     external = set(verified_reference_urls) if verified_reference_urls is not None else None
     internal: list[str] = []
     kinds: list[str] = []
+    used_anchors: set[str] = set()
     for match in MARKDOWN_LINK.finditer(markdown):
         anchor, url = markdown_link_parts(match)
         if not descriptive_anchor(_prose(anchor)):
@@ -311,6 +317,13 @@ def _link_issues(
             continue
         identity = link_url_identity(url)
         internal.append(identity)
+        anchor_key = anchor_identity(_prose(anchor))
+        if not legacy_internal_links and anchor_key in used_anchors:
+            issues.append(
+                f"Use different anchor text for each internal link. Repeated: “{anchor}”."
+            )
+        if anchor_key:
+            used_anchors.add(anchor_key)
         target = approved.get(identity)
         if target is None or url != target[0]:
             issues.append(f"Internal link “{url}” does not match an approved Content Library URL.")
@@ -319,16 +332,15 @@ def _link_issues(
     unparsed = MARKDOWN_LINK.sub("", markdown)
     if re.search(r"\]\s*\(|\]\s*\[|<\s*a\b|https?://|^ {0,3}\[[^\]]+\]:", unparsed, re.I | re.M):
         issues.append("Write each link as [descriptive anchor text](absolute URL) in Markdown.")
-    if (
-        not (MIN_BLOG_INTERNAL_LINKS <= len(internal) <= MAX_BLOG_INTERNAL_LINKS)
-        or len(set(internal)) != len(internal)
-    ):
+    minimum = 3 if legacy_internal_links else MIN_BLOG_INTERNAL_LINKS
+    maximum = 5 if legacy_internal_links else MAX_BLOG_INTERNAL_LINKS
+    if not (minimum <= len(internal) <= maximum) or len(set(internal)) != len(internal):
         issues.append(
-            f"Use {MIN_BLOG_INTERNAL_LINKS} to {MAX_BLOG_INTERNAL_LINKS} distinct internal "
+            f"Use {minimum} to {maximum} distinct internal "
             f"Markdown links. Found {len(internal)} links across {len(set(internal))} URLs."
         )
     if (
-        MIN_BLOG_INTERNAL_LINKS <= len(approved) <= MAX_BLOG_INTERNAL_LINKS
+        minimum <= len(approved) <= maximum
         and set(internal) != set(approved)
     ):
         missing = len(set(approved) - set(internal))
@@ -341,6 +353,8 @@ def _link_issues(
         issues.append(
             f"Expected 1 approved homepage link. Found {kinds.count('homepage')}."
         )
+    elif not legacy_internal_links and internal[0] not in home_urls:
+        issues.append("Use the homepage as the first internal link.")
     intro_home = sum(
         link_url_identity(markdown_link_parts(match)[1]) in home_urls
         for match in MARKDOWN_LINK.finditer(intro)

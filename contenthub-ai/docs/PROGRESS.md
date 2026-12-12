@@ -3,7 +3,7 @@
 ## Current Phase
 - **Active Phase:** Phase 6.1 — Medium Management and Content Sources
 - **Status:** Phase 6.1 is locally verified. Production deployment and live provider checks remain pending. Phase 5 administrator QA remains deferred.
-- **Last Updated:** 2026-12-10
+- **Last Updated:** 2026-12-12
 - **Phase 3 Formal QA Audit:** **PASS** — see [docs/PHASE_3_VERIFICATION.md](./PHASE_3_VERIFICATION.md) (verified live Gemini `gemini-3.5-flash-lite`, live LocalAI `:8081` reasoning-model keyword refinement fix + offline fallback, isolated MySQL `8.0.45` E2E cache/draft/Resource Guardian flow, `86` backend tests + `22` Vitest tests + authenticated headless Chrome walkthrough).
 
 ## Completed Tasks
@@ -13,6 +13,8 @@
 ### Phase 2 & Phase 2.1 — Website-Centric Monitoring, Discovery & Universal Content Library
 - **Merged Brand into Website Management (`20261127_0003`):** Website-owned brand profile, custom `website_categories`, isolated per-source conditional ETag/Last-Modified discovery caching, two-phase resumable scanning, deterministic URL classification + manual overrides, and 7-tab Universal Content Library (`/content-library`).
 - **Website workspace performance and Keyword Bank:** The overview loads independently from tab data, scan polling requests history, and content totals use SQL aggregates. The content list reuses keyword matches per website. The Keyword Bank combines manual and content keywords with search and paginated pills. Bygame's local 25-item content benchmark fell from about 15 seconds to under one second.
+- **Scan History diagnostics (2026-12-12)** added View Logs for scan errors, failed discovery sources, and per-URL diagnostics. Discovery errors raised before URL extraction now preserve source details. Ruff, Nuxt typecheck, and the production build passed. Backend tests reported 328 passed and 28 live MySQL tests skipped. All 60 frontend tests passed. A browser check with fixtures covered the log panel and older scans with missing details. The rebuilt local Docker stack passed sign-in, API health, and scan diagnostics access checks.
+- **Automatic sitemap discovery (2026-12-12)** skips guessed sitemap URLs that return malformed XML or another format. The Full Scan regression verified discovery and extraction through an alternate valid sitemap. A live discovery check skipped the HTML response at `/sitemap.xml` and found two other sitemaps after rebuilding the local Docker backend. Ruff passed and pytest reported 329 passed with 28 live MySQL tests skipped.
 
 ### Phase 3 — Gemini AI Engine, Social Profiles & SEO Content Approval
 - **Incremental Schema & Seeds (`20261127_0004` + `20261127_0005`):**
@@ -185,12 +187,14 @@
   MySQL schema. Ruff, 188 non-MySQL backend tests, seven isolated MySQL tests,
   43 frontend tests, type checking, a production build, and authenticated
   Chrome passed.
+- On 2026-12-12, fixed a Medium editor crash caused by numeric posting-count input and stopped Enter in the count fields from submitting the form. Chrome verified that typing and pressing Enter keep the dialog open, the weekly total updates, and saving submits the new count. All 60 frontend tests, type checking, the production build, and the local Docker web smoke check passed.
 
 ### 2026-12-07 · Blog Planner internal links and single-pass generation
 
 - Added title and keyword preflight, cached LocalAI link relevance, administrator replacement links, and required research for current and sports topics. Drafts and topics surface missing evidence in Articles and Keyword Research.
 - Website articles now use one structured Gemini request after preflight. Python validates the complete Markdown response. Incomplete responses and writing rule violations go to Needs Review, where the administrator can edit or confirm Fix with AI.
 - Added `20261207_0021` for generation selections, research provenance, and validation results. Applied it to the isolated MySQL test schema. Ruff, 244 non-MySQL backend tests, five selected MySQL regressions, 47 frontend tests, Nuxt type checking and build, and local smoke checks passed. See the [Blog Planner workflow](./BLOG_PLANNER.md) and [verification report](./PHASE_5_VERIFICATION.md#blog-planner-verification-december-7-2026).
+- On 2026-12-12, reduced new website article drafts to two or three internal links, with the homepage first and unique anchor text. Added optional article word ranges to Editorial Mediums in migration `20261212_0026`. Generation validates the rendered word count when a range is set. Chrome fixture checks covered manual link selection and entering, saving, and clearing a Medium range. Ruff, 341 backend tests, all 60 frontend tests, type checking, and the frontend build passed. The backend suite skipped 28 live MySQL tests. Applied the migration and checked frontend, API health, and Medium API authorization in local Docker.
 
 ### 2026-12-07 · Phase 6.2 Backlink Indexing Manager
 

@@ -341,22 +341,22 @@ def validate_article_seo(
                 internal_links += 1
             else:
                 external_links += 1
-        if 3 <= internal_links <= 5:
+        if 2 <= internal_links <= 3:
             link_status = "passed"
             link_message = (
-                f"Found {internal_links} internal link(s) (target: 3-5); "
+                f"Found {internal_links} internal link(s) (target: 2-3); "
                 f"{external_links} external link(s)."
             )
-        elif internal_links > 5:
+        elif internal_links > 3:
             link_status = "warning"
             link_message = (
-                f"Found {internal_links} internal link(s); keep internal links between 3 and 5 "
+                f"Found {internal_links} internal link(s); keep internal links between 2 and 3 "
                 f"({external_links} external link(s))."
             )
         else:
             link_status = "warning"
             link_message = (
-                f"Found {internal_links} internal link(s); target 3 to 5 internal links "
+                f"Found {internal_links} internal link(s); target 2 to 3 internal links "
                 f"({external_links} external link(s))."
             )
         add("internal_links", link_status, link_message)

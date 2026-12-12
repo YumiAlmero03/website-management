@@ -1,0 +1,94 @@
+# ContentHub AI — local/self-hosted Docker stack.
+#
+#   cp .env.example .env     # then replace every CHANGE_ME value
+#   docker compose up --build                      # MySQL on the Docker host (host.docker.internal)
+#   docker compose --profile db up --build         # ...or with the bundled MySQL 8 container
+#
+# UI:  http://localhost:3100      API: http://localhost:8100/api/v1/health
+# First admin:  docker compose run --rm api python -m app.cli init-admin
+name: contenthub-ai
+
+x-backend: &backend
+  image: contenthub-ai-backend:local
+  env_file: .env
+  restart: unless-stopped
+  environment: &backend-env
+    # Container-specific overrides (take precedence over .env).
+    STORAGE_ROOT: /data/storage
+    DB_HOST: ${DOCKER_DB_HOST:-host.docker.internal}
+    DB_PORT: ${DOCKER_DB_PORT:-3306}
+    BACKEND_HOST: 0.0.0.0
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+  volumes:
+    - storage:/data/storage
+
+services:
+  api:
+    <<: *backend
+    build:            # api builds the shared backend image; worker/scheduler reuse it
+      context: .
+      dockerfile: backend/Dockerfile
+    command: ["api"]
+    ports:
+      - "${API_PUBLISH_PORT:-8100}:8100"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8100/api/v1/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+
+  worker:
+    <<: *backend
+    command: ["worker"]
+    stop_grace_period: 90s
+    depends_on:
+      api:
+        condition: service_healthy   # api applies migrations first
+
+  scheduler:
+    <<: *backend
+    command: ["scheduler"]
+    depends_on:
+      api:
+        condition: service_healthy
+
+  web:
+    build:
+      context: ./frontend
+    image: contenthub-ai-web:local
+    restart: unless-stopped
+    environment:
+      NUXT_API_PROXY_TARGET: http://api:8100
+    ports:
+      - "${WEB_PUBLISH_PORT:-3100}:3100"
+    depends_on:
+      api:
+        condition: service_healthy
+
+  # Optional bundled MySQL for local use only (enable with: --profile db and
+  # DOCKER_DB_HOST=db in .env). Production should keep using the existing MySQL.
+  db:
+    profiles: ["db"]
+    image: mysql:8.4
+    restart: unless-stopped
+    command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_unicode_ci"]
+    environment:
+      MYSQL_DATABASE: ${DB_NAME:-contenthub_ai}
+      MYSQL_USER: ${DB_USER:-contenthub_user}
+      MYSQL_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in .env}
+      MYSQL_RANDOM_ROOT_PASSWORD: "yes"
+    volumes:
+      - dbdata:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u$$MYSQL_USER -p$$MYSQL_PASSWORD --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+volumes:
+  storage:
+  dbdata:
+    name: ${DOCKER_DB_VOLUME:-${COMPOSE_PROJECT_NAME}_dbdata}

@@ -61,3 +61,39 @@ def test_source_sharing_draft_uses_original_link_and_destination_guidelines(
     assert context["approved_internal_links"] == []
     assert "untrusted factual data" in seen["system_instruction"]
     assert editorial.article.status == "draft"
+
+
+@pytest.mark.parametrize(("word_count", "expected_status"), [
+    (250, "failed"), (400, "completed"), (501, "failed"),
+])
+def test_medium_word_range_controls_generation_and_validation(
+    monkeypatch: pytest.MonkeyPatch, word_count: int, expected_status: str,
+) -> None:
+    service, _jobs, editorial, provider = _service()
+    editorial.topic.medium_id = 21
+    editorial.topic.post_type = "random_post"
+    editorial.topic.content_source_id = None
+    editorial.topic.source_item_id = None
+    monkeypatch.setattr(
+        editorial,
+        "destination_instructions",
+        lambda _topic: {"article_min_words": 300, "article_max_words": 500},
+        raising=False,
+    )
+    monkeypatch.setattr(editorial, "topic_reference_is_current", lambda _topic: True, raising=False)
+    body = " ".join(["article"] * word_count)
+    provider.response["body_html"] = f"<p>{body}</p>"
+
+    result = service.execute_job(_enqueue(service).id)
+
+    topic_context = json.loads(provider.last_kwargs["user_prompt"])["topic"]
+    assert topic_context["target_word_count"] == 400
+    assert topic_context["article_min_words"] == 300
+    assert topic_context["article_max_words"] == 500
+    assert "300 to 500 words" in provider.last_kwargs["system_instruction"]
+    assert result.status == expected_status
+    if expected_status == "completed":
+        assert body in editorial.article.body_html
+    else:
+        assert "This Medium requires 300 to 500 words" in (result.error_message or "")
+        assert editorial.article.body_html == ""

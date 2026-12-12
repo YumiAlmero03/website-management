@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from bs4 import BeautifulSoup
 
 from app.config import Settings
+from app.core.logging import redact_text
 from app.models.website import Website
 from app.models.website_url_rule import WebsiteUrlRule
 from app.services.scanner.base import (
@@ -149,9 +150,13 @@ class WebsiteDiscoveryManager:
                     endpoint_states=endpoint_etag_map if scan_mode == "incremental" else None,
                 )
             except (DiscoveryError, BrowserUnavailableError) as exc:
-                err_msg = str(exc)
+                err_msg = redact_text(str(exc))
                 sources_failed.append(
-                    {"source_type": source_type, "endpoint": endpoint, "error": err_msg[:300]}
+                    {
+                        "source_type": source_type,
+                        "endpoint": redact_text(endpoint),
+                        "error": err_msg[:300],
+                    }
                 )
                 endpoint_records.append(
                     EndpointFetchRecord(
@@ -162,7 +167,7 @@ class WebsiteDiscoveryManager:
                 )
                 warnings.append(f"{source_type} ({endpoint}): {err_msg}")
                 if website.single_source_only and (website.discovery_method or "auto") != "auto":
-                    raise DiscoveryError(err_msg) from exc
+                    raise DiscoveryError(err_msg, sources_failed=sources_failed) from exc
                 continue
 
             any_succeeded = True
@@ -262,7 +267,8 @@ class WebsiteDiscoveryManager:
         if not any_succeeded and sources_failed and len(merged_by_url) == 0:
             raise DiscoveryError(
                 f"All discovery sources failed for {website.domain}. "
-                f"Last error: {sources_failed[-1]['error']}"
+                f"Last error: {sources_failed[-1]['error']}",
+                sources_failed=sources_failed,
             )
 
         included, excluded = self._filter_and_classify_all(

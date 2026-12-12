@@ -34,6 +34,10 @@ from app.services.editorial.blog_article import (
     selected_blog_titles,
 )
 from app.services.editorial.blog_links import (
+    MAX_ADDITIONAL_BLOG_LINKS,
+    MAX_BLOG_INTERNAL_LINKS,
+    MIN_ADDITIONAL_BLOG_LINKS,
+    MIN_BLOG_INTERNAL_LINKS,
     BlogLinkReviewError,
     BlogLinkService,
     valid_article_url,
@@ -183,7 +187,7 @@ class BlogGenerationWorkflow:
             by_id = {candidate.content_id: candidate for candidate in candidates}
             combined_ids = page_ids + blog_ids
             if (
-                not (2 <= len(combined_ids) <= 4)
+                not (MIN_ADDITIONAL_BLOG_LINKS <= len(combined_ids) <= MAX_ADDITIONAL_BLOG_LINKS)
                 or len(set(combined_ids)) != len(combined_ids)
                 or any(
                     item not in by_id or by_id[item].content_type not in {"page", "game_page"}
@@ -195,12 +199,13 @@ class BlogGenerationWorkflow:
                 )
             ):
                 raise ValidationAppError(
-                    "Select 2 to 4 distinct pages or blog posts (3 to 5 internal links total "
+                    "Select 1 to 2 distinct pages or blog posts (2 to 3 internal links total "
                     "including the homepage)."
                 )
             manual_ids = combined_ids
             previous_selection = state.get("manual_content_ids")
             state["manual_content_ids"] = manual_ids
+            state["link_policy_version"] = 2
             if self.service._article_has_body(article) and (
                 previous_selection != manual_ids
                 and set(manual_ids)
@@ -299,10 +304,13 @@ class BlogGenerationWorkflow:
                 issues.append(f"Selected Content Library link #{content_id} is no longer eligible.")
             else:
                 selected.append(candidate.to_dict())
-        if not (3 <= len(selected) <= 5):
+        legacy_internal_links = state.get("link_policy_version") is None
+        minimum = 3 if legacy_internal_links else MIN_BLOG_INTERNAL_LINKS
+        maximum = 5 if legacy_internal_links else MAX_BLOG_INTERNAL_LINKS
+        if not minimum <= len(selected) <= maximum:
             issues.append(
-                "Select 2 to 4 eligible pages or blog posts (3 to 5 internal links total "
-                "including the homepage)."
+                f"Select {minimum - 1} to {maximum - 1} eligible pages or blog posts "
+                f"({minimum} to {maximum} internal links total including the homepage)."
             )
         issues.extend(
             validate_blog_article(
@@ -315,6 +323,7 @@ class BlogGenerationWorkflow:
                 approved_links=selected,
                 ending_section=state.get("ending_section", "conclusion"),
                 verified_reference_urls=[item["url"] for item in state.get("references", [])],
+                legacy_internal_links=legacy_internal_links,
                 minimum_word_count=300,
             )
         )
@@ -413,16 +422,22 @@ class BlogGenerationWorkflow:
                 },
             },
         )
+        manual_ids = state.get("manual_content_ids")
+        if manual_ids is not None:
+            manual_ids = manual_ids[:MAX_ADDITIONAL_BLOG_LINKS]
         try:
             links = self.link_service().select(
                 site,
                 **self.link_context(article, topic),
                 search_intent=topic.search_intent,
-                manual_content_ids=state.get("manual_content_ids"),
+                manual_content_ids=manual_ids,
             )
         except BlogLinkReviewError as exc:
             return self._finish(job, article, topic, state, exc.issues, preflight=True)
         state["links"] = [link.to_dict() for link in links]
+        state["link_policy_version"] = 2
+        if manual_ids is not None:
+            state["manual_content_ids"] = manual_ids
         research = BlogResearchService(
             getattr(self.editorial_repo, "db", None),
             self.settings,

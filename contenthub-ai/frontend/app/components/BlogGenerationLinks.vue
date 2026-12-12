@@ -56,7 +56,7 @@ function linkOptions(options: LinkCandidate[], selected: number[]) {
     label: candidate.title || candidate.url,
     description: candidate.url,
     value: candidate.website_content_id,
-    disabled: totalAdditionalSelected.value >= 4 && !selected.includes(candidate.website_content_id),
+    disabled: totalAdditionalSelected.value >= 2 && !selected.includes(candidate.website_content_id),
   }))
 }
 
@@ -71,7 +71,7 @@ const blogOptions = computed(() => linkOptions(
 const canSave = computed(() => {
   const ids = [...pages.value, ...blogs.value]
   const urls = ids.map(id => candidates.value.find(candidate => candidate.website_content_id === id)?.url)
-  return ids.length >= 2 && ids.length <= 4
+  return ids.length >= 1 && ids.length <= 2
     && urls.every(Boolean) && new Set(urls).size === ids.length
     && Boolean(setup.value?.homepage_url) && !urls.includes(setup.value?.homepage_url ?? '')
 })
@@ -179,10 +179,10 @@ watch(() => props.generationActive, (active) => {
           </li>
         </ul>
         <form v-if="canReplace" class="space-y-3" @submit.prevent="saveLinks">
-          <p class="text-sm text-muted">Choose 2 to 4 relevant pages or blog posts from the Content Library (3 to 5 internal links total including the homepage).</p>
+          <p class="text-sm text-muted">Choose one or two relevant pages or blog posts. The homepage is the first of 2–3 internal links.</p>
           <div class="grid gap-3 md:grid-cols-2">
             <div class="min-w-0 space-y-1">
-              <label for="blog-generation-pages" class="block text-sm">Pages and game pages ({{ pages.length }} selected · {{ totalAdditionalSelected + 1 }}/5 total)</label>
+              <label for="blog-generation-pages" class="block text-sm">Pages and game pages ({{ pages.length }} selected · {{ totalAdditionalSelected + 1 }}/3 total)</label>
               <USelectMenu
                 id="blog-generation-pages"
                 v-model="pages"
@@ -212,8 +212,8 @@ watch(() => props.generationActive, (active) => {
               />
             </div>
           </div>
-          <p v-if="pageOptions.length + blogOptions.length < 2" class="text-sm text-muted">
-            The Content Library has fewer than two eligible pages or blog posts to reach the 3 to 5 internal link target.
+          <p v-if="!candidates.length" class="text-sm text-muted">
+            Add an eligible page or blog post to the Content Library to reach the two-link minimum.
           </p>
           <UButton type="submit" size="sm" color="neutral" variant="outline" :disabled="disabled || saveDisabled || loading || !canSave" :loading="saving">
             Save replacement links

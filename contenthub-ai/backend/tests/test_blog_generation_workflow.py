@@ -28,6 +28,7 @@ LINKS = [
     BlogLink(4, "https://example.test/blog/notes", "blog_post", "Planning notes",
              "planning notes", "Related example", "Explains how to plan further practice."),
 ]
+GENERATION_LINKS = [LINKS[0], LINKS[1], LINKS[4]]
 
 MARKDOWN = """A test topic grows clearer with the [site handbook](https://example.test/).
 Start with one idea you can explain to someone who has never tried the exercise.
@@ -37,7 +38,7 @@ The short session lets you check your understanding before you add another conce
 ## Choose a starting point
 
 Compare the [practice guide](https://example.test/practice) and
-[scenario catalog](https://example.test/games/scenarios) before choosing an exercise.
+scenario catalog before choosing an exercise.
 Look at the materials and choose an activity you can finish with the tools you already have.
 Write the goal in one line and keep that line beside your notes.
 A clear goal gives you a useful way to judge the result afterward.
@@ -49,7 +50,7 @@ A small task still teaches you something if you can describe what worked.
 
 ### Read a related example
 
-A test keyword appears in the [worked example](https://example.test/blog/example).
+A test keyword appears in the worked example.
 Read the [planning notes](https://example.test/blog/notes) for further exercises.
 Follow the order shown in the first example and mark any step that needs a second look.
 When you read the second example, watch for the detail that changes the answer.
@@ -77,7 +78,7 @@ def strict_blog(monkeypatch: pytest.MonkeyPatch):
     service, ai_repo, repo, provider = _service()
     repo.article.title = "Test topic"
     repo.topic.content_source_id = None
-    select_links = Mock(return_value=LINKS)
+    select_links = Mock(return_value=GENERATION_LINKS)
     prepare_research = Mock(return_value=BlogResearchResult(required=False, sports=False))
     link_service = SimpleNamespace(
         select=select_links, homepage=lambda _site: LINKS[0],
@@ -127,7 +128,7 @@ def test_blog_generation_uses_one_complete_request_and_reuses_draft(strict_blog)
     assert finished.result_summary["total_measured_tokens"] == 600
     assert repo.article.status == "draft"
     assert repo.article.body_markdown == MARKDOWN.strip()
-    assert repo.article.body_html.count("<a href=") == 5
+    assert repo.article.body_html.count("<a href=") == len(GENERATION_LINKS)
     assert _enqueue(service).id == queued.id
     assert provider.calls == 1
     assert len(ai_repo.logs) == 1
@@ -138,7 +139,7 @@ def test_blog_generation_uses_one_complete_request_and_reuses_draft(strict_blog)
     assert prompt["primary_keyword"] == "test topic"
     assert prompt["selected_ending"] == "Conclusion"
     assert [link["url"] for link in prompt["approved_internal_links"]] == [
-        link.url for link in LINKS
+        link.url for link in GENERATION_LINKS
     ]
 
 
@@ -200,7 +201,7 @@ def test_invalid_blog_draft_is_saved_without_automatic_repair(strict_blog) -> No
     assert repo.article.status == "needs_review"
     assert repo.article.body_markdown == provider.response["body_markdown"].strip()
     issues = repo.article.blog_generation_json["issues"]
-    assert "Include all 5 selected approved internal links once each (missing 1)." in issues
+    assert "Include all 3 selected approved internal links once each (missing 1)." in issues
     assert finished.result_summary["validation_issues"] == issues
     with pytest.raises(ConflictError, match="Fix with AI"):
         service.retry_job(queued.id, user_id=11, ip_address="127.0.0.1", dispatch=False)
@@ -260,10 +261,10 @@ def test_manual_link_selection_unblocks_generation_after_authorized_fix(strict_b
 
     with pytest.raises(ValidationAppError):
         workflow.link_selection(7, 3, selection=([1, 3], [2, 4]), user_id=11)
-    selected = workflow.link_selection(7, 3, selection=([1, 2], [3, 4]), user_id=11)
+    selected = workflow.link_selection(7, 3, selection=([1], [4]), user_id=11)
 
-    assert selected["page_ids"] == [1, 2]
-    assert selected["blog_ids"] == [3, 4]
+    assert selected["page_ids"] == [1]
+    assert selected["blog_ids"] == [4]
     assert selected["homepage_url"] == LINKS[0].url
     assert provider.calls == 0
     assert repo.topic.status == "needs_review"
@@ -271,7 +272,7 @@ def test_manual_link_selection_unblocks_generation_after_authorized_fix(strict_b
     select_links.side_effect = None
     fixed = service.execute_job(_enqueue_fix(service).id)
 
-    assert select_links.call_args.kwargs["manual_content_ids"] == [1, 2, 3, 4]
+    assert select_links.call_args.kwargs["manual_content_ids"] == [1, 4]
     assert fixed.status == "completed"
     assert repo.topic.status == "approved"
     assert "blog_generation_issues" not in repo.topic.brief_json
@@ -353,7 +354,7 @@ def test_banned_word_draft_requires_explicit_correction_in_the_same_workflow(str
 
     assert corrected.status == "completed"
     assert corrected.result_summary["gemini_requests"] == 1
-    assert repo.article.body_html.count("<a href=") == 5
+    assert repo.article.body_html.count("<a href=") == len(GENERATION_LINKS)
     assert repo.article.banned_word_violations_json == []
 
 

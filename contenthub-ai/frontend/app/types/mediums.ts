@@ -34,6 +34,8 @@ export interface MediumInput extends MediumPostingLimitInput {
   profile_url: string | null
   notes: string
   ai_instructions: string | null
+  article_min_words?: number | null
+  article_max_words?: number | null
   is_active: boolean
   assigned_website_ids: number[]
 }

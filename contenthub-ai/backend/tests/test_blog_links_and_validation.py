@@ -143,11 +143,11 @@ def _site() -> Website:
 
 def test_auto_links_send_ids_and_reuse_cached_relevance() -> None:
     ai = _AiRepo()
-    localai = _LocalAI([2, 3, 4, 5])
+    localai = _LocalAI([2, 4])
     service = BlogLinkService(None, Settings(), ai, localai, link_repo=_Links())
     site = _site()
     selected = service.select(site, **_selection_args())
-    assert [link.content_id for link in selected] == [1, 2, 3, 4, 5]
+    assert [link.content_id for link in selected] == [1, 2, 4]
     assert selected[0].url == "https://www.climbing.test/"
     assert selected[1].url == "https://www.climbing.test/lessons/"
     assert selected[1].anchor_text == "guided climbing lessons"
@@ -159,26 +159,25 @@ def test_auto_links_send_ids_and_reuse_cached_relevance() -> None:
 
 
 def test_link_review_rejects_invented_ids_and_allows_manual_replacements() -> None:
-    localai = _LocalAI([2, 3, 4, 999])
+    localai = _LocalAI([2, 999])
     service = BlogLinkService(None, Settings(), _AiRepo(), localai, link_repo=_Links())
     site = _site()
     with pytest.raises(BlogLinkReviewError, match="could not verify"):
         service.select(site, **_selection_args())
     with pytest.raises(BlogLinkReviewError, match="distinct eligible"):
-        service.select(site, **_selection_args(), manual_content_ids=[2, 3, 4, 4])
-    localai.selection = [2, 4]
-    selected = service.select(site, **_selection_args(), manual_content_ids=[2, 3, 4, 5])
+        service.select(site, **_selection_args(), manual_content_ids=[2, 2])
+    localai.selection = [2]
+    selected = service.select(site, **_selection_args(), manual_content_ids=[2, 3])
     assert selected[1].anchor_text == "guided climbing lessons"
     assert selected[2].relevance_reason.startswith("Administrator selected this replacement")
-    assert {candidate["content_id"] for candidate in localai.prompt["candidates"]} == {2, 3, 4, 5}
+    assert {candidate["content_id"] for candidate in localai.prompt["candidates"]} == {2, 3}
     assert localai.calls == 2
 
 
 def test_link_review_reports_shortfalls_before_model_requests() -> None:
     links = _Links()
-    # Remove homepage and leave only 1 eligible additional candidate (<2 required for 3-5 total)
-    links.rows = [row for row in links.rows if row.content_id not in {1, 3, 4, 5}]
-    localai = _LocalAI([2, 3, 4, 5])
+    links.rows = []
+    localai = _LocalAI([2])
     service = BlogLinkService(None, Settings(), _AiRepo(), localai, link_repo=links)
 
     with pytest.raises(BlogLinkReviewError) as error:
@@ -187,7 +186,7 @@ def test_link_review_reports_shortfalls_before_model_requests() -> None:
     assert localai.calls == 0
 
 
-def test_blog_planner_accepts_three_to_five_internal_links_and_rejects_out_of_range() -> None:
+def test_blog_planner_accepts_two_to_three_internal_links_and_prioritizes_homepage() -> None:
     localai = _LocalAI([2, 4])
     service = BlogLinkService(None, Settings(), _AiRepo(), localai, link_repo=_Links())
     selected_three = service.select(_site(), **_selection_args())
@@ -208,22 +207,40 @@ Work on [belay practice](https://www.climbing.test/belaying/) with a trained par
 
 Follow [climbing safety guidance](https://guide.test/safety) during practice.
 """
-    assert _validate(three_link_article, approved_links=selected_three) == []
+    assert _validate(
+        three_link_article, approved_links=selected_three, legacy_internal_links=False,
+    ) == []
 
-    # Fewer than 3 internal links fails validation
     two_link_article = three_link_article.replace(
         "[belay practice](https://www.climbing.test/belaying/)", "belay practice"
     )
-    two_issues = _validate(two_link_article, approved_links=selected_three)
-    assert any("3 to 5 distinct internal" in issue for issue in two_issues)
-
-    # More than 5 internal links fails validation
-    six_link_article = (
-        _ARTICLE
-        + "\nExtra [bonus route](https://www.climbing.test/extra-route/) link.\n"
+    assert _validate(
+        two_link_article, approved_links=selected_three[:2], legacy_internal_links=False,
+    ) == []
+    localai.selection = [2]
+    one_candidate_links = BlogLinkService(
+        None, Settings(), _AiRepo(), localai, link_repo=_Links(),
     )
-    six_issues = _validate(six_link_article)
-    assert any("3 to 5 distinct internal" in issue for issue in six_issues)
+    assert [item.content_id for item in one_candidate_links.select(
+        _site(), **_selection_args(), manual_content_ids=[2],
+    )] == [1, 2]
+    assert any(
+        "2 to 3 distinct internal" in issue
+        for issue in _validate(
+            _ARTICLE, approved_links=selected_three, legacy_internal_links=False,
+        )
+    )
+    page_link = "[guided climbing lessons](https://www.climbing.test/lessons/)"
+    bad_order = three_link_article.replace(
+        f"Use {page_link}", "Use guided climbing lessons"
+    ).replace("Read [Climbing Lab]", f"Read {page_link} and [Climbing Lab]")
+    assert any("homepage as the first" in issue for issue in _validate(
+        bad_order, approved_links=selected_three, legacy_internal_links=False,
+    ))
+    repeated_anchor = three_link_article.replace("[guided climbing lessons]", "[CLIMBING   LAB]")
+    assert any("different anchor text" in issue for issue in _validate(
+        repeated_anchor, approved_links=selected_three, legacy_internal_links=False,
+    ))
 
 
 _ARTICLE = """
@@ -257,6 +274,7 @@ def _validate(article: str, **kwargs: object) -> list[str]:
             for row in _records()[:5]
         ],
         "ending_section": "Conclusion",
+        "legacy_internal_links": True,
         "verified_reference_urls": ["https://guide.test/safety"],
     }
     return validate_blog_article(markdown=article, **(options | kwargs))

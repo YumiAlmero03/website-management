@@ -229,6 +229,47 @@ def test_scenario_03_04_10_aggregated_discovery_304_isolation_and_deduplication(
     )
 
 
+def test_full_scan_continues_when_an_auto_probed_sitemap_is_not_xml(
+    test_settings: Settings,
+    memory_repos: dict[str, Any],
+    db_diagnostic_ok: Any,
+) -> None:
+    site = memory_repos["websites"].create(
+        {
+            "category_id": 2,
+            "name": "Sitemap Probe Site",
+            "brand_name": "Probe",
+            "domain": "example.com",
+            "discovery_method": "auto",
+        }
+    )
+    sitemap_url = "https://example.com/sitemap_index.xml"
+    article_url = "https://example.com/blog/from-sitemap"
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/robots.txt":
+            return httpx.Response(200, text="User-agent: *\nAllow: /\n")
+        if req.url.path == "/sitemap.xml":
+            return httpx.Response(200, text="Sitemap unavailable")
+        if str(req.url) == sitemap_url:
+            return httpx.Response(200, text=f"<urlset><url><loc>{article_url}</loc></url></urlset>")
+        if req.url.path == "/":
+            return httpx.Response(200, text=_page_html("Home", "Homepage content"))
+        if str(req.url) == article_url:
+            return httpx.Response(200, text=_page_html("Article", "Article content"))
+        return httpx.Response(404)
+
+    executor = _make_executor(test_settings, memory_repos, db_diagnostic_ok, handler)
+    scan = executor.enqueue_scan(site.id, scan_mode="full", dispatch=False)
+    result = executor.execute_scan(scan.id)
+
+    assert result.status == "completed"
+    assert result.discovered_sitemaps == [sitemap_url]
+    assert article_url in {
+        item.canonical_url for item in memory_repos["contents"].list_for_website(site.id)
+    }
+
+
 def test_scenario_05_06_07_multiple_custom_php_nested_and_gzip_sitemaps(
     test_settings: Settings,
     memory_repos: dict[str, Any],

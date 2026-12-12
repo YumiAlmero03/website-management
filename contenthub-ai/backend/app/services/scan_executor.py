@@ -579,6 +579,7 @@ class ScanExecutorService:
                 scan_id=scan_id,
                 started_monotonic=started_monotonic,
                 error_message=str(exc),
+                sources_failed=exc.sources_failed,
             )
             return self.get_scan(scan_id)
         except Exception as exc:
@@ -1522,7 +1523,12 @@ class ScanExecutorService:
         return self._to_scan_response(updated_scan, site_name=site.name)
 
     def _finalize_failed(
-        self, *, scan_id: int, started_monotonic: float, error_message: str
+        self,
+        *,
+        scan_id: int,
+        started_monotonic: float,
+        error_message: str,
+        sources_failed: list[dict[str, object]] | None = None,
     ) -> None:
         self.scan_log_repo.update(
             scan_id,
@@ -1531,6 +1537,7 @@ class ScanExecutorService:
                 "current_source": None,
                 "current_url": None,
                 "error_message": error_message[:500],
+                **({"sources_failed_json": sources_failed[:50]} if sources_failed else {}),
                 "duration_ms": int((time.monotonic() - started_monotonic) * 1000),
                 "completed_at": utc_now_naive(),
                 "heartbeat_at": utc_now_naive(),

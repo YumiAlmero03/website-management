@@ -393,6 +393,57 @@ def test_scan_lifecycle_dedupe_revisions_locking_stale_recovery_and_resource_gua
     assert sched_summary.scans_executed == 0
 
 
+def test_failed_discovery_records_source_diagnostics(
+    test_settings: Settings, memory_repos: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site = memory_repos["websites"].create(
+        {
+            "category_id": 1,
+            "name": "Feed Site",
+            "brand_name": "Feed Brand",
+            "domain": "example.com",
+            "discovery_method": "rss",
+            "single_source_only": True,
+            "rss_url": "https://example.com/feed.xml?token=feed-secret",
+        }
+    )
+    monkeypatch.setattr(ScanExecutorService, "_guardian_status", lambda self: ("normal", False))
+    executor = ScanExecutorService(
+        settings=test_settings,
+        website_repo=memory_repos["websites"],
+        source_config_repo=memory_repos["sources"],
+        content_repo=memory_repos["contents"],
+        scan_log_repo=memory_repos["scans"],
+        media_repo=memory_repos["media"],
+        activity_repo=memory_repos["activities"],
+        health_service=HealthService(settings=test_settings),
+        settings_service=SettingsService(
+            settings=test_settings,
+            settings_repo=memory_repos["settings"],
+            activity_repo=memory_repos["activities"],
+        ),
+        fetcher=SafeHttpFetcher(
+            settings=test_settings,
+            resolver=public_dns_resolver,
+            transport=httpx.MockTransport(lambda _request: httpx.Response(404)),
+        ),
+    )
+
+    scan = executor.enqueue_scan(site.id, trigger_type="manual", dispatch=False)
+    executor.execute_scan(scan.id)
+
+    failed = executor.get_scan(scan.id)
+    assert failed.status == "failed"
+    assert failed.error_message == "RSS/Atom feed returned HTTP 404."
+    assert failed.sources_failed == [
+        {
+            "source_type": "rss",
+            "endpoint": "https://example.com/feed.xml?token=[REDACTED]",
+            "error": "RSS/Atom feed returned HTTP 404.",
+        }
+    ]
+
+
 def test_contents_media_and_scan_api_endpoints(
     app: Any,
     test_settings: Settings,

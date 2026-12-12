@@ -45,6 +45,8 @@ const accountName = ref('')
 const profileUrl = ref('')
 const notes = ref('')
 const aiInstructions = ref('')
+const articleMinWords = ref('')
+const articleMaxWords = ref('')
 const enabled = ref(true)
 const invalid = ref('')
 
@@ -93,6 +95,8 @@ watch(() => [open.value, props.medium] as const, ([visible, medium]) => {
   profileUrl.value = medium?.profile_url ?? ''
   notes.value = medium?.notes ?? ''
   aiInstructions.value = medium?.ai_instructions ?? ''
+  articleMinWords.value = String(medium?.article_min_words ?? '')
+  articleMaxWords.value = String(medium?.article_max_words ?? '')
   enabled.value = medium?.is_active ?? true
   limits.backlink_post = readAccountPostingLimit(medium, 'backlink_post')
   limits.random_post = readAccountPostingLimit(medium, 'random_post')
@@ -183,6 +187,20 @@ function submit() {
     invalid.value = 'Telegraph Author URL must use HTTPS.'
     return
   }
+  const minimum = articleMinWords.value === '' ? null : Number(articleMinWords.value)
+  const maximum = articleMaxWords.value === '' ? null : Number(articleMaxWords.value)
+  if (category.value === 'editorial') {
+    if ((minimum === null) !== (maximum === null)) {
+      invalid.value = 'Enter both article length limits or leave both blank.'
+      return
+    }
+    if (minimum !== null && maximum !== null && minimum > maximum) {
+      invalid.value = 'Minimum article length must not exceed the maximum.'
+      return
+    }
+  }
+  const articleLengthChanged = category.value === 'editorial'
+    && (minimum !== (props.medium?.article_min_words ?? null) || maximum !== (props.medium?.article_max_words ?? null))
   const hasToken = Boolean(props.medium?.telegraph?.has_credentials || telegraphAccessToken.value.trim())
   const shouldAutoCreate = isTelegraph.value && !telegraphAccessToken.value.trim() && telegraphAutoCreateAccount.value && !props.medium?.telegraph?.has_credentials
   const telegraphPayload = isTelegraph.value
@@ -204,6 +222,7 @@ function submit() {
       profile_url: profileUrl.value.trim() || (isTelegraph.value ? 'https://telegra.ph' : null),
       notes: notes.value.trim(),
       ai_instructions: aiInstructions.value.trim() || null,
+      ...(articleLengthChanged ? { article_min_words: minimum, article_max_words: maximum } : {}),
       is_active: enabled.value,
       assigned_website_ids: [],
       ...buildAccountPostingLimitPayload(limits, props.medium),
@@ -299,6 +318,31 @@ function submit() {
           <span class="font-medium">Profile link</span>
           <UInput v-model="profileUrl" type="url" maxlength="2048" placeholder="https://example.com" class="w-full" />
         </label>
+
+        <fieldset v-if="category === 'editorial'" class="space-y-2 rounded-lg border border-default p-3">
+          <legend class="px-1 text-sm font-medium">Article length</legend>
+          <div class="grid grid-cols-2 gap-2">
+            <label class="space-y-1 text-xs">
+              <span>Minimum words</span>
+              <UInput
+                :model-value="articleMinWords"
+                type="number" min="300" max="3000" step="1" placeholder="300" class="w-full"
+                @keydown.enter.prevent
+                @update:model-value="articleMinWords = String($event ?? '')"
+              />
+            </label>
+            <label class="space-y-1 text-xs">
+              <span>Maximum words</span>
+              <UInput
+                :model-value="articleMaxWords"
+                type="number" min="300" max="3000" step="1" placeholder="500" class="w-full"
+                @keydown.enter.prevent
+                @update:model-value="articleMaxWords = String($event ?? '')"
+              />
+            </label>
+          </div>
+          <p class="text-xs text-muted">Leave both blank to use the article’s default length.</p>
+        </fieldset>
 
         <fieldset v-if="isTelegraph" class="space-y-3 rounded-lg border border-default bg-slate-50/50 p-3 dark:bg-slate-900/40">
           <div class="flex flex-wrap items-center justify-between gap-2">
@@ -417,8 +461,14 @@ function submit() {
                 <div class="grid grid-cols-2 gap-2">
                   <label class="space-y-1 text-xs">
                     <span>Count</span>
-                    <UInput v-model="limits[field.key].count" type="number" min="0" max="2147483647" step="1"
-                      placeholder="Unset" :required="limits[field.key].reviewAction === 'replace'" :aria-label="`${field.label} count`" class="w-full" />
+                    <UInput
+                      :model-value="limits[field.key].count"
+                      type="number" min="0" max="2147483647" step="1"
+                      placeholder="Unset" :required="limits[field.key].reviewAction === 'replace'" :aria-label="`${field.label} count`"
+                      class="w-full"
+                      @keydown.enter.prevent
+                      @update:model-value="limits[field.key].count = String($event ?? '')"
+                    />
                   </label>
                   <label class="space-y-1 text-xs">
                     <span>Frequency</span>

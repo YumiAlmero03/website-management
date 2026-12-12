@@ -298,6 +298,8 @@ class MediumService:
             profile_url=medium.profile_url,
             notes=medium.notes,
             ai_instructions=medium.ai_instructions,
+            article_min_words=medium.article_min_words,
+            article_max_words=medium.article_max_words,
             is_active=medium.is_active,
             is_archived=medium.is_archived,
             assigned_website_ids=site_ids,
@@ -418,6 +420,8 @@ class MediumService:
         platform = self._platform(data.platform_id)
         if not platform.is_active:
             raise ConflictError("Enable the platform before adding an account.")
+        if platform.category != "editorial" and data.article_min_words is not None:
+            raise ValidationAppError("Article length is available for editorial Mediums only.")
         values = data.model_dump(
             exclude_unset=True,
             exclude={"assigned_website_ids", "profile_url", "ai_instructions"},
@@ -447,8 +451,12 @@ class MediumService:
                 or self.repo.editorial_profiles(medium.id)
             ):
                 raise ConflictError("Choose a new account for a destination with existing history.")
-            medium.platform_id = platform_id
+            changes["platform_id"] = platform_id
             platform = proposed
+        if platform.category != "editorial" and (
+            changes.get("article_min_words", medium.article_min_words) is not None
+        ):
+            raise ValidationAppError("Article length is available for editorial Mediums only.")
         if changes.get("is_active") and (medium.is_archived or not platform.is_active):
             raise ConflictError("An archived account or disabled platform cannot be enabled.")
         for key in ("account_name", "notes", "is_active"):
