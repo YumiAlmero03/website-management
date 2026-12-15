@@ -6,6 +6,7 @@ import { sourceTypes, sourceUsageModes } from '~/utils/contentSources'
 
 const props = defineProps<{
   source: ContentSource | null
+  websites: { id: number; name: string; status: string }[]
   mediums?: Medium[]
   mediumLoading?: boolean
   mediumError?: string
@@ -20,6 +21,8 @@ const type = ref<ContentSourceType>('rss_feed')
 const url = ref('')
 const usage = ref<ContentSourceUsageMode[]>([])
 const selectedMediumIds = ref<number[]>([])
+const selectedWebsiteIds = ref<number[]>([])
+const fetchInstructions = ref('')
 const instructions = ref('')
 const platformInstructions = ref<{ key: string; instructions: string }[]>([])
 const interval = ref('1440')
@@ -38,6 +41,8 @@ watch(() => [open.value, props.source] as const, ([visible, source]) => {
   url.value = source?.source_url ?? ''
   usage.value = [...(source?.usage_modes ?? ['use_reference'])]
   selectedMediumIds.value = [...(source?.medium_ids ?? [])]
+  selectedWebsiteIds.value = [...(source?.website_ids ?? [])]
+  fetchInstructions.value = source?.record_fetch_instructions ?? ''
   instructions.value = source?.instructions ?? ''
   platformInstructions.value = Object.entries(source?.platform_instructions ?? {})
     .map(([key, instructions]) => ({ key, instructions }))
@@ -86,6 +91,8 @@ function submit() {
     source_url: url.value.trim() || null,
     usage_modes: [...usage.value],
     medium_ids: [...selectedMediumIds.value],
+    website_ids: [...selectedWebsiteIds.value],
+    record_fetch_instructions: fetchInstructions.value.trim() || null,
     instructions: instructions.value.trim() || null,
     platform_instructions: perPlatform,
     refresh_interval_minutes: frequency,
@@ -118,11 +125,34 @@ function addInstruction() {
           <span>Source URL</span>
           <UInput v-model="url" type="url" maxlength="2048" :required="!['manual_reference', 'custom'].includes(type)" placeholder="https://example.com/feed" class="w-full" />
         </label>
+        <label class="block space-y-1 text-sm">
+          <span>AI Instructions for Record Fetching</span>
+          <UTextarea
+            v-model="fetchInstructions"
+            :rows="4"
+            maxlength="4000"
+            :placeholder="type === 'sports_schedule'
+              ? 'Extract teams, league, date, time, timezone, status, venue and official match ID. Leave missing details blank.'
+              : 'Extract the headline, publication date, source link and key facts for each news item.'"
+            class="w-full"
+          />
+          <span class="block text-xs text-muted">Tell LocalAI which records and fields to extract from the retrieved content.</span>
+        </label>
         <fieldset class="space-y-2 rounded-md border border-default p-3">
           <legend class="px-1 text-sm font-medium">Usage modes</legend>
           <div class="grid gap-2 sm:grid-cols-2">
             <label v-for="(label, value) in sourceUsageModes" :key="value" class="flex items-center gap-2 text-xs">
               <input v-model="usage" type="checkbox" :value="value" class="accent-primary"> {{ label }}
+            </label>
+          </div>
+        </fieldset>
+        <fieldset class="space-y-2 rounded-md border border-default p-3">
+          <legend class="px-1 text-sm font-medium">Websites</legend>
+          <p class="text-xs text-muted">Leave all unchecked to allow every active website.</p>
+          <div class="grid max-h-40 gap-2 overflow-y-auto sm:grid-cols-2">
+            <label v-for="site in websites" :key="site.id" class="flex items-center gap-2 text-xs">
+              <input v-model="selectedWebsiteIds" type="checkbox" :value="site.id" class="accent-primary">
+              {{ site.name }}<span v-if="site.status !== 'active'" class="text-muted">({{ site.status }})</span>
             </label>
           </div>
         </fieldset>
@@ -140,8 +170,9 @@ function addInstruction() {
           </div>
         </fieldset>
         <label class="block space-y-1 text-sm">
-          <span>General instructions</span>
+          <span>Content Generation Instructions</span>
           <UTextarea v-model="instructions" :rows="3" maxlength="4000" placeholder="Use confirmed schedules to prepare discussion topics." class="w-full" />
+          <span class="block text-xs text-muted">Describe how to use the saved records when writing articles and social posts.</span>
         </label>
         <fieldset class="space-y-2 rounded-md border border-default p-3">
           <legend class="px-1 text-sm font-medium">Platform-specific instructions</legend>

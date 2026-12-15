@@ -219,6 +219,18 @@ class MediumRepository:
         )
         return list(self.db.scalars(stmt))
 
+    def latest_published_at_for_profile(self, profile_id: int) -> datetime | None:
+        stmt = (
+            select(ArticlePublicationRecord.published_at)
+            .where(
+                ArticlePublicationRecord.profile_id == profile_id,
+                ArticlePublicationRecord.status == "published",
+            )
+            .order_by(ArticlePublicationRecord.published_at.desc())
+            .limit(1)
+        )
+        return self.db.scalar(stmt)
+
     def approval_matches(self, website_id: int, target_url: str) -> bool:
         exact_urls = {target_url}
         components = urlsplit(target_url)

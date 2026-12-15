@@ -763,6 +763,7 @@ def get_article_publishing_service(
     settings: Annotated[Settings, Depends(get_app_settings)],
     website_repo: Annotated[WebsiteRepositoryProtocol, Depends(get_website_repo)],
     editorial_repo: Annotated[EditorialRepositoryProtocol, Depends(get_editorial_repo)],
+    indexing_service: Annotated[IndexingService, Depends(get_indexing_service)],
 ) -> ArticlePublishingService:
     from app.services.mediums import MediumService
 
@@ -771,6 +772,7 @@ def get_article_publishing_service(
         website_repo=website_repo,
         editorial_repo=editorial_repo,
         medium_service=MediumService(db),
+        inspect_published_blog=indexing_service.queue_published_blog_inspection,
     )
 
 

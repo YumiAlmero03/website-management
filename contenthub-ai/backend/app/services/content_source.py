@@ -1,16 +1,18 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from typing import Any
 
 from pydantic import ValidationError
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.config import Settings
 from app.core.exceptions import ConflictError, NotFoundError, ValidationAppError
+from app.core.logging import redact_text
 from app.models.base import ensure_utc, utc_now_naive
 from app.models.content_source import (
     ContentSource,
@@ -28,6 +30,7 @@ from app.schemas.content_source import (
     SourceValues,
     SportsItemResponse,
 )
+from app.services.content_source_ai import extract_with_localai
 from app.services.content_source_extract import (
     MANILA,
     ExtractedItem,
@@ -38,12 +41,15 @@ from app.services.content_source_extract import (
     extract_website,
 )
 from app.services.monitoring.health_service import HealthService
+from app.services.scanner.browser import PlaywrightFallbackAdapter
 from app.services.scanner.exceptions import (
+    BrowserUnavailableError,
     ResponseTooLargeError,
     RobotsDisallowedError,
     ScannerError,
     SSRFBlockedError,
 )
+from app.services.scanner.html import is_javascript_shell
 from app.services.scanner.robots import RobotsPolicyChecker, RobotsRateLimitedError
 from app.services.scanner.security import FetchedResponse, SafeHttpFetcher
 
@@ -53,6 +59,47 @@ NO_ADAPTER = f"No authorized automatic adapter is configured. {MANUAL_FALLBACK}"
 REDIRECT_CODES = {301, 302, 303, 307, 308}
 MAX_SOURCES_PER_RUN = 10
 FETCH_LEASE = timedelta(minutes=10)
+
+
+def _supported(source: ContentSource) -> bool:
+    return bool(
+        source.source_url
+        and source.source_type != "manual_reference"
+        and (source.source_type in SUPPORTED_TYPES or source.record_fetch_instructions)
+    )
+
+
+def _generated_id(value: str) -> bool:
+    return value.startswith(("event:", "pba:", "http://", "https://"))
+
+
+def _pair(match: ExtractedMatch | SportsScheduleItem) -> tuple[str, tuple[str, ...]]:
+    names = (" ".join(name.casefold().split()) for name in (match.team_a, match.team_b))
+    return match.league.casefold().strip(), tuple(sorted(names))
+
+
+def _match_record(
+    match: SportsScheduleItem | ExtractedMatch, retrieved_at: datetime
+) -> dict[str, Any]:
+    start = ensure_utc(match.starts_at)
+    local = start.astimezone(MANILA) if start else None
+    return {
+        "external_match_id": None if _generated_id(match.original_id) else match.original_id,
+        "record_type": "sports_schedule",
+        "sport": match.sport,
+        "league": match.league,
+        "team_a": match.team_a,
+        "team_b": match.team_b,
+        "match_date": local.date().isoformat() if local else None,
+        "match_time": local.time().isoformat() if local else None,
+        "source_timezone": match.source_timezone,
+        "match_datetime_utc": start.isoformat() if start else None,
+        "match_datetime_manila": local.isoformat() if local else None,
+        "venue": match.venue,
+        "match_status": match.status,
+        "source_url": match.source_url,
+        "retrieved_at": ensure_utc(retrieved_at).isoformat(),
+    }
 
 
 def _naive_utc(value: datetime | None) -> datetime | None:
@@ -94,6 +141,7 @@ class ContentSourceService:
             "source_url": source.source_url,
             "usage_modes": source.usage_modes,
             "instructions": source.instructions,
+            "record_fetch_instructions": source.record_fetch_instructions,
             "platform_instructions": source.platform_instructions,
             "refresh_interval_minutes": source.refresh_interval_minutes,
             "is_active": source.is_active,
@@ -113,6 +161,7 @@ class ContentSourceService:
             retry_after_at=ensure_utc(source.retry_after_at),
             retrieval_status=source.retrieval_status,
             retrieval_message=source.retrieval_message,
+            last_refresh_counts=source.last_refresh_counts,
             created_at=ensure_utc(source.created_at),
             updated_at=ensure_utc(source.updated_at),
         )
@@ -128,11 +177,13 @@ class ContentSourceService:
         return self._response(source, websites[source_id], mediums[source_id])
 
     def _save(self, source: ContentSource, data: SourceValues) -> SourceResponse:
+        if not self.repo.website_ids_exist(data.website_ids):
+            raise ValidationAppError("Select existing websites.")
         if not self.repo.medium_ids_exist(data.medium_ids):
             raise ValidationAppError("Select existing medium accounts.")
         for key, value in data.model_dump(exclude={"website_ids", "medium_ids"}).items():
             setattr(source, key, value)
-        if (data.source_type not in SUPPORTED_TYPES or not data.source_url) and (
+        if not _supported(source) and (
             source.retrieval_status is None or source.retrieval_status == "not_checked"
         ):
             source.retrieval_status, source.retrieval_message = "manual_required", NO_ADAPTER
@@ -150,7 +201,6 @@ class ContentSourceService:
         websites, mediums = self.repo.assignments([source_id])
         data = self._values(source, websites[source_id], mediums[source_id])
         changes = update.model_dump(exclude_unset=True)
-        changes.pop("website_ids", None)
         data.update(changes)
         try:
             checked = SourceValues.model_validate(data)
@@ -168,6 +218,9 @@ class ContentSourceService:
             )
             source.retry_after_at = None
             self._clear_claim(source)
+        elif source.record_fetch_instructions != checked.record_fetch_instructions:
+            source.etag = source.last_modified = None
+            self._clear_claim(source)
         elif not checked.is_active:
             if source.retrieval_status == "checking":
                 self._clear_claim(source)
@@ -184,10 +237,14 @@ class ContentSourceService:
         self.db.commit()
         return self.get_source(source_id)
 
-    def resolve_refresh_website(self, website_id: int | None) -> int:
+    def resolve_refresh_website(self, website_id: int | None, source_id: int | None = None) -> int:
         if website_id is not None:
             return website_id
         active = self.repo.active_website_ids()
+        if source_id is not None:
+            assigned, _ = self.repo.assignments([source_id])
+            if assigned[source_id]:
+                active = [sid for sid in active if sid in assigned[source_id]]
         if not active:
             raise ValidationAppError("Activate a website before refreshing content sources.")
         return active[0]
@@ -196,8 +253,14 @@ class ContentSourceService:
         source = self._source(source_id)
         if source.archived_at or not source.is_active:
             raise ConflictError("Activate the source before refreshing it.")
+        if not _supported(source):
+            raise ValidationAppError(
+                "Add a public source URL and record fetching instructions or use manual entry."
+            )
         if not self.repo.assigned(source_id, website_id):
-            raise ValidationAppError("Activate the selected website before refreshing sources.")
+            raise ValidationAppError("Choose an active website assigned to this source.")
+        if source.retry_after_at and source.retry_after_at > utc_now_naive():
+            raise ConflictError(source.retrieval_message or "Wait for the provider cooldown.")
 
     def list_items(self, source_id: int, limit: int = 100) -> list[SourceItemResponse]:
         self._source(source_id)
@@ -213,30 +276,51 @@ class ContentSourceService:
         )
 
     @staticmethod
-    def _sports_response(row: SportsScheduleItem) -> SportsItemResponse:
+    def _sports_response(
+        row: SportsScheduleItem, item: ContentSourceItem | None = None
+    ) -> SportsItemResponse:
         starts = ensure_utc(row.starts_at)
         return SportsItemResponse.model_validate(row).model_copy(
             update={
                 "starts_at": starts,
                 "starts_at_manila": starts.astimezone(MANILA) if starts else None,
                 "updated_at": ensure_utc(row.updated_at),
+                "structured_data": _match_record(row, item.retrieved_at if item else row.updated_at),
             }
         )
 
     def list_sports(self, source_id: int, limit: int = 100) -> list[SportsItemResponse]:
         self._source(source_id)
-        return [self._sports_response(row) for row in self.repo.list_matches(source_id, limit)]
+        rows = self.repo.list_matches(source_id, limit)
+        items = self.repo.match_projections(source_id, [row.identity_hash for row in rows])
+        return [self._sports_response(row, items.get(row.identity_hash)) for row in rows]
 
     def _upsert_item(
-        self, source_id: int, item: ExtractedItem, *, now: datetime
+        self, source_id: int, item: ExtractedItem, *, now: datetime,
+        counts: Counter[str] | None = None,
     ) -> tuple[ContentSourceItem, bool]:
         identity = digest(item.original_id or item.source_url)
         values = asdict(item)
         values["published_at"] = _naive_utc(item.published_at)
-        content_hash = digest(values)
+        stable = dict(values)
+        structured = stable.pop("structured_data", None)
+        if structured:
+            stable["structured_data"] = {
+                key: value for key, value in sorted(structured.items()) if key != "retrieved_at"
+            }
+        content_hash = digest(stable)
         row = self.repo.item(source_id, identity)
-        if row and row.content_hash == content_hash:
+        if counts is not None and row and row.retrieval_method == "manual":
+            counts["skipped"] += 1
             return row, False
+        if row and row.content_hash == content_hash:
+            row.retrieved_at = now
+            row.structured_data = item.structured_data
+            if counts is not None:
+                counts["skipped"] += 1
+            return row, False
+        if counts is not None:
+            counts["added" if row is None else "updated"] += 1
         if row is None:
             row = ContentSourceItem(source_id=source_id, identity_hash=identity)
             self.repo.add_item(row)
@@ -247,13 +331,16 @@ class ContentSourceService:
         return row, True
 
     def _upsert_match(
-        self, source_id: int, match: ExtractedMatch, *, method: str, now: datetime
+        self, source_id: int, match: ExtractedMatch, *, method: str, now: datetime,
+        counts: Counter[str] | None = None,
     ) -> tuple[SportsScheduleItem, bool]:
         identity = digest(match.original_id)
         row = self.repo.match(source_id, identity)
         if row and method != "manual":
             reference = self.repo.item(source_id, identity)
             if reference and reference.retrieval_method == "manual":
+                if counts is not None:
+                    counts["skipped"] += 1
                 return row, False
         values = asdict(match)
         values["starts_at"] = _naive_utc(match.starts_at)
@@ -262,9 +349,10 @@ class ContentSourceService:
             self.repo.add_item(row)
         for field, value in values.items():
             setattr(row, field, value)
-        item, changed = self._upsert_item(source_id, match.as_source_item(method), now=now)
-        if not changed and method != "manual":
-            item.retrieved_at = now
+        projection = replace(
+            match.as_source_item(method), structured_data=_match_record(match, now)
+        )
+        _, changed = self._upsert_item(source_id, projection, now=now, counts=counts)
         return row, changed
 
     def add_manual_item(self, source_id: int, manual: ManualSourceItem) -> SourceItemResponse:
@@ -304,7 +392,7 @@ class ContentSourceService:
         supported = [
             source
             for source in sources
-            if source.source_url and source.source_type in SUPPORTED_TYPES
+            if _supported(source)
         ]
         return {
             "assigned_sources": len(sources),
@@ -314,13 +402,13 @@ class ContentSourceService:
         }
 
     @staticmethod
-    def _due(source: ContentSource, now: datetime) -> bool:
-        if source.last_checked_at is None:
-            return True
-        if source.retrieval_status == "checking":
+    def _due(source: ContentSource, now: datetime, *, force: bool = False) -> bool:
+        if source.retrieval_status == "checking" and source.last_checked_at:
             return source.last_checked_at + FETCH_LEASE <= now
         if source.retry_after_at is not None:
             return source.retry_after_at <= now
+        if force or source.last_checked_at is None:
+            return True
         if source.retrieval_status == "transient_error":
             return source.last_checked_at + timedelta(minutes=1) <= now
         return source.last_checked_at + timedelta(minutes=source.refresh_interval_minutes) <= now
@@ -331,18 +419,21 @@ class ContentSourceService:
         source.retrieval_status = "not_checked"
         source.retrieval_message = None
 
-    def _claim(self, source_id: int, website_id: int) -> tuple | None:
+    def _claim(self, source_id: int, website_id: int, *, force: bool) -> tuple | None:
         source = self._source(source_id, lock=True)
         now = utc_now_naive().replace(microsecond=0)
         if (
-            not self._due(source, now)
+            not self._due(source, now, force=force)
             or not source.is_active
             or source.archived_at
             or not self.repo.assigned(source_id, website_id, lock=True)
         ):
             self.db.rollback()
             return None
-        claim = (now, source.source_type, source.source_url, source.etag, source.last_modified)
+        claim = (
+            now, source.source_type, source.source_url, source.etag, source.last_modified,
+            source.record_fetch_instructions,
+        )
         source.last_checked_at = now
         source.retrieval_status = "checking"
         source.retrieval_message = None
@@ -367,12 +458,14 @@ class ContentSourceService:
         source_type: str | None = None,
         *,
         source_ids: set[int] | None = None,
+        force: bool = False,
+        use_localai: bool = False,
     ) -> dict[str, Any]:
         now = utc_now_naive()
         sources = self.repo.list_sources(website_id, source_type=source_type, active_only=True)
         if source_ids is not None:
             sources = [source for source in sources if source.id in source_ids]
-        due_ids = [source.id for source in sources if self._due(source, now)]
+        due_ids = [source.id for source in sources if self._due(source, now, force=force)]
         counts: Counter[str] = Counter()
         for key in (
             "processed",
@@ -400,10 +493,12 @@ class ContentSourceService:
                         {"status": "deferred", "message": "Resource Guardian detected pressure."}
                     )
                     break
-                if (claim := self._claim(source_id, website_id)) is None:
+                if (claim := self._claim(source_id, website_id, force=force)) is None:
                     counts["skipped"] += 1
                     continue
-                outcome = self._retrieve(source_id, website_id, claim, fetcher, robots)
+                outcome = self._retrieve(
+                    source_id, website_id, claim, fetcher, robots, use_localai=use_localai
+                )
                 details.append(outcome)
                 counts["processed"] += 1
                 counts["api_calls"] += outcome.pop("requests", 0)
@@ -458,10 +553,93 @@ class ContentSourceService:
                 max_retries=0,
                 stop_on_redirect=True,
             )
+            if response.status_code == 200 and (
+                "html" in response.headers.get("content-type", "").lower()
+                or b"<html" in response.content[:1000].lower()
+            ) and is_javascript_shell(response.text):
+                browser = PlaywrightFallbackAdapter(
+                    settings=self.settings.model_copy(update={"scanner_trusted_internal_hosts": ""}),
+                    fetcher=fetcher,
+                )
+                html = browser.render_html(
+                    response.final_url, initial_response=response, robots=robots
+                )
+                # Shell validators cannot confirm the data loaded by the browser.
+                return replace(
+                    response, content=html.encode(), etag=None, last_modified=None,
+                    headers={**response.headers, "content-type": "text/html; charset=utf-8"},
+                )
             if response.status_code not in REDIRECT_CODES:
                 return response
             target = response.final_url
         raise ScannerError("The public source exceeded the redirect limit.")
+
+    def _reconcile(
+        self, source_id: int, matches: list[ExtractedMatch]
+    ) -> list[ExtractedMatch]:
+        """Keep the item ID through corrections while preserving separate future meetings."""
+        existing: dict[tuple, list[SportsScheduleItem]] = {}
+        for league in {match.league for match in matches}:
+            for row in self.repo.matching_teams(source_id, league):
+                existing.setdefault(_pair(row), []).append(row)
+        incoming = {match.original_id for match in matches}
+        counts = Counter(_pair(match) for match in matches)
+        result = []
+        for match in matches:
+            pair = _pair(match)
+            candidates = [
+                row for row in existing.get(pair, [])
+                if row.original_id not in incoming
+                and (_generated_id(row.original_id) or _generated_id(match.original_id))
+            ]
+            exact = [r for r in candidates if r.starts_at == _naive_utc(match.starts_at)]
+            if exact:
+                candidates = exact
+            elif counts[pair] == 1:
+                candidates = [
+                    row for row in candidates
+                    if row.status not in {"completed", "cancelled"}
+                    and (
+                        match.status in {"cancelled", "postponed", "rescheduled"}
+                        or row.status == "postponed"
+                        or (row.starts_at and match.starts_at and abs(
+                            row.starts_at - _naive_utc(match.starts_at)
+                        ) <= timedelta(days=3))
+                    )
+                ]
+            else:
+                candidates = []
+            if len(candidates) == 1:
+                prior = candidates[0]
+                item = self.repo.item(source_id, prior.identity_hash)
+                if _generated_id(match.original_id) or (item and item.retrieval_method == "manual"):
+                    match = replace(match, original_id=prior.original_id)
+                else:
+                    prior.original_id = match.original_id
+                    prior.identity_hash = digest(match.original_id)
+                    if item:
+                        item.original_id = prior.original_id
+                        item.identity_hash = prior.identity_hash
+                    self.db.flush()
+                incoming.add(match.original_id)
+            result.append(match)
+        return result
+
+    def _save_records(
+        self, source: ContentSource, checked_at: datetime, entries: list[ExtractedItem],
+        matches: list[ExtractedMatch], counts: Counter[str], method: str,
+    ) -> None:
+        by_id = {entry.original_id or entry.source_url: entry for entry in entries}
+        fixtures = {match.original_id: match for match in matches}
+        counts["retrieved"] = len(entries) + len(matches) + counts["invalid"]
+        counts["skipped"] = len(entries) + len(matches) - len(by_id) - len(fixtures)
+        for entry in by_id.values():
+            self._upsert_item(source.id, entry, now=checked_at, counts=counts)
+        if fixtures:
+            for match in self._reconcile(source.id, list(fixtures.values())):
+                self._upsert_match(
+                    source.id, match, method=method, now=checked_at, counts=counts
+                )
 
     def _retrieve(
         self,
@@ -470,8 +648,13 @@ class ContentSourceService:
         claim: tuple,
         fetcher: SafeHttpFetcher,
         robots: RobotsPolicyChecker,
+        *,
+        use_localai: bool = False,
     ) -> dict[str, Any]:
-        checked_at, source_type, url, etag, last_modified = claim
+        checked_at, source_type, url, etag, last_modified, *extra = claim
+        instructions = extra[0] if extra else None
+        ai_requested = bool(instructions or use_localai)
+        counts = Counter(dict.fromkeys(("retrieved", "added", "updated", "skipped", "invalid"), 0))
         status = "manual_required"
         message = NO_ADAPTER
         entries: list[ExtractedItem] = []
@@ -479,7 +662,9 @@ class ContentSourceService:
         requests: Counter[str] = Counter()
         response = None
         delay = None
-        if url and source_type in SUPPORTED_TYPES:
+        if url and source_type != "manual_reference" and (
+            source_type in SUPPORTED_TYPES or instructions
+        ):
             try:
                 response = self._fetch_source(url, etag, last_modified, fetcher, robots, requests)
                 status, message = (
@@ -513,6 +698,27 @@ class ContentSourceService:
                         "http_error",
                         f"The source returned HTTP {response.status_code}.",
                     )
+                elif ai_requested:
+                    default = (
+                        "Extract confirmed fixtures and any changes to existing match schedules."
+                        if source_type == "sports_schedule" else
+                        "Extract distinct records with their titles, links and readable content."
+                    )
+                    extracted = extract_with_localai(
+                        response, source_type=source_type, instructions=instructions or default,
+                        db=self.db, settings=self.settings,
+                    )
+                    counts["invalid"] = extracted.invalid
+                    if extracted.error or not (extracted.items or extracted.matches):
+                        status = "extraction_error"
+                        message = extracted.error or "No valid records found in the supplied data."
+                        delay = extracted.retry_after_seconds
+                    else:
+                        entries, matches = extracted.items, extracted.matches
+                        status = "partial" if extracted.invalid else "ok"
+                        message = "Saved validated LocalAI records."
+                        if extracted.invalid:
+                            message += f" Rejected {extracted.invalid} invalid records."
                 elif source_type == "sports_schedule":
                     matches = extract_sports(response)
                     if matches:
@@ -554,14 +760,21 @@ class ContentSourceService:
                     "manual_required",
                     f"The public response exceeded the retrieval limit. {MANUAL_FALLBACK}",
                 )
-            except ScannerError:
-                status, message, delay = "transient_error", "The source could not be reached.", 60
+            except BrowserUnavailableError as exc:
+                status, message = "render_error", str(exc)
+            except ScannerError as exc:
+                status, message, delay = "transient_error", str(exc), 60
+            except (ValueError, TypeError, OverflowError, RecursionError) as exc:
+                status, message = "extraction_error", f"Invalid source data: {exc}"
+                counts["invalid"] += 1
+        message = redact_text(message)[:600]
         source = self._source(source_id, lock=True)
         if (
             source.last_checked_at != checked_at
             or source.retrieval_status != "checking"
             or source.source_url != url
             or source.source_type != source_type
+            or source.record_fetch_instructions != instructions
             or not source.is_active
             or source.archived_at
             or not self.repo.assigned(source_id, website_id, lock=True)
@@ -570,31 +783,50 @@ class ContentSourceService:
             return {"source_id": source_id, "status": "discarded", "requests": requests["content"]}
         source.retrieval_status, source.retrieval_message = status, message
         source.retry_after_at = utc_now_naive() + timedelta(seconds=delay) if delay else None
+        if status == "not_modified" and source_type == "sports_schedule" and source.last_success_at:
+            for item in self.repo.current_sports_items(source_id, source.last_success_at):
+                item.retrieved_at = checked_at
+                if item.structured_data:
+                    item.structured_data = {
+                        **item.structured_data, "retrieved_at": ensure_utc(checked_at).isoformat()
+                    }
+                counts["skipped"] += 1
         if status in {"ok", "partial", "not_modified"} and response:
-            source.last_success_at = utc_now_naive()
+            source.last_success_at = checked_at
             if response.etag or status != "not_modified":
                 source.etag = response.etag[:400] if response.etag else None
             if response.last_modified or status != "not_modified":
                 source.last_modified = (
                     response.last_modified[:120] if response.last_modified else None
                 )
-        entries_by_id = {entry.original_id or entry.source_url: entry for entry in entries}
-        matches_by_id = {match.original_id: match for match in matches}
-        updated_items = sum(
-            self._upsert_item(source_id, entry, now=checked_at)[1]
-            for entry in entries_by_id.values()
-        )
-        updated_sports = sum(
-            self._upsert_match(source_id, match, method="http_schedule", now=checked_at)[1]
-            for match in matches_by_id.values()
-        )
-        self.db.commit()
+        try:
+            if status != "not_modified":
+                self._save_records(
+                    source, checked_at, entries, matches, counts,
+                    "localai_schedule" if ai_requested else "http_schedule",
+                )
+            source.last_refresh_counts = dict(counts)
+            self.db.commit()
+        except SQLAlchemyError as exc:
+            self.db.rollback()
+            source = self._source(source_id, lock=True)
+            if source.last_checked_at != checked_at or source.retrieval_status != "checking":
+                self.db.rollback()
+                raise
+            status = "storage_error"
+            message = f"Could not save the refresh ({type(exc).__name__}). Prior records kept."
+            counts["added"] = counts["updated"] = 0
+            source.last_refresh_counts = dict(counts)
+            source.retrieval_status, source.retrieval_message = status, message
+            self.db.commit()
+        updated = counts["added"] + counts["updated"]
         return {
             "source_id": source_id,
             "status": status,
             "message": message,
             "requests": requests["content"],
-            "updated_items": updated_items + updated_sports,
-            "updated_sports": updated_sports,
+            "counts": dict(counts),
+            "updated_items": updated,
+            "updated_sports": updated if matches else 0,
             "retry_after_seconds": delay,
         }

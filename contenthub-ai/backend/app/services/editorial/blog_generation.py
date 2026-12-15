@@ -13,7 +13,7 @@ from pydantic import ValidationError
 from app.core.exceptions import ConflictError, NotFoundError, ValidationAppError
 from app.core.logging import get_logger
 from app.models.base import utc_now_naive
-from app.models.editorial import is_blog_planner_topic
+from app.models.editorial import is_blog_planner_topic, is_website_blog_topic
 from app.services.ai.banned_word_matching import BannedWordViolation
 from app.services.ai.banned_word_policy import banned_prompt, banned_word_messages, check_article
 from app.services.ai.cache import compute_sha256_json
@@ -29,8 +29,10 @@ from app.services.ai.token_tracker import estimate_tokens_from_text, resolve_usa
 from app.services.editorial.blog_article import (
     BLOG_SYSTEM_PROMPT,
     ENDING_HEADINGS,
+    WEBSITE_BLOG_SYSTEM_PROMPT,
     BlogArticleOutput,
-    render_blog_markdown,
+    WebsiteBlogArticleOutput,
+    render_blog_body,
     selected_blog_titles,
 )
 from app.services.editorial.blog_links import (
@@ -38,6 +40,8 @@ from app.services.editorial.blog_links import (
     MAX_BLOG_INTERNAL_LINKS,
     MIN_ADDITIONAL_BLOG_LINKS,
     MIN_BLOG_INTERNAL_LINKS,
+    WEBSITE_BLOG_INTERNAL_LINKS,
+    WEBSITE_BLOG_LINKS_PER_TYPE,
     BlogLinkReviewError,
     BlogLinkService,
     valid_article_url,
@@ -172,6 +176,7 @@ class BlogGenerationWorkflow:
         if topic is None or not is_blog_planner_topic(topic):
             raise ConflictError("Internal link selection is available for Blog Planner articles.")
         link_service = self.link_service()
+        website_blog = is_website_blog_topic(topic)
         candidates = link_service.candidates(site, **self.link_context(article, topic))
         homepage = link_service.homepage(site)
         state = dict(getattr(article, "blog_generation_json", None) or {})
@@ -186,8 +191,13 @@ class BlogGenerationWorkflow:
             page_ids, blog_ids = selection
             by_id = {candidate.content_id: candidate for candidate in candidates}
             combined_ids = page_ids + blog_ids
+            valid_count = (
+                len(page_ids) == len(blog_ids) == WEBSITE_BLOG_LINKS_PER_TYPE
+                if website_blog
+                else MIN_ADDITIONAL_BLOG_LINKS <= len(combined_ids) <= MAX_ADDITIONAL_BLOG_LINKS
+            )
             if (
-                not (MIN_ADDITIONAL_BLOG_LINKS <= len(combined_ids) <= MAX_ADDITIONAL_BLOG_LINKS)
+                not valid_count
                 or len(set(combined_ids)) != len(combined_ids)
                 or any(
                     item not in by_id or by_id[item].content_type not in {"page", "game_page"}
@@ -199,13 +209,14 @@ class BlogGenerationWorkflow:
                 )
             ):
                 raise ValidationAppError(
-                    "Select 1 to 2 distinct pages or blog posts (2 to 3 internal links total "
-                    "including the homepage)."
+                    "Select 2 distinct regular or game pages and 2 distinct blog posts."
+                    if website_blog
+                    else "Select 1 to 2 distinct pages or blog posts, in addition to the homepage."
                 )
             manual_ids = combined_ids
             previous_selection = state.get("manual_content_ids")
             state["manual_content_ids"] = manual_ids
-            state["link_policy_version"] = 2
+            state["link_policy_version"] = 3 if website_blog else 2
             if self.service._article_has_body(article) and (
                 previous_selection != manual_ids
                 and set(manual_ids)
@@ -271,6 +282,8 @@ class BlogGenerationWorkflow:
                 item for item in manual_ids if allowed_types.get(item) in {"page", "game_page"}
             ],
             "blog_ids": [item for item in manual_ids if allowed_types.get(item) == "blog_post"],
+            "required_link_count": WEBSITE_BLOG_INTERNAL_LINKS - 1
+            if website_blog else MAX_ADDITIONAL_BLOG_LINKS,
         }
 
     def validate_saved(
@@ -304,11 +317,18 @@ class BlogGenerationWorkflow:
                 issues.append(f"Selected Content Library link #{content_id} is no longer eligible.")
             else:
                 selected.append(candidate.to_dict())
-        legacy_internal_links = state.get("link_policy_version") is None
+        website_blog = is_website_blog_topic(topic)
+        if website_blog and manual is not None and set(manual) != set(by_id):
+            issues.append("Verify the relevance of the replacement links with Fix with AI.")
+        legacy_internal_links = not website_blog and state.get("link_policy_version") is None
         minimum = 3 if legacy_internal_links else MIN_BLOG_INTERNAL_LINKS
         maximum = 5 if legacy_internal_links else MAX_BLOG_INTERNAL_LINKS
+        if website_blog:
+            minimum = maximum = WEBSITE_BLOG_INTERNAL_LINKS
         if not minimum <= len(selected) <= maximum:
             issues.append(
+                "Select two regular or game pages and two blog posts, plus the homepage."
+                if website_blog else
                 f"Select {minimum - 1} to {maximum - 1} eligible pages or blog posts "
                 f"({minimum} to {maximum} internal links total including the homepage)."
             )
@@ -325,6 +345,7 @@ class BlogGenerationWorkflow:
                 verified_reference_urls=[item["url"] for item in state.get("references", [])],
                 legacy_internal_links=legacy_internal_links,
                 minimum_word_count=300,
+                website_blog=website_blog,
             )
         )
         deduped_issues = list(dict.fromkeys(issues))
@@ -379,6 +400,7 @@ class BlogGenerationWorkflow:
         )
         if not self._matches(job, article, topic):
             return self._changed(job)
+        website_blog = is_website_blog_topic(topic)
         state = dict(getattr(article, "blog_generation_json", None) or {})
         ending = payload.get("ending_section") or state.get("ending_section") or "conclusion"
         state.update({"attempted": True, "ending_section": ending})
@@ -423,7 +445,7 @@ class BlogGenerationWorkflow:
             },
         )
         manual_ids = state.get("manual_content_ids")
-        if manual_ids is not None:
+        if manual_ids is not None and not website_blog:
             manual_ids = manual_ids[:MAX_ADDITIONAL_BLOG_LINKS]
         try:
             links = self.link_service().select(
@@ -431,11 +453,12 @@ class BlogGenerationWorkflow:
                 **self.link_context(article, topic),
                 search_intent=topic.search_intent,
                 manual_content_ids=manual_ids,
+                **({"website_blog": True} if website_blog else {}),
             )
         except BlogLinkReviewError as exc:
             return self._finish(job, article, topic, state, exc.issues, preflight=True)
         state["links"] = [link.to_dict() for link in links]
-        state["link_policy_version"] = 2
+        state["link_policy_version"] = 3 if website_blog else 2
         if manual_ids is not None:
             state["manual_content_ids"] = manual_ids
         research = BlogResearchService(
@@ -487,7 +510,8 @@ class BlogGenerationWorkflow:
             "primary_keyword": primary,
             "supporting_keywords": supporting,
             "search_intent": topic.search_intent,
-            "language": site.primary_language,
+            "language": brief.get("article_language") or site.primary_language
+            if website_blog else site.primary_language,
             "tone": site.tone,
             "target_words": target_words,
             "website_knowledge": format_knowledge_summary(site, knowledge)[:2800],
@@ -509,7 +533,14 @@ class BlogGenerationWorkflow:
             "research_references": research.references,
             "missing_research_information": research.missing_information,
         }
-        system_prompt = BLOG_SYSTEM_PROMPT + banned_prompt(banned_words.phrases)
+        if website_blog:
+            context["writing_instructions"] = sanitize_untrusted_text(
+                str(brief.get("writing_instructions") or "")
+            )[:4000]
+        system_prompt = (
+            WEBSITE_BLOG_SYSTEM_PROMPT if website_blog else BLOG_SYSTEM_PROMPT
+        ) + banned_prompt(banned_words.phrases)
+        output_model = WebsiteBlogArticleOutput if website_blog else BlogArticleOutput
         if payload.get("fix_with_ai") and self.service._article_has_body(article):
             system_prompt += (
                 " Correct only the listed problems and update approved links as needed. "
@@ -596,13 +627,13 @@ class BlogGenerationWorkflow:
                 model_name=provider.selected_model,
                 system_instruction=system_prompt,
                 user_prompt=user_prompt,
-                response_schema=BlogArticleOutput.model_json_schema(),
+                response_schema=output_model.model_json_schema(),
                 temperature=provider.default_temperature,
                 max_output_tokens=output_tokens,
                 timeout_seconds=provider.request_timeout_seconds,
                 allow_retries=False,
             )
-            generated, issues = self._parse(result.raw_text)
+            generated, issues = self._parse(result.raw_text, output_model)
             if result.completion_status not in {None, "completed"}:
                 issues.append(
                     f"Gemini returned an incomplete article ({result.completion_status})."
@@ -620,7 +651,7 @@ class BlogGenerationWorkflow:
             result = getattr(exc, "provider_result", None)
             code = exc.code
             issues = [redact_ai_log_text(str(exc), api_key)[:500]]
-        if generated is not None and not issues and not violations:
+        if generated is not None and not issues and not violations and not website_blog:
             image_service = self.service.image_generation_service
             if image_service is not None:
                 placements = self._inline_image_placements(generated.body_markdown)
@@ -829,7 +860,9 @@ class BlogGenerationWorkflow:
         return "\n".join(lines)
 
     @staticmethod
-    def _parse(raw_text: str) -> tuple[BlogArticleOutput | None, list[str]]:
+    def _parse(
+        raw_text: str, output_model: type[BlogArticleOutput] = BlogArticleOutput
+    ) -> tuple[BlogArticleOutput | None, list[str]]:
         try:
             cleaned = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", raw_text.strip())
             output = json.loads(cleaned)
@@ -838,7 +871,7 @@ class BlogGenerationWorkflow:
         if not isinstance(output, dict):
             return None, ["Gemini did not return the required article JSON object."]
         try:
-            return BlogArticleOutput.model_validate(output), []
+            return output_model.model_validate(output), []
         except ValidationError as exc:
             issues = [
                 f"Gemini response field {'.'.join(map(str, issue['loc']))}: {issue['msg']}."
@@ -880,7 +913,12 @@ class BlogGenerationWorkflow:
             ending_section=state["ending_section"],
             verified_reference_urls=reference_urls,
             minimum_word_count=300,
+            website_blog=state.get("link_policy_version") == 3,
         )
+        if isinstance(generated, WebsiteBlogArticleOutput) and (
+            set(generated.internal_links) != {link["url"] for link in state["links"]}
+        ):
+            issues.append("The internal_links list must contain all five approved URLs once.")
         if generated.blog_title != title:
             issues.append("The generated blog title differs from the selected blog title.")
         if generated.seo_title != seo_title:
@@ -1040,7 +1078,9 @@ class BlogGenerationWorkflow:
                     "seo_title": seo_title or current_article.seo_title,
                     "meta_description": generated.meta_description[:500].strip(),
                     "body_markdown": markdown,
-                    "body_html": render_blog_markdown(markdown),
+                    "body_html": render_blog_body(
+                        markdown, website_blog=is_website_blog_topic(current_topic)
+                    ),
                 }
             )
             if not review_messages:

@@ -68,6 +68,7 @@ class WebsiteCreateRequest(BaseModel):
     tone: str | None = Field(default=None, max_length=120)
     target_keywords: list[str] = Field(default_factory=list)
     keyword_bank: list[str] = Field(default_factory=list)
+    planned_keyword_bank: list[str] = Field(default_factory=list)
     restricted_keywords: list[str] = Field(default_factory=list)
     default_hashtags: list[str] = Field(default_factory=list)
     default_cta: str | None = Field(default=None, max_length=255)
@@ -118,6 +119,7 @@ class WebsiteUpdateRequest(BaseModel):
     tone: str | None = Field(default=None, max_length=120)
     target_keywords: list[str] | None = None
     keyword_bank: list[str] | None = None
+    planned_keyword_bank: list[str] | None = None
     restricted_keywords: list[str] | None = None
     default_hashtags: list[str] | None = None
     default_cta: str | None = Field(default=None, max_length=255)
@@ -186,6 +188,7 @@ class WebsiteResponse(BaseModel):
     tone: str | None = None
     target_keywords: list[str] = Field(default_factory=list)
     keyword_bank: list[str] = Field(default_factory=list)
+    planned_keyword_bank: list[str] = Field(default_factory=list)
     restricted_keywords: list[str] = Field(default_factory=list)
     default_hashtags: list[str] = Field(default_factory=list)
     default_cta: str | None = None
@@ -373,6 +376,23 @@ class ScanLogResponse(BaseModel):
     started_at: datetime | None = None
     completed_at: datetime | None = None
     created_at: datetime
+
+
+class PlannedKeywordsAddRequest(BaseModel):
+    keywords: list[str] = Field(min_length=1, max_length=200)
+
+
+class PlannedKeywordsResponse(BaseModel):
+    planned_keywords: list[str] = Field(default_factory=list)
+    current_keyword_count: int = 0
+
+
+class PlannedKeywordsMutationResponse(BaseModel):
+    planned_keywords: list[str] = Field(default_factory=list)
+    added: list[str] = Field(default_factory=list)
+    existing_in_keyword_bank: list[str] = Field(default_factory=list)
+    already_planned: list[str] = Field(default_factory=list)
+    current_keyword_count: int = 0
 
 
 class ScanLogListResponse(BaseModel):

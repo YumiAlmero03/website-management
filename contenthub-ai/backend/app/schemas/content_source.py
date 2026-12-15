@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -32,7 +32,9 @@ SourceType = Literal[
 UsageMode = Literal[
     "share_original", "use_reference", "summarize", "extract_schedule", "generate_ideas"
 ]
-SportsStatus = Literal["scheduled", "postponed", "cancelled", "completed", "live", "unknown"]
+SportsStatus = Literal[
+    "scheduled", "rescheduled", "postponed", "cancelled", "completed", "live", "unknown"
+]
 
 UniqueIDList = Annotated[list[Annotated[int, Field(gt=0)]], Field(max_length=100)]
 SourceName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
@@ -79,6 +81,7 @@ class SourceValues(BaseModel):
     source_type: SourceType
     source_url: SourceURL | None = None
     usage_modes: list[UsageMode] = Field(min_length=1, max_length=5)
+    record_fetch_instructions: Instructions | None = None
     instructions: Instructions | None = None
     platform_instructions: dict[PlatformKey, Instructions] = Field(
         default_factory=dict, max_length=30
@@ -109,6 +112,7 @@ class SourceUpdate(BaseModel):
     source_type: SourceType | None = None
     source_url: SourceURL | None = None
     usage_modes: list[UsageMode] | None = Field(default=None, min_length=1, max_length=5)
+    record_fetch_instructions: Instructions | None = None
     instructions: Instructions | None = None
     platform_instructions: dict[PlatformKey, Instructions] | None = Field(
         default=None, max_length=30
@@ -121,6 +125,7 @@ class SourceUpdate(BaseModel):
 
 class SourceResponse(SourceValues):
     id: int
+    last_refresh_counts: dict[str, int] | None = None
     archived_at: datetime | None
     last_checked_at: datetime | None
     last_success_at: datetime | None
@@ -157,6 +162,7 @@ class ManualSourceItem(BaseModel):
 
 class SourceItemResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
+    structured_data: dict[str, Any] | None = None
 
     id: int
     source_id: int
@@ -207,6 +213,7 @@ class ManualSportsItem(BaseModel):
 
 class SportsItemResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
+    structured_data: dict[str, Any] | None = None
 
     id: int
     source_id: int

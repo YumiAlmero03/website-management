@@ -10,7 +10,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     TZ=Asia/Manila
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends curl tzdata \
+    && apt-get install -y --no-install-recommends curl libatomic1 tzdata \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --create-home --uid 10001 contenthub \
     && mkdir -p /app/backend /data/storage \
@@ -28,6 +28,11 @@ RUN if [ -n "$GOOGLE_GENAI_SPEC" ]; then \
       sed -i "s|^google-genai==.*|${GOOGLE_GENAI_SPEC}|" requirements.txt; \
     fi \
     && pip install -r requirements.txt
+
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+RUN pip install playwright==1.66.0 \
+    && python -m playwright install --with-deps --only-shell chromium \
+    && rm -rf /var/lib/apt/lists/*
 
 COPY --chown=contenthub:contenthub backend/ /app/backend/
 COPY --chown=contenthub:contenthub deploy/docker/backend-entrypoint.sh /usr/local/bin/backend-entrypoint

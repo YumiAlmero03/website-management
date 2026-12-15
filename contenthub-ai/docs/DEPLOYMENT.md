@@ -48,6 +48,14 @@ runuser -u www -- /www/wwwroot/webtracker.com/contenthub-ai/backend/.venv/bin/py
 ```
 *(Uses a MySQL `GET_LOCK` advisory lock and `psutil` Resource Guardian so overlapping or high-load runs exit safely.)*
 
+When a monitored site serves JavaScript-only pages, install `playwright==1.66.0`
+in the backend virtual environment. Use that environment's
+`python -m playwright install --only-shell chromium` as the service account
+after installing the required Chromium system libraries. Set
+`SCANNER_ENABLE_PLAYWRIGHT=true` and restart the backend and worker. Full Scan
+uses the browser when the initial HTML has scripts and an empty visible body.
+Chromium's sandbox requires support for unprivileged user namespaces.
+
 ### 6. Optional: Add Scheduled Pending AI Job Recovery in Cron *(aaPanel UI)*
 1. For deferred/queued Phase 3 Gemini draft jobs (quota recovery or Resource Guardian deferrals), add another **5-minute** Cron job:
 ```bash

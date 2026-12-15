@@ -11,8 +11,10 @@ from app.config import Settings
 from app.schemas.health import ResourceThresholdsInfo, SystemResourcesInfo
 from app.services.monitoring.health_service import HealthService
 from app.services.scan_executor import ScanExecutorService
+from app.services.scanner.browser import PlaywrightFallbackAdapter
 from app.services.scanner.classifier import classify_url
-from app.services.scanner.security import SafeHttpFetcher
+from app.services.scanner.robots import RobotsPolicyChecker
+from app.services.scanner.security import FetchedResponse, SafeHttpFetcher
 from app.services.settings_service import SettingsService
 from tests.conftest import public_dns_resolver
 
@@ -227,6 +229,139 @@ def test_scenario_03_04_10_aggregated_discovery_304_isolation_and_deduplication(
         c.canonical_url == "https://example.com/promos"
         for c in memory_repos["contents"].list_for_website(site.id)
     )
+
+
+def test_repeat_full_scan_refreshes_pages_from_an_unchanged_sitemap(
+    test_settings: Settings,
+    memory_repos: dict[str, Any],
+    db_diagnostic_ok: Any,
+) -> None:
+    site = memory_repos["websites"].create(
+        {
+            "category_id": 2,
+            "name": "Sitemap Site",
+            "brand_name": "Sitemap Site",
+            "domain": "example.com",
+            "discovery_method": "sitemap",
+            "single_source_only": True,
+        }
+    )
+    sitemap = (
+        "<urlset><url><loc>https://example.com/about-us</loc></url>"
+        "<url><loc>https://example.com/support</loc></url></urlset>"
+    )
+    sitemap_headers = {
+        "ETag": '"sitemap-v1"',
+        "Last-Modified": "Mon, 07 Dec 2026 00:00:00 GMT",
+    }
+    refreshed = False
+    pages = {
+        "/about-us": ("About Us", "Our team has operated the local service for ten years."),
+        "/support": ("Support", "Contact our team by phone for account and billing assistance."),
+    }
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/robots.txt":
+            return httpx.Response(200, text="User-agent: *\nAllow: /\n")
+        if req.url.path == "/sitemap.xml":
+            if "if-none-match" in req.headers or "if-modified-since" in req.headers:
+                return httpx.Response(304, headers=sitemap_headers)
+            return httpx.Response(200, text=sitemap, headers=sitemap_headers)
+        if req.url.path in pages:
+            title, body = pages[req.url.path] if refreshed else ("Welcome", "Shared landing copy.")
+            return httpx.Response(200, text=_page_html(title, body))
+        return httpx.Response(404)
+
+    executor = _make_executor(test_settings, memory_repos, db_diagnostic_ok, handler)
+    first = executor.enqueue_scan(site.id, scan_mode="full", dispatch=False)
+    assert executor.execute_scan(first.id).new_articles == 2
+    saved_ids = {
+        item.url: item.id for item in memory_repos["contents"].list_for_website(site.id)
+    }
+
+    refreshed = True
+    second = executor.enqueue_scan(site.id, scan_mode="full", dispatch=False)
+    result = executor.execute_scan(second.id)
+
+    assert result.status == "completed"
+    assert result.updated_articles == 2
+    for path, (title, body) in pages.items():
+        content = memory_repos["contents"].get_by_id(saved_ids[f"https://example.com{path}"])
+        assert content.title == title
+        assert body in content.extracted_content
+
+
+def test_full_scan_extracts_each_rendered_page_from_a_shared_javascript_shell(
+    test_settings: Settings,
+    memory_repos: dict[str, Any],
+    db_diagnostic_ok: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    site = memory_repos["websites"].create(
+        {
+            "category_id": 2,
+            "name": "JavaScript Site",
+            "brand_name": "JavaScript Site",
+            "domain": "example.com",
+            "discovery_method": "sitemap",
+            "single_source_only": True,
+        }
+    )
+    home = "https://example.com/"
+    help_page = "https://example.com/help"
+    bare_page = "https://example.com/empty"
+    blocked_page = "https://example.com/private"
+    shell = (
+        '<html><head><title>Shared title</title><script type="module" src="/app.js"></script>'
+        '</head><body><div id="root"></div></body></html>'
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/robots.txt":
+            return httpx.Response(200, text="User-agent: *\nDisallow: /private\n")
+        if request.url.path == "/sitemap.xml":
+            urls = (home, help_page, bare_page, blocked_page)
+            return httpx.Response(
+                200, text="<urlset>" + "".join(f"<url><loc>{u}</loc></url>" for u in urls)
+                + "</urlset>"
+            )
+        return httpx.Response(200, headers={"content-type": "text/html"}, text=shell)
+
+    pages = {
+        home: ("Company Home", "Explore the available services and opening hours."),
+        help_page: ("Help Centre", "Find account support and contact our help desk."),
+    }
+    rendered_urls = []
+
+    def render_html(
+        self: PlaywrightFallbackAdapter,
+        url: str,
+        *,
+        initial_response: FetchedResponse,
+        robots: RobotsPolicyChecker,
+    ) -> str:
+        rendered_urls.append(url)
+        assert initial_response.text == shell
+        assert robots.is_allowed(url)
+        return _page_html(*pages[url]) if url in pages else shell
+
+    monkeypatch.setattr(PlaywrightFallbackAdapter, "render_html", render_html)
+    executor = _make_executor(test_settings, memory_repos, db_diagnostic_ok, handler)
+    scan = executor.enqueue_scan(site.id, scan_mode="full", dispatch=False)
+    result = executor.execute_scan(scan.id)
+
+    assert result.status == "partially_completed"
+    assert set(rendered_urls) == {home, help_page, bare_page}
+    assert len(rendered_urls) == 3
+    contents = {
+        content.url: content for content in memory_repos["contents"].list_for_website(site.id)
+    }
+    for url, (title, body) in pages.items():
+        assert contents[url].title == title
+        assert body in contents[url].extracted_content
+    assert contents[bare_page].extraction_status == "failed"
+    assert contents[bare_page].title != "Shared title"
+    assert blocked_page not in contents
 
 
 def test_full_scan_continues_when_an_auto_probed_sitemap_is_not_xml(

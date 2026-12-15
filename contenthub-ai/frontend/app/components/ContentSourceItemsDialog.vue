@@ -1,16 +1,20 @@
 <script setup lang="ts">
-import { DateTime } from 'luxon'
+import { DateTime, IANAZone } from 'luxon'
+import type { AutomationJob } from '~/types/automation'
 import type { ContentSource, ContentSourceItem, SportsScheduleItem, SportsStatus } from '~/types/contentSources'
-import { extractErrorMessage, formatDateTime } from '~/utils/format'
+import { extractErrorMessage, formatDateTime, humanizeCategory } from '~/utils/format'
+import { matchStartManila } from '~/utils/contentSources'
 import { publicHttpLink } from '~/utils/mediums'
 import { formatUtcForLocalInput, localInputToUtcIso } from '~/utils/ai'
 
-const props = defineProps<{ source: ContentSource | null }>()
+const props = defineProps<{ source: ContentSource | null; job?: AutomationJob }>()
 const open = defineModel<boolean>('open', { required: true })
 const api = useContentSourcesApi()
 const tab = ref<'references' | 'sports'>('references')
 const items = ref<ContentSourceItem[]>([])
 const matches = ref<SportsScheduleItem[]>([])
+const matchRows = computed(() => matches.value.map(match => ({ match, start: matchStartManila(match) })))
+const jsonId = ref<number | null>(null)
 const loading = ref(false)
 const saving = ref(false)
 const error = ref('')
@@ -20,14 +24,16 @@ const reference = ref({ title: '', url: '', text: '', published: '', originalId:
 const matchOpen = ref(false)
 const matchEditing = ref(false)
 const matchError = ref('')
-const sportsStatuses: SportsStatus[] = ['scheduled', 'postponed', 'cancelled', 'completed', 'live', 'unknown']
+const sportsStatuses: SportsStatus[] = ['scheduled', 'rescheduled', 'postponed', 'cancelled', 'completed', 'live', 'unknown']
 const fixture = reactive({ key: '', url: '', sport: '', league: '', teamA: '', teamB: '',
   start: '', zone: '', venue: '', status: 'unknown' as SportsStatus,
 })
 let version = 0
 
 function startMatch(match?: SportsScheduleItem) {
-  const zone = match?.source_timezone || 'Asia/Manila'
+  const zone = match?.source_timezone && IANAZone.isValidZone(match.source_timezone)
+    ? match.source_timezone
+    : 'Asia/Manila'
   Object.assign(fixture, {
     key: match?.original_id ?? '', url: match?.source_url ?? props.source?.source_url ?? '',
     sport: match?.sport ?? '', league: match?.league ?? '', teamA: match?.team_a ?? '',
@@ -96,6 +102,7 @@ watch(() => [open.value, props.source?.id] as const, ([visible]) => {
   if (!visible) return
   items.value = []
   matches.value = []
+  jsonId.value = null
   referenceOpen.value = false
   matchOpen.value = false
   const initial = props.source?.source_type === 'sports_schedule' ? 'sports' : 'references'
@@ -103,7 +110,14 @@ watch(() => [open.value, props.source?.id] as const, ([visible]) => {
   else tab.value = initial
 })
 
-watch(tab, () => void load())
+watch(() => props.source, (source, previous) => {
+  if (source && source.id === previous?.id) void load()
+})
+
+watch(tab, () => {
+  jsonId.value = null
+  void load()
+})
 
 function startReference() {
   reference.value = { title: '', url: props.source?.source_url ?? '', text: '', published: '', originalId: '' }
@@ -143,9 +157,10 @@ async function addReference() {
 </script>
 
 <template>
-  <UModal v-model:open="open" :title="source ? `Source records · ${source.name}` : 'Source records'" :ui="{ content: 'sm:max-w-3xl' }">
+  <UModal v-model:open="open" :title="source ? `Source records · ${source.name}` : 'Source records'" :ui="{ content: tab === 'sports' ? 'sm:max-w-6xl' : 'sm:max-w-3xl' }">
     <template #body>
       <div class="space-y-4">
+        <ContentSourceRefreshSummary v-if="source" :source="source" :job="job" />
         <div class="flex flex-wrap gap-2">
           <UButton size="sm" :variant="tab === 'references' ? 'soft' : 'ghost'" :aria-pressed="tab === 'references'" @click="tab = 'references'">References</UButton>
           <UButton
@@ -203,25 +218,59 @@ async function addReference() {
                 <summary class="cursor-pointer text-primary">Show extracted information</summary>
                 <p class="mt-2 whitespace-pre-wrap break-words">{{ item.extracted_text }}</p>
               </details>
-              <a v-if="publicHttpLink(item.source_url)" :href="publicHttpLink(item.source_url)" target="_blank" rel="noopener noreferrer" class="text-xs text-primary">Open original</a>
+              <div class="flex items-center gap-3">
+                <UButton size="xs" color="neutral" variant="outline" :aria-expanded="jsonId === item.id" @click="jsonId = jsonId === item.id ? null : item.id">
+                  {{ jsonId === item.id ? 'Hide JSON' : 'View JSON' }}
+                </UButton>
+                <a v-if="publicHttpLink(item.source_url)" :href="publicHttpLink(item.source_url)" target="_blank" rel="noopener noreferrer" class="text-xs text-primary">Open original</a>
+              </div>
+              <pre v-if="jsonId === item.id" class="max-h-80 overflow-auto whitespace-pre-wrap break-words rounded bg-elevated p-3 text-xs">{{ JSON.stringify(item.structured_data ?? item, null, 2) }}</pre>
             </li>
           </ul>
         </template>
         <template v-else>
-          <AppEmptyState v-if="!matches.length" title="No confirmed matches" description="Match times appear after they have been retrieved and verified." />
-          <ul v-else class="divide-y divide-default rounded-md border border-default">
-            <li v-for="match in matches" :key="match.id" class="space-y-1 p-3 text-xs">
-              <p class="text-sm font-medium">{{ match.team_a }} vs {{ match.team_b }}</p>
-              <p class="text-muted">{{ match.sport }} · {{ match.league }} · {{ match.status }}</p>
-              <p><span class="font-medium">Philippine time</span> {{ match.starts_at ? formatDateTime(match.starts_at, 'Asia/Manila') : 'Unconfirmed' }}</p>
-              <p v-if="match.reported_date || match.reported_time" class="text-muted">Source reports {{ [match.reported_date, match.reported_time].filter(Boolean).join(' · ') }}</p>
-              <p v-if="match.source_timezone" class="text-muted">Source zone {{ match.source_timezone }}</p>
-              <p v-if="match.venue">{{ match.venue }}</p>
-              <p class="text-muted">Updated {{ formatDateTime(match.updated_at) }} · ID {{ match.original_id }}</p>
-              <UButton v-if="!source?.archived_at" size="xs" color="neutral" variant="outline" @click="startMatch(match)">Edit fixture</UButton>
-              <a v-if="publicHttpLink(match.source_url)" :href="publicHttpLink(match.source_url)" target="_blank" rel="noopener noreferrer" class="text-primary">Open schedule source</a>
-            </li>
-          </ul>
+          <AppEmptyState v-if="!matches.length" title="No saved matches" description="Refresh the schedule or add a verified fixture." />
+          <div v-else class="overflow-x-auto rounded-md border border-default">
+            <table class="w-full min-w-[54rem] text-left text-xs">
+              <caption class="p-3 text-left text-muted">Dates and times in Asia/Manila</caption>
+              <thead class="border-y border-default bg-elevated text-muted">
+                <tr>
+                  <th v-for="heading in ['League', 'Team A', 'Team B', 'Match date', 'Match time', 'Match status', 'Last updated', 'Actions']" :key="heading" scope="col" class="whitespace-nowrap px-3 py-2 font-medium">{{ heading }}</th>
+                </tr>
+              </thead>
+              <tbody v-for="{ match, start } in matchRows" :key="match.id" class="border-b border-default last:border-0">
+                <tr class="align-top">
+                  <td class="px-3 py-3 font-medium">{{ match.league }}<span class="block font-normal text-muted">{{ match.sport }}</span></td>
+                  <td class="px-3 py-3">{{ match.team_a }}</td>
+                  <td class="px-3 py-3">{{ match.team_b }}</td>
+                  <td class="whitespace-nowrap px-3 py-3">{{ start?.date ?? 'Unconfirmed' }}</td>
+                  <td class="whitespace-nowrap px-3 py-3">{{ start?.time ?? 'Unconfirmed' }}</td>
+                  <td class="px-3 py-3">{{ humanizeCategory(match.status) }}</td>
+                  <td class="px-3 py-3">{{ formatDateTime(match.updated_at) }}</td>
+                  <td class="px-3 py-2">
+                    <div class="flex flex-wrap items-center gap-2">
+                      <UButton size="xs" color="neutral" variant="outline" :aria-expanded="jsonId === match.id" @click="jsonId = jsonId === match.id ? null : match.id">
+                        {{ jsonId === match.id ? 'Hide JSON' : 'View JSON' }}
+                      </UButton>
+                      <UButton v-if="!source?.archived_at" size="xs" color="neutral" variant="ghost" @click="startMatch(match)">Edit fixture</UButton>
+                      <a v-if="publicHttpLink(match.source_url)" :href="publicHttpLink(match.source_url)" target="_blank" rel="noopener noreferrer" class="text-primary">Open source</a>
+                    </div>
+                  </td>
+                </tr>
+                <tr v-if="match.venue || (!start && (match.reported_date || match.reported_time))">
+                  <td colspan="8" class="px-3 pb-2 text-muted">
+                    <span v-if="!start && (match.reported_date || match.reported_time)" class="mr-3">Source reports {{ [match.reported_date, match.reported_time, match.source_timezone].filter(Boolean).join(' · ') }}</span>
+                    {{ match.venue }}
+                  </td>
+                </tr>
+                <tr v-if="jsonId === match.id">
+                  <td colspan="8" class="px-3 pb-3">
+                    <pre class="max-h-80 overflow-auto whitespace-pre-wrap break-words rounded bg-elevated p-3">{{ JSON.stringify(match.structured_data ?? match, null, 2) }}</pre>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
         </template>
       </div>
     </template>

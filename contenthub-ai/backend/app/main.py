@@ -26,6 +26,7 @@ from app.routers import (
     auth,
     automation,
     backlink_indexing,
+    blog_generation,
     categories,
     content_approvals,
     content_sources,
@@ -43,7 +44,9 @@ from app.routers import (
     seo,
     social_posts,
     social_profiles,
+    tasks,
     websites,
+    wordpress_com,
 )
 from app.routers import settings as settings_router
 from app.services.monitoring.cron import (
@@ -117,6 +120,27 @@ async def _telegraph_auto_publish_loop(app: FastAPI, cfg: Settings) -> None:
         except Exception as exc:  # pragma: no cover - defensive background loop guard
             logger.warning(
                 "Telegraph auto-publish check failed (%s): %s",
+                type(exc).__name__,
+                exc,
+            )
+        await asyncio.sleep(interval)
+
+
+async def _wordpress_com_sync_loop(app: FastAPI, cfg: Settings) -> None:
+    """Submit approved posts for native scheduling and reconcile their remote status."""
+    interval = max(15, int(cfg.wordpress_com_sync_poll_seconds))
+    logger.info("WordPress.com publication sync loop started (poll=%ds)", interval)
+    while True:
+        try:
+            app.state.wordpress_com_sync_check = datetime.now(UTC)
+            await asyncio.to_thread(
+                run_due_article_publishes,
+                limit=10,
+                platform="wordpress_com",
+            )
+        except Exception as exc:  # pragma: no cover - defensive background loop guard
+            logger.warning(
+                "WordPress.com publication sync failed (%s): %s",
                 type(exc).__name__,
                 exc,
             )
@@ -211,16 +235,20 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
     telegraph_task: asyncio.Task[None] | None = None
     if cfg.app_env != "test" and cfg.telegraph_auto_publish_poll_seconds > 0:
         telegraph_task = asyncio.create_task(_telegraph_auto_publish_loop(_app, cfg))
+    wordpress_com_task: asyncio.Task[None] | None = None
+    if cfg.app_env != "test" and cfg.wordpress_com_sync_poll_seconds > 0:
+        wordpress_com_task = asyncio.create_task(_wordpress_com_sync_loop(_app, cfg))
     google_sub_task: asyncio.Task[None] | None = None
     if cfg.app_env != "test" and cfg.google_submission_scheduler_poll_seconds > 0:
         google_sub_task = asyncio.create_task(_google_submission_scheduler_loop(_app, cfg))
     _app.state.indexing_scheduler_task = scheduler_task
     _app.state.telegraph_auto_publish_task = telegraph_task
+    _app.state.wordpress_com_sync_task = wordpress_com_task
     _app.state.google_submission_scheduler_task = google_sub_task
     try:
         yield
     finally:
-        for task in (scheduler_task, telegraph_task, google_sub_task):
+        for task in (scheduler_task, telegraph_task, wordpress_com_task, google_sub_task):
             if task is not None:
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
@@ -304,6 +332,9 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     app.include_router(backlink_indexing.router, prefix=api_prefix)
     app.include_router(seo.router, prefix=api_prefix)
     app.include_router(editorial.router, prefix=api_prefix)
+    app.include_router(blog_generation.router, prefix=api_prefix)
+    app.include_router(wordpress_com.router, prefix=api_prefix)
+    app.include_router(tasks.router, prefix=api_prefix)
 
     return app
 

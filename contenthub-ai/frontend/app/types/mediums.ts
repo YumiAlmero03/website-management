@@ -62,6 +62,23 @@ export interface TelegraphMediumStatus {
   last_verified_at: string | null
 }
 
+export interface WordPressComMediumStatus {
+  configured: boolean
+  connected: boolean
+  profile_id: number | null
+  client_id: string | null
+  has_client_secret: boolean
+  timezone: string
+  site_id: string | null
+  site_url: string | null
+  connection_status: string
+  granted_scopes: string[]
+  default_categories: number[]
+  default_tags: number[]
+  last_verified_at: string | null
+  last_successful_publication: string | null
+}
+
 export interface Medium extends MediumInput, MediumLimits {
   backlink_post_limits_need_review?: boolean
   random_post_limits_need_review?: boolean
@@ -82,6 +99,7 @@ export interface Medium extends MediumInput, MediumLimits {
     is_active: boolean
   }[]
   telegraph?: TelegraphMediumStatus | null
+  wordpress_com?: WordPressComMediumStatus | null
   published_count?: number
 }
 

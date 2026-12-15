@@ -138,6 +138,7 @@ class MediumManualTask(TimestampMixin, Base):
         nullable=False,
     )
     caption: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    match_reference: Mapped[dict | None] = mapped_column(JSON)
     target_url: Mapped[str | None] = mapped_column(String(2048))
     media_urls: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
     instructions: Mapped[str] = mapped_column(Text, nullable=False, default="")

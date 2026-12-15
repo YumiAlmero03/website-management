@@ -1336,3 +1336,23 @@ erDiagram
 Migration upgrade and downgrade (`20261207_0022` ↔ `20261207_0023`) were verified
 on the isolated MySQL test database (`contenthub_ai_test`) and applied cleanly to
 the local MySQL development schema (`20261207_0023 (head)`).
+
+## Website blog generation
+
+Migration `20261214_0027` adds three tables and a nullable Automation job
+parameters field.
+
+| Table | Purpose |
+| --- | --- |
+| `website_blog_generation_settings` | One website's posting targets, Manila timing, article guidance, and verified publishing profile selection |
+| `website_blog_weeks` | One plan per website and Monday with a link to the existing Editorial plan |
+| `website_blog_slots` | Links the plan, topic, article, approved revision, and publishing job. Stores keyword reservation state and separate planned, scheduled, and actual timestamps |
+
+The website and its active keyword and slot keys each have a unique constraint.
+Cancellation clears those keys and retains the historical rows. Rejection
+removes the unpublished draft and its slot.
+Successful publication retains the keyword key as used. Managed publication
+jobs use the existing Article Publication ledger and revision history.
+All publication timestamps are stored in UTC. Keyword mappings and Google
+inspection statuses remain in the Content Library's existing tables.
+[Blog Generation](BLOG_GENERATION.md)

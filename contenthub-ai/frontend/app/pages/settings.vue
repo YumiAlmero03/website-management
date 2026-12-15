@@ -121,7 +121,6 @@ async function saveChanges() {
     confirmOpen.value = false
     return
   }
-
   saving.value = true
   errorMessage.value = null
   try {
@@ -387,6 +386,14 @@ onMounted(() => {
                 value-key="value"
                 class="w-full"
                 @update:model-value="draftValues[item.key] = $event"
+              />
+
+              <UInput
+                v-else-if="item.read_only"
+                :id="`setting-${item.key}`"
+                :model-value="String(draftValues[item.key] ?? '')"
+                readonly
+                class="w-full"
               />
 
               <UInput

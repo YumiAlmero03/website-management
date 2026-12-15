@@ -21,16 +21,19 @@ from app.core.logging import get_logger, redact_text
 from app.models.automation import AutomationControl, AutomationJob, AutomationRule
 from app.models.base import ensure_utc, utc_now_naive
 from app.repositories.automation_repo import CLAIMABLE, AutomationRepository
+from app.repositories.editorial_repo import SQLAlchemyEditorialRepository
 from app.repositories.settings_repo import SQLAlchemySettingsRepository
 from app.schemas.automation import ControlResponse, Readiness, RuleResponse, RuleSettings
+from app.schemas.blog_generation import BlogGenerationSettings
 from app.services.automation_handlers import HANDLER_CATALOG, HandlerError, HandlerRegistry
 from app.services.monitoring.health_service import HealthService
 from app.services.monitoring.resource_slots import occupied_slots
 
 logger = get_logger("automation")
 SessionFactory = Callable[[], Session]
-AI_KINDS = {"social_drafts", "article_generate"}
-PUBLISH_KINDS = {"social_publish", "article_publish"}
+AI_KINDS = {"social_drafts", "article_generate", "website_blog_prepare"}
+PUBLISH_KINDS = {"social_publish", "article_publish", "website_blog_publish"}
+WEBSITE_BLOG_KINDS = {"website_blog_prepare", "website_blog_publish"}
 REPLAY_SAFE = {
     "scan",
     "keywords",
@@ -48,6 +51,8 @@ REPLAY_SAFE = {
     "backlink_indexnow",
     "backlink_google_inspect",
     "backlink_index_recheck",
+    "website_blog_prepare",
+    "website_blog_publish",
 }
 ACTIVE = {"pending", "scheduled", "queued", "running", "deferred", "needs_verification"}
 
@@ -129,7 +134,11 @@ def _safe_value(value: Any, level: int = 0) -> Any:
     return None
 
 
-def _active_key(kind: str, website_id: int, dry_run: bool) -> str:
+def _active_key(
+    kind: str, website_id: int, dry_run: bool, parameters: dict[str, Any] | None = None
+) -> str:
+    if kind == "content_source_refresh" and parameters and parameters.get("source_id"):
+        return f"{website_id}:source:{parameters['source_id']}"
     return f"{website_id}:{'dry' if dry_run else 'live'}:{kind}"
 
 
@@ -308,8 +317,12 @@ class AutomationService:
         data: RuleSettings,
         *,
         actor: str,
+        website_settings: bool = False,
+        commit: bool = True,
     ) -> RuleResponse:
         self._validate_kind(kind)
+        if kind in WEBSITE_BLOG_KINDS and not website_settings:
+            raise ConflictError("Configure this rule in the website's Blog Generation settings.")
         control = self.repo.control(lock=True)
         self._validate_site(website_id)
         if data.enabled and not (readiness := self._readiness(kind, website_id)).ready:
@@ -346,7 +359,10 @@ class AutomationService:
             actor=actor,
             detail=f"Updated {kind} automation for website #{website_id}.",
         )
-        self.repo.db.commit()
+        if commit:
+            self.repo.db.commit()
+        else:
+            self.repo.db.flush()
         return self._rule_response(
             kind,
             website_id,
@@ -363,6 +379,7 @@ class AutomationService:
         *,
         dry_run: bool,
         actor: str,
+        parameters: dict[str, Any] | None = None,
     ) -> AutomationJob:
         self._validate_kind(kind)
         if not self.settings.automation_managed_schedules:
@@ -377,9 +394,13 @@ class AutomationService:
             rule = AutomationRule(website_id=website_id, kind=kind, **config.model_dump())
             self.repo.add_rule(rule)
 
-        key = _active_key(kind, website_id, dry_run)
+        key = _active_key(kind, website_id, dry_run, parameters)
         if existing := self.repo.active_job(key):
             if existing.kind == kind:
+                if parameters and (
+                    (existing.parameters or {}).get("week_start") != parameters.get("week_start")
+                ):
+                    raise ConflictError("Wait for the active blog preparation week to finish.")
                 self.repo.db.commit()
                 return existing
             raise ConflictError("A different automation already controls this website resource.")
@@ -395,6 +416,9 @@ class AutomationService:
         job = _new_job(
             rule, now, trigger="manual", dry_run=dry_run, dependency_reason=dependency_reason
         )
+        job.parameters = parameters
+        if job.active_key:
+            job.active_key = key
         self.repo.add_job(job)
         self.repo.event(
             job,
@@ -406,6 +430,30 @@ class AutomationService:
         )
         self.repo.db.commit()
         return job
+
+    def sync_website_blog_rules(
+        self, website_id: int, data: BlogGenerationSettings, *, actor: str,
+    ) -> None:
+        self.update_rule(
+            website_id, "website_blog_prepare",
+            RuleSettings(
+                enabled=data.automatic_generation_enabled,
+                frequency="weekly",
+                time=data.generation_time.strftime("%H:%M"),
+                weekdays=[data.generation_day],
+                timezone="Asia/Manila",
+            ),
+            actor=actor, website_settings=True, commit=False,
+        )
+        self.update_rule(
+            website_id, "website_blog_publish",
+            RuleSettings(
+                enabled=data.publishing_profile_id is not None,
+                frequency="interval", interval_minutes=5, timezone="Asia/Manila",
+            ),
+            actor=actor, website_settings=True, commit=False,
+        )
+        self.repo.db.commit()
 
     def get_job(self, job_id: int, *, lock: bool = False) -> AutomationJob:
         job = self.repo.job(job_id, lock=lock)
@@ -439,7 +487,7 @@ class AutomationService:
                 raise ConflictError("Resume automation before retrying a live job.")
             if not job.dry_run and not (rd := self._readiness(job.kind, job.website_id)).ready:
                 raise ConflictError(rd.reason or "Automation dependencies are unavailable.")
-            key = _active_key(job.kind, job.website_id, job.dry_run)
+            key = _active_key(job.kind, job.website_id, job.dry_run, job.parameters)
             if self.repo.active_job(key):
                 raise ConflictError("An automation already controls this website resource.")
             job.active_key = key
@@ -482,6 +530,15 @@ def dispatch_once(settings: Settings, session_factory: SessionFactory) -> int:
                 due = rule.next_run_at
                 rule.next_run_at = next_schedule(rule, now)
                 if repo.active_job(_active_key(rule.kind, rule.website_id, False)):
+                    continue
+                if rule.kind == "website_blog_publish" and not (
+                    SQLAlchemyEditorialRepository(db).list_due_publication_jobs(
+                        limit=1, website_blog_id=rule.website_id,
+                        stale_before=now - timedelta(
+                            minutes=settings.publishing_stale_timeout_minutes,
+                        ),
+                    )
+                ):
                     continue
                 job = _new_job(rule, now, trigger="schedule", due=due)
                 repo.add_job(job)

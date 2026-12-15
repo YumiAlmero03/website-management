@@ -24,6 +24,7 @@ class SettingDefinition:
     value_type: str  # "string" | "integer" | "number" | "boolean" | "enum" | "timezone" | "secret"
     default_value: Any
     is_secret: bool = False
+    read_only: bool = False
     allowed_values: tuple[str, ...] = ()
     min_value: float | None = None
     max_value: float | None = None
@@ -360,6 +361,7 @@ class SettingsService:
                     value_type=definition.value_type,
                     value=value,
                     is_secret=definition.is_secret,
+                    read_only=definition.read_only,
                     has_value=has_value,
                     default_value=None if definition.is_secret else definition.default_value,
                     updated_at=ensure_utc(row.updated_at) if row else None,
@@ -382,6 +384,17 @@ class SettingsService:
                 else definition.default_value
             )
         return effective
+
+    def get_effective_secret(self, key: str) -> str | None:
+        definition = self._catalog_by_key.get(key)
+        if definition is None or not definition.is_secret:
+            raise ValidationAppError(f"Setting '{key}' is not a secret setting.")
+        row = self.settings_repo.get_by_key(key)
+        if row is None or not row.encrypted_value:
+            return None
+        from app.core.security import decrypt_secret
+
+        return decrypt_secret(row.encrypted_value, self.settings.app_encryption_key)
 
     def _validate_value(self, definition: SettingDefinition, value: Any) -> Any:
         if definition.value_type == "boolean":
@@ -464,6 +477,8 @@ class SettingsService:
             definition = self._catalog_by_key.get(item.key)
             if definition is None:
                 raise ValidationAppError(f"Unknown setting key: '{item.key}'.")
+            if definition.read_only:
+                raise ValidationAppError(f"Setting '{item.key}' is read-only.")
             cleaned = self._validate_value(definition, item.value)
             validated.append((definition, cleaned))
 

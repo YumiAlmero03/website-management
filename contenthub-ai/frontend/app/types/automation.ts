@@ -16,6 +16,8 @@ export type AutomationKind =
   | 'article_generate'
   | 'article_seo'
   | 'article_publish'
+  | 'website_blog_prepare'
+  | 'website_blog_publish'
   | 'daily_report'
   | 'content_source_refresh'
   | 'sports_schedule_sync'
@@ -61,6 +63,7 @@ export interface AutomationRuleInput {
   enabled: boolean
   frequency: AutomationFrequency
   timezone: string
+  notes: string
   time: string
   weekdays: number[]
   day_of_month: number

@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, HttpUrl, field_validator, mod
 
 from app.models.base import ensure_utc
 from app.schemas.ai import BannedWordViolationResponse, BlogEndingSection
+from app.schemas.blog_generation import ArticleWebsiteBlogResponse
 from app.schemas.common import PaginationMeta
 
 EditorialStatus = Literal[
@@ -25,6 +26,7 @@ EditorialStatus = Literal[
 ]
 SecondaryKeyword = Annotated[str, Field(min_length=1, max_length=255)]
 MediumPostType = Literal["backlink_post", "random_post"]
+ArticleScope = Literal["website", "medium"]
 
 
 class EditorialSettings(BaseModel):
@@ -228,7 +230,9 @@ class EditorialTopicCreateRequest(BaseModel):
     content_source_id: int | None = Field(default=None, gt=0)
     target_content_id: int | None = Field(default=None, gt=0)
     priority: Literal["low", "normal", "high", "urgent"] = "normal"
-    target_platform: Literal["wordpress", "blogger", "hashnode", "custom", "manual"] = "manual"
+    target_platform: Literal[
+        "wordpress", "wordpress_com", "blogger", "hashnode", "custom", "manual"
+    ] = "manual"
     target_url: HttpUrl | None = None
     estimated_word_count: int | None = Field(default=None, ge=300, le=6000)
     author_name: str | None = Field(default=None, max_length=150)
@@ -248,7 +252,9 @@ class EditorialTopicUpdateRequest(BaseModel):
     article_type: str | None = Field(default=None, max_length=32)
     target_publish_at: datetime | None = None
     priority: Literal["low", "normal", "high", "urgent"] | None = None
-    target_platform: Literal["wordpress", "blogger", "hashnode", "custom", "manual"] | None = None
+    target_platform: (
+        Literal["wordpress", "wordpress_com", "blogger", "hashnode", "custom", "manual"] | None
+    ) = None
     target_url: HttpUrl | None = None
     estimated_word_count: int | None = Field(default=None, ge=300, le=6000)
     author_name: str | None = Field(default=None, max_length=150)
@@ -264,6 +270,7 @@ class EditorialTopicResponse(BaseModel):
     plan_id: int | None
     opportunity_id: int | None
     medium_id: int | None = None
+    article_scope: ArticleScope = "website"
     post_type: MediumPostType | None = None
     content_source_id: int | None = None
     source_item_id: int | None = None
@@ -291,6 +298,11 @@ class EditorialTopicResponse(BaseModel):
     def utc_timestamps(cls, value: datetime | None) -> datetime | None:
         return ensure_utc(value)
 
+    @model_validator(mode="after")
+    def _sync_article_scope(self) -> EditorialTopicResponse:
+        self.article_scope = "medium" if self.medium_id is not None else "website"
+        return self
+
 
 class EditorialTopicListResponse(BaseModel):
     items: list[EditorialTopicResponse]
@@ -317,6 +329,8 @@ class ArticleResponse(BaseModel):
     id: int
     website_id: int
     topic_id: int
+    medium_id: int | None = None
+    article_scope: ArticleScope = "website"
     featured_media_id: int | None
     title: str
     slug: str
@@ -330,10 +344,17 @@ class ArticleResponse(BaseModel):
     created_at: datetime
     updated_at: datetime
     blog_planner: bool = False
+    website_blog: ArticleWebsiteBlogResponse | None = None
     generation_issues: list[str] = Field(default_factory=list)
     generation_missing_information: list[str] = Field(default_factory=list)
     generation_ending_section: BlogEndingSection = "conclusion"
     banned_word_violations: list[BannedWordViolationResponse] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _sync_article_scope(self) -> ArticleResponse:
+        if self.medium_id is not None:
+            self.article_scope = "medium"
+        return self
 
 
 class BlogLinkSelectionRequest(BaseModel):
@@ -364,6 +385,7 @@ class BlogLinkSelectionResponse(BaseModel):
     links: list[BlogSelectedLinkResponse]
     page_ids: list[int]
     blog_ids: list[int]
+    required_link_count: int = 2
 
 
 class ArticleListResponse(BaseModel):
@@ -484,8 +506,20 @@ class ArticlePublishingProfileResponse(BaseModel):
 
 
 class ArticlePublishRequest(BaseModel):
-    requested_status: Literal["draft", "publish"] = "draft"
+    requested_status: Literal["draft", "publish", "schedule"] = "draft"
+    featured_image_id: int | None = Field(default=None, gt=0)
+    scheduled_at: datetime | None = None
     idempotency_key: str | None = Field(default=None, max_length=160)
+
+    @model_validator(mode="after")
+    def require_schedule_time(self) -> ArticlePublishRequest:
+        if self.requested_status == "schedule" and (
+            self.scheduled_at is None or self.scheduled_at.utcoffset() is None
+        ):
+            raise ValueError("Scheduled publication time must include a timezone.")
+        if self.requested_status != "schedule" and self.scheduled_at is not None:
+            raise ValueError("scheduled_at is only valid for scheduled publication.")
+        return self
 
 
 class TelegraphAccountCreateRequest(BaseModel):
@@ -497,17 +531,28 @@ class ArticlePublicationResponse(BaseModel):
 
     id: int
     article_id: int
+    medium_id: int | None = None
     profile_id: int | None
     job_id: int | None
     idempotency_key: str
     platform: str
+    wordpress_site_id: str | None = None
     external_id: str | None
     published_url: str | None
+    publication_type: str | None = None
     status: str
     api_verified: bool
     administrator_reported: bool
+    scheduled_at: datetime | None = None
     published_at: datetime | None
+    retry_count: int = 0
+    error_message: str | None = None
     response_json: dict[str, Any]
+
+    @field_validator("scheduled_at", "published_at", mode="after")
+    @classmethod
+    def _ensure_utc(cls, value: datetime | None) -> datetime | None:
+        return ensure_utc(value)
 
 
 class ArticlePublicationJobResponse(BaseModel):
@@ -534,3 +579,29 @@ class ManualArticlePublishRequest(BaseModel):
 class ArticlePublishQueueResponse(BaseModel):
     job: ArticlePublicationJobResponse
     notice: str
+
+
+class KeywordUsageMatchResponse(BaseModel):
+    source: Literal[
+        "keyword_bank",
+        "website_content",
+        "editorial_article",
+        "editorial_topic",
+        "blog_slot",
+    ]
+    label: str
+    id: int | None = None
+    title: str | None = None
+    url: str | None = None
+    status: str | None = None
+    matched_keyword: str
+
+
+class KeywordUsageCheckResponse(BaseModel):
+    keyword: str
+    normalized_keyword: str
+    website_id: int
+    already_used: bool
+    in_planned_bank: bool = False
+    match_count: int = 0
+    matches: list[KeywordUsageMatchResponse] = Field(default_factory=list)

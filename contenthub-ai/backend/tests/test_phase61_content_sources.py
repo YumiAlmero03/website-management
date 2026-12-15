@@ -87,7 +87,7 @@ def test_schema_sports_stable_identifier_reschedule_and_confirmed_manila_convers
     [match] = extract_sports(_response(url, html))
     assert match.original_id == "event-99"
     assert match.starts_at == datetime(2026, 12, 4, 22, 15, tzinfo=UTC)
-    assert match.status == "scheduled"
+    assert match.status == "rescheduled"
     assert match.source_url == "https://example.com/games/99"
     assert "2026-12-05T06:15:00+08:00" in match.as_source_item("http_schedule").extracted_text
     [cancelled] = extract_sports(_response(url, html.replace("EventRescheduled", "EventCancelled")))

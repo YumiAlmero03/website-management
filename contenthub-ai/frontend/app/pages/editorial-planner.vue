@@ -14,6 +14,7 @@ import {
 import type { SocialPostListResponse, Website, WebsiteListResponse } from '~/types/api'
 import type { ManualPostingTask, Medium, MediumCategory } from '~/types/mediums'
 import { extractErrorMessage, formatDateTime } from '~/utils/format'
+import { articleRouteForScope } from '~/utils/articleScope'
 import { publicHttpLink } from '~/utils/mediums'
 import {
   groupCardsByDay,
@@ -529,7 +530,7 @@ async function handleCardClick(card: WeeklyPlannerCard) {
   if (card.articleId) {
     uiStore.setWebsiteFilter(card.websiteId)
     await router.push({
-      path: '/articles',
+      path: articleRouteForScope(card.mediumId ? 'medium' : 'website'),
       query: { website_id: String(card.websiteId), id: String(card.articleId) },
     })
     return
@@ -581,7 +582,8 @@ function onDayDragLeave(event: DragEvent, dateKey: string) {
 
 async function rescheduleCardToDate(card: WeeklyPlannerCard, targetDateKey: string) {
   if (!isCardMovable(card) || reschedulingCardUid.value === card.uid) return false
-  if (card.dateKey === targetDateKey) return false
+  const recheck = card.dateKey === targetDateKey
+  if (recheck && card.rawStatus !== 'awaiting_source_update') return false
 
   const previousCards = allCards.value
   allCards.value = moveCardToDateInList(allCards.value, card.uid, targetDateKey)
@@ -597,7 +599,7 @@ async function rescheduleCardToDate(card: WeeklyPlannerCard, targetDateKey: stri
       body: {
         source_kind: card.sourceKind,
         source_id: card.sourceId,
-        target_date: targetDateKey,
+        ...(recheck && card.scheduledAtIso ? { target_publish_at: card.scheduledAtIso } : { target_date: targetDateKey }),
         display_timezone: PLANNER_TIMEZONE,
       },
     })
@@ -607,18 +609,21 @@ async function rescheduleCardToDate(card: WeeklyPlannerCard, targetDateKey: stri
       targetDateKey,
       res.scheduled_at,
     )
-    toast.add({
-      title: 'Posting date updated',
-      description: `Moved "${card.title}" to ${formatDateTime(res.scheduled_at, PLANNER_TIMEZONE)}.`,
-      color: 'success',
-    })
     await loadWeekData()
+    const waiting = allCards.value.find(item => item.uid === card.uid)?.rawStatus === 'awaiting_source_update'
+    toast.add({
+      title: recheck ? 'Match eligibility checked' : 'Posting date updated',
+      description: waiting
+        ? 'Awaiting Source Update. Refresh the match schedule in Content Sources.'
+        : `Posting date ${formatDateTime(res.scheduled_at, PLANNER_TIMEZONE)}`,
+      color: waiting ? 'warning' : 'success',
+    })
     return true
   }
   catch (error) {
     allCards.value = previousCards
     toast.add({
-      title: 'Could not move post',
+      title: recheck ? 'Could not recheck the match' : 'Could not move post',
       description: extractErrorMessage(error, 'This post could not be moved to that date.'),
       color: 'error',
     })
@@ -661,7 +666,7 @@ async function openOrCreateArticleForTopic() {
     topicModalOpen.value = false
     uiStore.setWebsiteFilter(card.websiteId)
     await router.push({
-      path: '/articles',
+      path: articleRouteForScope(card.mediumId ? 'medium' : 'website'),
       query: { website_id: String(card.websiteId), id: String(created.id) },
     })
   }
@@ -1121,6 +1126,16 @@ onMounted(() => {
               {{ card.title }}
             </p>
 
+            <UButton
+              v-if="card.rawStatus === 'awaiting_source_update'"
+              class="mt-2"
+              variant="outline"
+              size="xs"
+              :loading="reschedulingCardUid === card.uid"
+              @keydown.stop
+              @click.stop="rescheduleCardToDate(card, day.dateKey)"
+            >Recheck match</UButton>
+
             <div class="mt-2 flex items-center justify-between border-t border-black/5 pt-1.5 text-[11px] text-slate-600 dark:border-white/10 dark:text-slate-400">
               <span>{{ card.timeLabel }}</span>
               <span class="truncate pl-2">{{ card.contentType === 'random' ? 'Random' : card.websiteName }}</span>
@@ -1200,6 +1215,11 @@ onMounted(() => {
             <span class="text-xs text-muted">{{ selectedTopicCard.contentType === 'random' ? 'Random' : selectedTopicCard.websiteName }}</span>
           </div>
 
+          <p v-if="selectedTopicCard.rawStatus === 'awaiting_source_update'" class="text-sm">
+            An eligible match must start on a later Manila date than this post.
+            <NuxtLink class="text-primary underline" to="/content-sources">Check source records</NuxtLink>
+          </p>
+
           <dl class="grid grid-cols-2 gap-3 rounded-lg border border-default p-3 text-xs">
             <div>
               <dt class="text-muted">Medium</dt>
@@ -1250,15 +1270,15 @@ onMounted(() => {
               variant="outline"
               size="xs"
               :loading="reschedulingCardUid === selectedTopicCard.uid"
-              :disabled="!topicRescheduleDate || topicRescheduleDate === selectedTopicCard.dateKey"
+              :disabled="!topicRescheduleDate || (topicRescheduleDate === selectedTopicCard.dateKey && selectedTopicCard.rawStatus !== 'awaiting_source_update')"
               @click="saveTopicModalReschedule"
             >
-              Update Date
+              {{ selectedTopicCard.rawStatus === 'awaiting_source_update' && topicRescheduleDate === selectedTopicCard.dateKey ? 'Recheck match' : 'Update Date' }}
             </UButton>
           </div>
 
           <div class="flex flex-wrap gap-2 pt-2">
-            <UButton color="primary" size="sm" :loading="actionBusy" @click="openOrCreateArticleForTopic">
+            <UButton v-if="selectedTopicCard.rawStatus !== 'awaiting_source_update'" color="primary" size="sm" :loading="actionBusy" @click="openOrCreateArticleForTopic">
               Open Article Editor
             </UButton>
             <UButton

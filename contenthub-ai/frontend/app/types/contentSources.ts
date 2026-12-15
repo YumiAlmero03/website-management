@@ -10,6 +10,7 @@ export interface ContentSourceInput {
   source_type: ContentSourceType
   source_url: string | null
   usage_modes: ContentSourceUsageMode[]
+  record_fetch_instructions?: string | null
   instructions: string | null
   platform_instructions: Record<string, string>
   refresh_interval_minutes: number
@@ -28,6 +29,13 @@ export interface ContentSource extends ContentSourceInput {
   retry_after_at: string | null
   retrieval_status: string
   retrieval_message: string | null
+  last_refresh_counts: {
+    retrieved: number
+    added: number
+    updated: number
+    skipped: number
+    invalid: number
+  } | null
   created_at: string
   updated_at: string
 }
@@ -43,9 +51,10 @@ export interface ContentSourceItem {
   retrieved_at: string
   content_hash: string
   retrieval_method: string
+  structured_data: Record<string, unknown> | null
 }
 
-export type SportsStatus = 'scheduled' | 'postponed' | 'cancelled' | 'completed' | 'live' | 'unknown'
+export type SportsStatus = 'scheduled' | 'rescheduled' | 'postponed' | 'cancelled' | 'completed' | 'live' | 'unknown'
 
 export interface SportsScheduleItem {
   id: number
@@ -64,9 +73,10 @@ export interface SportsScheduleItem {
   status: SportsStatus
   venue: string | null
   updated_at: string
+  structured_data: Record<string, unknown> | null
 }
 
-export type SportsScheduleInput = Omit<SportsScheduleItem, 'id' | 'source_id' | 'starts_at_manila' | 'reported_date' | 'reported_time' | 'updated_at'>
+export type SportsScheduleInput = Omit<SportsScheduleItem, 'id' | 'source_id' | 'starts_at_manila' | 'reported_date' | 'reported_time' | 'updated_at' | 'structured_data'>
 
 export interface ManualReferenceInput {
   source_url: string

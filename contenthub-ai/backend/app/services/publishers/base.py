@@ -5,7 +5,8 @@ import hashlib
 import secrets
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import urlparse
 
@@ -238,10 +239,18 @@ def parse_retry_after(response: httpx.Response) -> int | None:
     raw = response.headers.get("retry-after")
     if not raw:
         return None
+    stripped = raw.strip()
     try:
-        return max(1, min(3600, int(raw.strip())))
+        return max(1, min(3600, int(stripped)))
     except ValueError:
-        return None
+        try:
+            retry_dt = parsedate_to_datetime(stripped)
+        except (TypeError, ValueError):
+            return None
+        if retry_dt.tzinfo is None:
+            retry_dt = retry_dt.replace(tzinfo=UTC)
+        delta = int((retry_dt.astimezone(UTC) - datetime.now(UTC)).total_seconds())
+        return max(1, min(3600, delta))
 
 
 def classify_http_failure(
@@ -262,6 +271,7 @@ def classify_http_failure(
                 body_json.get("error_description")
                 or body_json.get("message")
                 or body_json.get("detail")
+                or (err_obj if isinstance(err_obj, str) else "")
                 or response.text[:250]
             )
         else:
@@ -290,6 +300,13 @@ def classify_http_failure(
             msg,
             error_category="missing_permissions",
             code="HTTP_403_FORBIDDEN",
+            http_status=status,
+        )
+    if status == 404:
+        return PublisherError(
+            msg,
+            error_category="resource_not_found",
+            code="HTTP_404_NOT_FOUND",
             http_status=status,
         )
     if status == 429:

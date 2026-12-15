@@ -18,6 +18,7 @@ from app.schemas.backlink_indexing import (
     BacklinkIndexingItem,
     BacklinkIndexingJobResponse,
     BacklinkIndexingListResponse,
+    BacklinkUrlUpdateRequest,
     GeneralIndexingSettingsPayload,
     GoogleConfigCreate,
     GoogleConfigResponse,
@@ -130,6 +131,19 @@ def get_backlink_indexing_detail(
     service: Annotated[BacklinkIndexingManagerService, Depends(get_backlink_indexing_service)],
 ) -> BacklinkIndexingDetailResponse:
     return service.get_backlink_detail(backlink_id)
+
+
+@router.patch(
+    "/backlink-indexing/{backlink_id}",
+    response_model=BacklinkIndexingItem,
+    dependencies=[Depends(require_csrf)],
+)
+def update_backlink_url(
+    backlink_id: int,
+    payload: BacklinkUrlUpdateRequest,
+    service: Annotated[BacklinkIndexingManagerService, Depends(get_backlink_indexing_service)],
+) -> BacklinkIndexingItem:
+    return service.update_backlink_url(backlink_id, payload)
 
 
 @router.post(

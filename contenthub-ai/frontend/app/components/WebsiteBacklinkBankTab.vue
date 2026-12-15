@@ -1,7 +1,14 @@
 <script setup lang="ts">
-import { ExternalLink, Link2, Plus, RefreshCw } from 'lucide-vue-next'
+import { ExternalLink, Link2, Pencil, Plus, RefreshCw } from 'lucide-vue-next'
 import type { BacklinkBankListResponse, BacklinkIndexingItem, PaginationMeta } from '~/types/api'
-import { backlinkStatusColor } from '~/utils/backlinkIndexing'
+import {
+  GOOGLE_STATUS_LABELS,
+  INDEXNOW_STATUS_LABELS,
+  VERIFICATION_STATUS_LABELS,
+  backlinkStatusColor,
+  formatBacklinkPlatform,
+  formatBacklinkTier,
+} from '~/utils/backlinkIndexing'
 import { extractErrorMessage, formatDateTime } from '~/utils/format'
 
 const props = defineProps<{
@@ -11,7 +18,6 @@ const props = defineProps<{
 }>()
 
 const { request } = useApiClient()
-const toast = useToast()
 
 const loading = ref(true)
 const errorMessage = ref('')
@@ -20,15 +26,20 @@ const meta = ref<PaginationMeta>({ page: 1, page_size: 20, total_items: 0, total
 const tierFilter = ref('')
 
 const createModalOpen = ref(false)
-const saving = ref(false)
-const form = ref({
-  referring_url: '',
-  destination_url: '',
-  anchor_text: '',
-  backlink_tier: 'tier_1' as 'tier_1' | 'tier_2' | 'tier_3',
-  parent_backlink_id: '' as string,
-  platform_key: 'custom',
-})
+const editingBacklink = ref<BacklinkIndexingItem | null>(null)
+const hasDuplicateReviewItems = computed(() =>
+  items.value.some(item => item.duplicate_review_required),
+)
+
+function openAddModal() {
+  editingBacklink.value = null
+  createModalOpen.value = true
+}
+
+function openEditModal(item: BacklinkIndexingItem) {
+  editingBacklink.value = item
+  createModalOpen.value = true
+}
 
 async function loadBacklinkBank(page = 1) {
   loading.value = true
@@ -55,47 +66,9 @@ async function loadBacklinkBank(page = 1) {
   }
 }
 
-function openCreateModal() {
-  form.value = {
-    referring_url: '',
-    destination_url: '',
-    anchor_text: '',
-    backlink_tier: 'tier_1',
-    parent_backlink_id: '',
-    platform_key: 'custom',
-  }
-  createModalOpen.value = true
-}
-
-async function saveManualBacklink() {
-  saving.value = true
-  try {
-    await request(`/api/v1/websites/${props.websiteId}/backlink-bank`, {
-      method: 'POST',
-      body: {
-        referring_url: form.value.referring_url.trim(),
-        destination_url: form.value.destination_url.trim() || null,
-        anchor_text: form.value.anchor_text.trim() || null,
-        backlink_tier: form.value.backlink_tier,
-        parent_backlink_id: form.value.parent_backlink_id
-          ? Number(form.value.parent_backlink_id)
-          : null,
-        platform_key: form.value.platform_key.trim() || 'custom',
-      },
-    })
-    createModalOpen.value = false
-    toast.add({ title: 'Backlink record saved', color: 'success' })
-    await loadBacklinkBank(1)
-  }
-  catch (err) {
-    toast.add({
-      title: 'Could not save backlink record',
-      description: extractErrorMessage(err, 'Verify URL and parent backlink details.'),
-      color: 'error',
-    })
-  }
-  finally {
-    saving.value = false
+function handleBacklinkSaved(item: BacklinkIndexingItem) {
+  if (item.root_website_id === props.websiteId) {
+    void loadBacklinkBank(1)
   }
 }
 
@@ -127,6 +100,7 @@ onMounted(() => {
           class="h-8 rounded-md border border-slate-200 bg-white px-2.5 text-xs dark:border-slate-700 dark:bg-slate-950"
         >
           <option value="">All Tiers</option>
+          <option value="unclassified">Unclassified</option>
           <option value="tier_1">Tier 1</option>
           <option value="tier_2">Tier 2</option>
           <option value="tier_3">Tier 3</option>
@@ -141,12 +115,21 @@ onMounted(() => {
             Open Backlink Indexing
           </UButton>
         </NuxtLink>
-        <UButton size="xs" color="primary" @click="openCreateModal">
+        <UButton size="xs" color="primary" @click="openAddModal">
           <Plus class="mr-1 h-3.5 w-3.5" />
-          Add Tier Backlink
+          Add Tier Backlinking
         </UButton>
       </div>
     </div>
+
+    <UAlert
+      v-if="hasDuplicateReviewItems"
+      class="m-4 mb-0"
+      color="warning"
+      variant="subtle"
+      title="Historical duplicate Manual platform backlinks flagged for review"
+      description="Multiple historical backlinks exist for the same Manual platform. Review and update the canonical URL as needed; no records were deleted automatically."
+    />
 
     <div v-if="loading && !items.length" class="p-4">
       <USkeleton class="h-40 w-full" />
@@ -164,7 +147,7 @@ onMounted(() => {
     <AppEmptyState
       v-else-if="!items.length"
       title="No backlinks recorded yet"
-      description="Published editorial articles, social posts, manual medium links, or Tier 1/2/3 entries will appear here automatically."
+      description="Published editorial articles, social posts, manual medium links, or registered backlinks will appear here automatically."
       icon="Link2"
     />
 
@@ -180,6 +163,7 @@ onMounted(() => {
             <th class="px-4 py-2.5 font-medium">Google Index</th>
             <th class="px-4 py-2.5 font-medium">IndexNow</th>
             <th class="px-4 py-2.5 font-medium">Last Checked</th>
+            <th class="px-4 py-2.5 text-right font-medium">Actions</th>
           </tr>
         </thead>
         <tbody class="divide-y divide-slate-100 dark:divide-slate-800/80">
@@ -194,7 +178,16 @@ onMounted(() => {
             <td class="px-4 py-2.5 align-top">
               <div class="font-mono text-[11px] font-semibold">#{{ item.id }}</div>
               <UBadge color="neutral" variant="soft" size="xs" class="mt-0.5">
-                {{ item.backlink_tier.replace('_', ' ').toUpperCase() }}
+                {{ formatBacklinkTier(item.backlink_tier) }}
+              </UBadge>
+              <UBadge
+                v-if="item.duplicate_review_required"
+                color="warning"
+                variant="subtle"
+                size="xs"
+                class="mt-1 block w-fit"
+              >
+                Duplicate review
               </UBadge>
               <p v-if="item.parent_backlink_id" class="mt-0.5 text-[10px] text-slate-500">
                 Parent #{{ item.parent_backlink_id }}
@@ -210,7 +203,7 @@ onMounted(() => {
                 <span>{{ item.referring_url }}</span>
                 <ExternalLink class="h-3 w-3 shrink-0" />
               </a>
-              <p class="mt-0.5 text-[11px] text-slate-500">
+              <p v-if="item.published_at" class="mt-0.5 text-[11px] text-slate-500">
                 Published {{ formatDateTime(item.published_at) }}
               </p>
             </td>
@@ -226,11 +219,11 @@ onMounted(() => {
               <p class="font-medium text-slate-800 dark:text-slate-200">
                 {{ item.medium_account_name || 'Direct / External' }}
               </p>
-              <p class="text-[11px] text-slate-500">{{ item.platform_key }}</p>
+              <p class="text-[11px] text-slate-500">{{ formatBacklinkPlatform(item.platform_key) }}</p>
             </td>
             <td class="px-4 py-2.5 align-top">
               <UBadge :color="statusBadgeColor(item.backlink_verification_status)" variant="subtle" size="xs">
-                {{ item.backlink_verification_status.replaceAll('_', ' ') }}
+                {{ VERIFICATION_STATUS_LABELS[item.backlink_verification_status] || item.backlink_verification_status.replaceAll('_', ' ') }}
               </UBadge>
               <p v-if="item.http_status" class="mt-0.5 text-[11px] text-slate-500">
                 HTTP {{ item.http_status }}
@@ -238,7 +231,7 @@ onMounted(() => {
             </td>
             <td class="px-4 py-2.5 align-top">
               <UBadge :color="statusBadgeColor(item.google_index_status)" variant="subtle" size="xs">
-                {{ item.google_index_status.replaceAll('_', ' ') }}
+                {{ GOOGLE_STATUS_LABELS[item.google_index_status] || item.google_index_status.replaceAll('_', ' ') }}
               </UBadge>
               <p v-if="item.gsc_coverage_state" class="mt-0.5 text-[10px] text-slate-500">
                 {{ item.gsc_coverage_state }}
@@ -246,7 +239,7 @@ onMounted(() => {
             </td>
             <td class="px-4 py-2.5 align-top">
               <UBadge :color="statusBadgeColor(item.indexnow_status)" variant="subtle" size="xs">
-                {{ item.indexnow_status.replaceAll('_', ' ') }}
+                {{ INDEXNOW_STATUS_LABELS[item.indexnow_status] || item.indexnow_status.replaceAll('_', ' ') }}
               </UBadge>
             </td>
             <td class="px-4 py-2.5 align-top text-[11px] text-slate-500">
@@ -254,6 +247,18 @@ onMounted(() => {
               <p v-if="item.next_scheduled_check_at" class="mt-0.5 text-[10px]">
                 Next: {{ formatDateTime(item.next_scheduled_check_at) }}
               </p>
+            </td>
+            <td class="px-4 py-2.5 align-top text-right whitespace-nowrap">
+              <UButton
+                v-if="item.can_edit_url"
+                size="xs"
+                color="neutral"
+                variant="outline"
+                @click="openEditModal(item)"
+              >
+                <Pencil class="mr-1 h-3 w-3" />
+                Edit URL
+              </UButton>
             </td>
           </tr>
         </tbody>
@@ -273,54 +278,12 @@ onMounted(() => {
       </div>
     </div>
 
-    <UModal v-model:open="createModalOpen" title="Add Backlink Bank Record">
-      <template #body>
-        <form class="space-y-3 text-xs" @submit.prevent="saveManualBacklink">
-          <div>
-            <label class="mb-1 block font-medium">Referring Published URL *</label>
-            <UInput v-model="form.referring_url" placeholder="https://partner-blog.example.com/article" required class="w-full" />
-          </div>
-          <div>
-            <label class="mb-1 block font-medium">Destination Target URL</label>
-            <UInput v-model="form.destination_url" placeholder="https://target-site.com/guide" class="w-full" />
-          </div>
-          <div class="grid grid-cols-2 gap-3">
-            <div>
-              <label class="mb-1 block font-medium">Backlink Tier</label>
-              <select
-                v-model="form.backlink_tier"
-                class="h-9 w-full rounded-md border border-slate-200 bg-white px-2.5 dark:border-slate-700 dark:bg-slate-950"
-              >
-                <option value="tier_1">Tier 1</option>
-                <option value="tier_2">Tier 2</option>
-                <option value="tier_3">Tier 3</option>
-              </select>
-            </div>
-            <div>
-              <label class="mb-1 block font-medium">Platform</label>
-              <UInput v-model="form.platform_key" placeholder="wordpress / blogger / telegraph" class="w-full" />
-            </div>
-          </div>
-          <div class="grid grid-cols-2 gap-3">
-            <div>
-              <label class="mb-1 block font-medium">Anchor Text</label>
-              <UInput v-model="form.anchor_text" class="w-full" />
-            </div>
-            <div>
-              <label class="mb-1 block font-medium">Parent Backlink ID (for Tier 2/3)</label>
-              <UInput v-model="form.parent_backlink_id" type="number" placeholder="Optional" class="w-full" />
-            </div>
-          </div>
-          <div class="flex justify-end gap-2 pt-2">
-            <UButton type="button" color="neutral" variant="outline" size="sm" @click="createModalOpen = false">
-              Cancel
-            </UButton>
-            <UButton type="submit" color="primary" size="sm" :loading="saving">
-              Save Backlink Record
-            </UButton>
-          </div>
-        </form>
-      </template>
-    </UModal>
+    <AddBacklinkModal
+      v-model:open="createModalOpen"
+      :default-website-id="websiteId"
+      :fallback-website="{ id: websiteId, name: websiteName }"
+      :editing-backlink="editingBacklink"
+      @saved="handleBacklinkSaved"
+    />
   </section>
 </template>

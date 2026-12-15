@@ -10,6 +10,7 @@ from app.models.base import ensure_utc, utc_now, utc_now_naive
 from app.models.social_post import SocialPost
 from app.repositories.activity_log_repo import ActivityLogRepositoryProtocol
 from app.repositories.content_repo import ContentRepositoryProtocol
+from app.repositories.editorial_repo import SQLAlchemyEditorialRepository
 from app.repositories.keyword_approval_repo import KeywordApprovalRepositoryProtocol
 from app.repositories.media_repo import MediaRepositoryProtocol
 from app.repositories.publishing_repo import PublishingRepositoryProtocol
@@ -36,6 +37,7 @@ from app.services.ai.response_validator import (
     measure_platform_character_count,
     sanitize_hashtags,
 )
+from app.services.match_eligibility import MATCH_REVIEW_MESSAGE
 from app.services.publishers.backlinks import property_authorizes_url, publication_permalink
 from app.services.publishers.validator import build_utm_url
 
@@ -47,6 +49,23 @@ ALLOWED_DRAFT_STATUSES: tuple[str, ...] = (
     "generation_failed",
     "archived",
 )
+
+
+def social_match_block_reason(
+    repo: SocialPostRepositoryProtocol, post: SocialPost, medium_id: int | None,
+    publication_at: datetime | None,
+) -> str | None:
+    reference = getattr(post, "match_reference", None)
+    if reference is None and post.status != "awaiting_source_update":
+        return None
+    db = getattr(repo, "db", None)
+    if not reference or not publication_at or not medium_id or db is None:
+        return MATCH_REVIEW_MESSAGE
+    if not SQLAlchemyEditorialRepository(db).match_reference_is_current(
+        reference, post.website_id, medium_id, publication_at,
+    ):
+        return MATCH_REVIEW_MESSAGE
+    return None
 
 
 class SocialPostService:
@@ -388,6 +407,8 @@ class SocialPostService:
 
         if payload.status is not None and payload.status not in ALLOWED_DRAFT_STATUSES:
             raise ValidationAppError(f"Invalid draft status '{payload.status}'.")
+        if getattr(existing, "match_reference", None) and payload.status == "approved":
+            raise ValidationAppError("Use Approve to recheck the match schedule.")
 
         caption = payload.caption.strip() if payload.caption is not None else existing.caption
         title = payload.title.strip() if payload.title is not None else existing.title
@@ -561,6 +582,16 @@ class SocialPostService:
             raise NotFoundError(f"Social draft #{post_id} not found.")
         if existing.status == "generation_failed":
             raise ValidationAppError("Cannot approve a failed draft; regenerate it first.")
+        if (
+            getattr(existing, "match_reference", None)
+            or existing.status == "awaiting_source_update"
+        ):
+            profile = self.profile_repo.get_by_id(existing.social_profile_id)
+            if reason := social_match_block_reason(
+                self.repo, existing, profile.medium_id if profile else None,
+                existing.scheduled_for or utc_now_naive(),
+            ):
+                raise ValidationAppError(reason)
         violations = check_social_caption(
             banned_words_for_repository(self.repo), existing.title, existing.caption,
             cta_text=existing.cta_text,

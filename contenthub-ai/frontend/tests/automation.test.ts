@@ -8,6 +8,7 @@ const rule: AutomationRuleInput = {
   enabled: true,
   frequency: 'specific_days',
   timezone: 'Asia/Manila',
+  notes: 'Checks my website for new pages.',
   time: '09:30',
   weekdays: [0, 4],
   interval_minutes: 60,
@@ -27,6 +28,7 @@ describe('Automation management', () => {
     const editable = getRuleInput(rule)
     editable.weekdays.push(6)
     expect(rule.weekdays).toEqual([0, 4])
+    expect(editable.notes).toBe(rule.notes)
   })
 
   it('uses inclusive calendar-day boundaries in the display timezone', () => {

@@ -19,7 +19,7 @@ from app.services.scanner.exceptions import (
 )
 from app.services.scanner.robots import RobotsPolicyChecker
 from app.services.scanner.security import SafeHttpFetcher
-from app.services.scanner.url_normalizer import normalize_url
+from app.services.scanner.url_normalizer import is_same_site, normalize_url
 
 _LOGIN_PATH_HINTS = ("/login", "/signin", "/sign-in", "/auth/", "/accounts/login", "/checkpoint")
 _LOGIN_TEXT_HINTS = (
@@ -47,6 +47,8 @@ class TechnicalInspectionResult:
     found_destination_url: str | None = None
     found_anchor_text: str | None = None
     found_link_rel: str | None = None
+    matched_parent_backlink_id: int | None = None
+    inferred_backlink_tier: str | None = None
     backlink_verification_status: str = "not_checked"
     fetch_method: str | None = None
     content_fingerprint: str | None = None
@@ -167,6 +169,55 @@ def _match_anchor(
     return False, None, None, None
 
 
+def _match_site_or_parent_anchor(
+    html: str,
+    *,
+    final_url: str,
+    root_website_domain: str | None = None,
+    known_backlink_targets: dict[str, tuple[int, str]] | None = None,
+) -> tuple[bool | None, str | None, str | None, str | None, int | None, str | None]:
+    """Match an anchor to the target website domain (Tier 1) or an existing backlink (Tier 2/3)."""
+    domain = (root_website_domain or "").strip().lower()
+    targets = known_backlink_targets or {}
+    if not domain and not targets:
+        return None, None, None, None, None, None
+
+    soup = BeautifulSoup(html, "html.parser")
+    parent_match: tuple[str, str | None, str | None, int, str | None] | None = None
+    for link in soup.find_all("a", href=True):
+        raw_href = str(link["href"]).strip()
+        if not raw_href or raw_href.startswith(("javascript:", "mailto:", "tel:", "#")):
+            continue
+        exact_href, base_href = _comparable_destination(raw_href, base_url=final_url)
+        if not exact_href:
+            continue
+        anchor = " ".join(link.get_text(" ", strip=True).split())[:250] or None
+        rel_val = link.get("rel")
+        if isinstance(rel_val, list):
+            rel = " ".join(str(x).strip() for x in rel_val if x).strip()[:96] or None
+        elif rel_val:
+            rel = str(rel_val).strip()[:96] or None
+        else:
+            rel = None
+        abs_href = normalize_public_url(urljoin(final_url, raw_href)) or raw_href[:1000]
+        if domain and is_same_site(abs_href, domain):
+            return True, abs_href, anchor, rel, None, "tier_1"
+        if targets and parent_match is None:
+            hit = targets.get(exact_href) or (targets.get(base_href) if base_href else None)
+            if hit is not None:
+                parent_id, parent_tier = hit
+                inferred = (
+                    "tier_2"
+                    if parent_tier == "tier_1"
+                    else ("tier_3" if parent_tier == "tier_2" else None)
+                )
+                parent_match = (abs_href, anchor, rel, parent_id, inferred)
+
+    if parent_match is not None:
+        return True, *parent_match
+    return False, None, None, None, None, None
+
+
 def inspect_backlink_url(
     *,
     url: str,
@@ -175,6 +226,8 @@ def inspect_backlink_url(
     fetcher: SafeHttpFetcher,
     platform_key: str | None = None,
     social_profile: object | None = None,
+    root_website_domain: str | None = None,
+    known_backlink_targets: dict[str, tuple[int, str]] | None = None,
 ) -> TechnicalInspectionResult:
     """Perform SSRF-safe technical, robots, indexability, and backlink verification checks."""
     res = TechnicalInspectionResult(redirect_chain=[])
@@ -279,11 +332,24 @@ def inspect_backlink_url(
     res.http_accessible = True
 
     # Optional Playwright fallback only when page looks like a JS shell and link was not found
-    found, found_href, anchor_text, rel = _match_anchor(
-        html, final_url=res.final_url or normalized_input, destination_url=destination_url
-    )
+    matched_parent_id: int | None = None
+    inferred_tier: str | None = None
+    has_match_target = bool(destination_url or root_website_domain or known_backlink_targets)
+    if destination_url:
+        found, found_href, anchor_text, rel = _match_anchor(
+            html, final_url=res.final_url or normalized_input, destination_url=destination_url
+        )
+    else:
+        found, found_href, anchor_text, rel, matched_parent_id, inferred_tier = (
+            _match_site_or_parent_anchor(
+                html,
+                final_url=res.final_url or normalized_input,
+                root_website_domain=root_website_domain,
+                known_backlink_targets=known_backlink_targets,
+            )
+        )
     if (
-        destination_url
+        has_match_target
         and found is False
         and getattr(settings, "scanner_enable_playwright", False)
         and len(html.strip()) < 2000
@@ -295,11 +361,21 @@ def inspect_backlink_url(
                 if rendered_html:
                     html = rendered_html
                     res.fetch_method = "playwright"
-                    found, found_href, anchor_text, rel = _match_anchor(
-                        html,
-                        final_url=res.final_url or normalized_input,
-                        destination_url=destination_url,
-                    )
+                    if destination_url:
+                        found, found_href, anchor_text, rel = _match_anchor(
+                            html,
+                            final_url=res.final_url or normalized_input,
+                            destination_url=destination_url,
+                        )
+                    else:
+                        found, found_href, anchor_text, rel, matched_parent_id, inferred_tier = (
+                            _match_site_or_parent_anchor(
+                                html,
+                                final_url=res.final_url or normalized_input,
+                                root_website_domain=root_website_domain,
+                                known_backlink_targets=known_backlink_targets,
+                            )
+                        )
             except (BrowserUnavailableError, SSRFBlockedError):
                 pass
 
@@ -331,8 +407,10 @@ def inspect_backlink_url(
     res.found_destination_url = found_href
     res.found_anchor_text = anchor_text
     res.found_link_rel = rel
+    res.matched_parent_backlink_id = matched_parent_id
+    res.inferred_backlink_tier = inferred_tier
 
-    if destination_url:
+    if has_match_target:
         if found is True:
             res.backlink_verification_status = "verified"
         elif found is False:

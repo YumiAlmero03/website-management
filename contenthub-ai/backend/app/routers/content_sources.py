@@ -79,12 +79,13 @@ def refresh_source(
     service: ServiceDep,
     data: SourceRefreshRequest | None = None,
 ) -> JobResponse:
-    website_id = service.resolve_refresh_website(data.website_id if data else None)
+    website_id = service.resolve_refresh_website(data.website_id if data else None, source_id)
     service.require_assignment(source_id, website_id)
     automation = AutomationService(service.settings, service.db)
     return JobResponse.model_validate(
         automation.run_now(
-            website_id, "content_source_refresh", dry_run=False, actor=f"admin:{admin.user.id}"
+            website_id, "content_source_refresh", dry_run=False, actor=f"admin:{admin.user.id}",
+            parameters={"source_id": source_id},
         )
     )
 

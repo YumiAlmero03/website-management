@@ -13,6 +13,7 @@ import {
   Save,
   SearchCheck,
   Trash2,
+  X,
 } from 'lucide-vue-next'
 import type {
   ContentListItem,
@@ -20,6 +21,8 @@ import type {
   GoogleSubmissionSummary,
   IndexingAccountTestResult,
   IndexingStatus,
+  PlannedKeywordsMutationResponse,
+  PlannedKeywordsResponse,
   ScanItem,
   ScanItemListResponse,
   ScanLog,
@@ -39,6 +42,10 @@ import {
   formatDateTime,
   getContentTypeMeta,
 } from '~/utils/format'
+import {
+  classifyPlannedKeywordInput,
+  parsePlannedKeywordsInput,
+} from '~/utils/keywordBank'
 
 const route = useRoute()
 const { request } = useApiClient()
@@ -55,6 +62,18 @@ const scanLogs = ref<ScanLog[]>([])
 const websiteContents = ref<ContentListItem[]>([])
 const contentTabFilter = ref<string>('all')
 const keywordBank = shallowRef<string[]>([])
+const plannedKeywords = ref<string[]>([])
+const plannedKeywordsInput = ref('')
+const addingPlannedKeywords = ref(false)
+const removingPlannedKeyword = ref<string | null>(null)
+const plannedKeywordsFeedback = ref<{
+  type: 'warning' | 'error' | 'success'
+  message: string
+} | null>(null)
+const parsedPlannedInput = computed(() => parsePlannedKeywordsInput(plannedKeywordsInput.value))
+const plannedInputPreview = computed(() =>
+  classifyPlannedKeywordInput(parsedPlannedInput.value, keywordBank.value, plannedKeywords.value),
+)
 const keywordSearch = ref('')
 const keywordPage = ref(1)
 const keywordPageSize = 100
@@ -505,9 +524,13 @@ async function loadSection(section: Section, force = false) {
         break
       }
       case 'keyword_bank': {
-        const res = await request<string[]>(`${root}/keyword-bank`)
+        const [bankRes, plannedRes] = await Promise.all([
+          request<string[]>(`${root}/keyword-bank`),
+          request<PlannedKeywordsResponse>(`${root}/planned-keywords`),
+        ])
         if (isCurrent()) {
-          keywordBank.value = res
+          keywordBank.value = bankRes
+          plannedKeywords.value = plannedRes.planned_keywords
           keywordPage.value = 1
         }
         break
@@ -531,6 +554,112 @@ const activeSectionState = computed(() =>
 
 function loadActiveSection(force = false) {
   if (activeSection.value) void loadSection(activeSection.value, force)
+}
+
+async function addPlannedKeywords() {
+  if (addingPlannedKeywords.value) return
+  plannedKeywordsFeedback.value = null
+  const keywords = parsePlannedKeywordsInput(plannedKeywordsInput.value)
+  if (!keywords.length) {
+    plannedKeywordsFeedback.value = {
+      type: 'error',
+      message: 'Enter one or more keywords (comma or newline separated).',
+    }
+    return
+  }
+
+  addingPlannedKeywords.value = true
+  try {
+    const res = await request<PlannedKeywordsMutationResponse>(
+      `/api/v1/websites/${websiteId.value}/planned-keywords`,
+      {
+        method: 'POST',
+        body: { keywords },
+      },
+    )
+    plannedKeywords.value = res.planned_keywords
+    if (website.value) {
+      website.value.planned_keyword_bank = [...res.planned_keywords]
+    }
+    plannedKeywordsInput.value = ''
+
+    const notes: string[] = []
+    if (res.existing_in_keyword_bank.length) {
+      notes.push(
+        `Skipped (already in current Keyword Bank): ${res.existing_in_keyword_bank.join(', ')}`,
+      )
+    }
+    if (res.already_planned.length) {
+      notes.push(`Already queued in Planned Keywords: ${res.already_planned.join(', ')}`)
+    }
+
+    if (res.added.length && notes.length) {
+      plannedKeywordsFeedback.value = {
+        type: 'warning',
+        message: `Added ${res.added.length} keyword(s). ${notes.join(' · ')}`,
+      }
+      toast.add({
+        title: `Added ${res.added.length} planned keyword(s)`,
+        description: notes.join(' · '),
+        color: 'warning',
+      })
+    }
+    else if (res.added.length) {
+      toast.add({
+        title: `Added ${res.added.length} planned keyword(s)`,
+        description: 'Content generation will prioritize these keywords first.',
+        color: 'success',
+      })
+    }
+    else if (notes.length) {
+      plannedKeywordsFeedback.value = {
+        type: 'warning',
+        message: notes.join(' · '),
+      }
+    }
+  }
+  catch (err) {
+    const msg = extractErrorMessage(err, 'Could not add planned keywords.')
+    plannedKeywordsFeedback.value = { type: 'error', message: msg }
+    toast.add({
+      title: 'Could not add planned keywords',
+      description: msg,
+      color: 'error',
+    })
+  }
+  finally {
+    addingPlannedKeywords.value = false
+  }
+}
+
+async function removePlannedKeyword(keyword: string) {
+  if (removingPlannedKeyword.value !== null) return
+  removingPlannedKeyword.value = keyword
+  plannedKeywordsFeedback.value = null
+  try {
+    const res = await request<PlannedKeywordsResponse>(
+      `/api/v1/websites/${websiteId.value}/planned-keywords`,
+      {
+        method: 'DELETE',
+        query: { keyword },
+      },
+    )
+    plannedKeywords.value = res.planned_keywords
+    if (website.value) {
+      website.value.planned_keyword_bank = [...res.planned_keywords]
+    }
+    toast.add({ title: 'Removed from Planned Keywords', color: 'success' })
+  }
+  catch (err) {
+    toast.add({
+      title: 'Could not remove planned keyword',
+      description: extractErrorMessage(err),
+      color: 'error',
+    })
+  }
+  finally {
+    removingPlannedKeyword.value = null
+  }
 }
 
 async function refreshWebsiteContent() {
@@ -985,6 +1114,9 @@ onMounted(() => {
   }
   else if (qTab === 'backlink-bank' || qTab === 'backlink_bank') {
     activeTab.value = 'backlink_bank'
+  }
+  else if (qTab === 'settings') {
+    activeTab.value = 'settings'
   }
   window.addEventListener('focus', refreshWebsiteContent)
   void loadAll()
@@ -1449,50 +1581,146 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <section
+      <div
         v-else-if="activeTab === 'keyword_bank'"
-        class="space-y-4 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900"
+        class="space-y-5"
       >
-        <div class="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h2 class="text-sm font-semibold">Keyword Bank</h2>
-            <p class="text-xs text-slate-500 dark:text-slate-400">
-              Keywords from this website’s content and manually added entries.
-            </p>
+        <!-- Planned Keywords Queue -->
+        <section class="space-y-4 rounded-lg border border-teal-200/80 bg-white p-4 dark:border-teal-900/60 dark:bg-slate-900">
+          <div class="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <div class="flex items-center gap-2">
+                <h2 class="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Planned Keywords
+                </h2>
+                <UBadge color="primary" variant="subtle" size="xs">
+                  {{ plannedKeywords.length }} queued
+                </UBadge>
+              </div>
+              <p class="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                When content or blog generation runs for this website, it picks from Planned Keywords first. Keywords that already exist in the Current Keyword Bank are blocked.
+              </p>
+            </div>
           </div>
-          <UInput
-            v-model="keywordSearch"
-            type="search"
-            aria-label="Search keyword bank"
-            placeholder="Search keywords"
-            class="w-full sm:w-64"
+
+          <form class="space-y-2.5" @submit.prevent="addPlannedKeywords">
+            <div class="flex flex-col gap-2 sm:flex-row sm:items-start">
+              <UTextarea
+                v-model="plannedKeywordsInput"
+                :rows="2"
+                aria-label="Add planned keywords"
+                placeholder="Add planned keywords (one per line or comma-separated)..."
+                class="min-w-0 flex-1"
+              />
+              <UButton
+                type="submit"
+                color="primary"
+                size="sm"
+                :loading="addingPlannedKeywords"
+                :disabled="!parsedPlannedInput.length || (plannedInputPreview.validToAdd.length === 0 && plannedInputPreview.existingInBank.length > 0)"
+              >
+                <Plus class="mr-1 h-3.5 w-3.5" />
+                Add Planned Keywords
+              </UButton>
+            </div>
+
+            <div
+              v-if="plannedInputPreview.existingInBank.length || plannedInputPreview.alreadyPlanned.length"
+              class="space-y-1 text-xs"
+            >
+              <p
+                v-if="plannedInputPreview.existingInBank.length"
+                class="text-amber-700 dark:text-amber-300"
+              >
+                Already exists in Current Keyword Bank (will not be added):
+                <span class="font-medium">{{ plannedInputPreview.existingInBank.join(', ') }}</span>
+              </p>
+              <p
+                v-if="plannedInputPreview.alreadyPlanned.length"
+                class="text-slate-500 dark:text-slate-400"
+              >
+                Already in Planned Keywords:
+                <span class="font-medium">{{ plannedInputPreview.alreadyPlanned.join(', ') }}</span>
+              </p>
+            </div>
+
+            <UAlert
+              v-if="plannedKeywordsFeedback"
+              :color="plannedKeywordsFeedback.type"
+              variant="subtle"
+              :description="plannedKeywordsFeedback.message"
+            />
+          </form>
+
+          <div v-if="plannedKeywords.length" class="flex flex-wrap gap-2">
+            <span
+              v-for="(keyword, idx) in plannedKeywords"
+              :key="keyword"
+              class="inline-flex max-w-full items-center gap-1.5 rounded-full border border-teal-200 bg-teal-50 px-2.5 py-1 text-xs font-medium text-teal-900 dark:border-teal-800 dark:bg-teal-950/60 dark:text-teal-200"
+            >
+              <span class="text-[10px] font-semibold text-teal-600 dark:text-teal-400">#{{ idx + 1 }}</span>
+              <span class="break-words">{{ keyword }}</span>
+              <button
+                type="button"
+                class="rounded-full p-0.5 text-teal-600 transition-colors hover:bg-teal-200/70 hover:text-teal-900 disabled:opacity-50 dark:text-teal-300 dark:hover:bg-teal-800"
+                :aria-label="`Remove planned keyword ${keyword}`"
+                :disabled="removingPlannedKeyword === keyword"
+                @click="removePlannedKeyword(keyword)"
+              >
+                <X class="h-3 w-3" />
+              </button>
+            </span>
+          </div>
+          <p v-else class="text-xs text-slate-500 dark:text-slate-400">
+            No planned keywords queued yet. Add keywords above to guide the next content generation.
+          </p>
+        </section>
+
+        <!-- Current Keyword Bank -->
+        <section
+          class="space-y-4 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 class="text-sm font-semibold">Current Keyword Bank</h2>
+              <p class="text-xs text-slate-500 dark:text-slate-400">
+                Keywords already present in this website’s content and manually added entries.
+              </p>
+            </div>
+            <UInput
+              v-model="keywordSearch"
+              type="search"
+              aria-label="Search keyword bank"
+              placeholder="Search keywords"
+              class="w-full sm:w-64"
+            />
+          </div>
+          <p aria-live="polite" class="text-xs text-slate-500 dark:text-slate-400">
+            {{ filteredKeywords.length.toLocaleString() }} of {{ keywordBank.length.toLocaleString() }} keywords
+          </p>
+          <div v-if="visibleKeywords.length" class="flex flex-wrap gap-2">
+            <UBadge
+              v-for="keyword in visibleKeywords"
+              :key="keyword"
+              color="neutral"
+              variant="subtle"
+              class="max-w-full whitespace-normal break-words rounded-full px-2.5"
+            >
+              {{ keyword }}
+            </UBadge>
+          </div>
+          <p v-else class="text-sm text-slate-500 dark:text-slate-400">
+            {{ keywordBank.length ? 'No keywords match your search.' : 'No keywords yet. They’ll appear after content extraction or when you add them in Settings.' }}
+          </p>
+          <UPagination
+            v-if="filteredKeywords.length > keywordPageSize"
+            v-model:page="keywordPage"
+            :total="filteredKeywords.length"
+            :items-per-page="keywordPageSize"
+            size="sm"
           />
-        </div>
-        <p aria-live="polite" class="text-xs text-slate-500 dark:text-slate-400">
-          {{ filteredKeywords.length.toLocaleString() }} of {{ keywordBank.length.toLocaleString() }} keywords
-        </p>
-        <div v-if="visibleKeywords.length" class="flex flex-wrap gap-2">
-          <UBadge
-            v-for="keyword in visibleKeywords"
-            :key="keyword"
-            color="neutral"
-            variant="subtle"
-            class="max-w-full whitespace-normal break-words rounded-full px-2.5"
-          >
-            {{ keyword }}
-          </UBadge>
-        </div>
-        <p v-else class="text-sm text-slate-500 dark:text-slate-400">
-          {{ keywordBank.length ? 'No keywords match your search.' : 'No keywords yet. They’ll appear after content extraction or when you add them in Settings.' }}
-        </p>
-        <UPagination
-          v-if="filteredKeywords.length > keywordPageSize"
-          v-model:page="keywordPage"
-          :total="filteredKeywords.length"
-          :items-per-page="keywordPageSize"
-          size="sm"
-        />
-      </section>
+        </section>
+      </div>
 
       <!-- TAB 3: SCANNER & URL RULES -->
       <div
@@ -1742,8 +1970,13 @@ onUnmounted(() => {
       />
 
       <!-- TAB 7: SETTINGS & BRAND PROFILE -->
+      <template v-else>
+      <WebsiteBlogGenerationSettings
+        :key="website.id"
+        :website-id="website.id"
+        :domain="website.domain"
+      />
       <form
-        v-else
         class="space-y-6 rounded-lg border border-slate-200 bg-white p-5 text-xs dark:border-slate-800 dark:bg-slate-900"
         @submit.prevent="saveWebsiteSettings"
       >
@@ -2124,6 +2357,7 @@ onUnmounted(() => {
           </p>
         </section>
       </form>
+      </template>
     </template>
 
     <!-- Add URL Rule Modal -->

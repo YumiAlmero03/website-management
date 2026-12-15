@@ -6,6 +6,7 @@ describe('sidebar navigation catalog', () => {
     const labels = SIDEBAR_MODULES.map((item) => item.label)
     expect(labels).toEqual([
       'Dashboard',
+      'Tasks',
       'Websites',
       'Content Library',
       'Content Sources',
@@ -13,7 +14,9 @@ describe('sidebar navigation catalog', () => {
       'Social Media',
       'Keyword Research',
       'Editorial Planner',
-      'Articles',
+      'Blog Generation',
+      'Website Blogs',
+      'Medium Blogs',
       'Publishing Calendar',
       'Mediums',
       'Connected Accounts',
@@ -35,9 +38,12 @@ describe('sidebar navigation catalog', () => {
 
   it('resolves routes and filters modules by search query', () => {
     expect(findModuleByRoute('/')?.id).toBe('dashboard')
+    expect(findModuleByRoute('/tasks')?.implemented).toBe(true)
     expect(findModuleByRoute('/websites')?.implemented).toBe(true)
     expect(findModuleByRoute('/content-library')?.implemented).toBe(true)
     expect(findModuleByRoute('/content-approval')?.implemented).toBe(true)
+    expect(findModuleByRoute('/website-blogs')?.implemented).toBe(true)
+    expect(findModuleByRoute('/medium-blogs')?.implemented).toBe(true)
     expect(findModuleByRoute('/prompt-logs')?.implemented).toBe(true)
     expect(findModuleByRoute('/settings')?.phase).toBe(1)
 

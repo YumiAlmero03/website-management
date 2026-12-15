@@ -30,6 +30,8 @@ from app.schemas.website import (
     ALLOWED_WEBSITE_STATUSES,
     ALLOWED_WEBSITE_TYPES,
     ContentBreakdownCounts,
+    PlannedKeywordsMutationResponse,
+    PlannedKeywordsResponse,
     WebsiteConnectivityResponse,
     WebsiteCreateRequest,
     WebsiteDiscoverResponse,
@@ -50,6 +52,7 @@ from app.services.scanner.exceptions import ScannerError
 from app.services.scanner.robots import RobotsPolicyChecker
 from app.services.scanner.security import SafeHttpFetcher, validate_outbound_url
 from app.services.scanner.url_normalizer import normalize_domain, validate_url_patterns
+from app.services.seo.analysis import normalize_keyword
 
 ALLOWED_RULE_MATCH_MODES: tuple[str, ...] = ("prefix", "glob", "exact", "regex")
 MAX_GSC_SERVICE_ACCOUNT_BYTES = 64 * 1024
@@ -79,6 +82,13 @@ def _validate_logo_value(logo_url: str | None) -> str | None:
     if cleaned.startswith("/"):
         return cleaned[:500]
     return _validate_optional_http_url(cleaned, field_name="logo_url")
+
+
+def _keyword_match_key(raw: str) -> str:
+    collapsed = " ".join(str(raw).split()).strip()
+    if not collapsed:
+        return ""
+    return normalize_keyword(collapsed) or collapsed.casefold()
 
 
 def _clean_string_list(values: list[str] | None, *, max_len: int = 120) -> list[str]:
@@ -157,6 +167,7 @@ class WebsiteService:
             tone=site.tone,
             target_keywords=list(site.target_keywords or []),
             keyword_bank=list(site.keyword_bank or []),
+            planned_keyword_bank=list(getattr(site, "planned_keyword_bank", None) or []),
             restricted_keywords=list(site.restricted_keywords or []),
             default_hashtags=list(site.default_hashtags or []),
             default_cta=site.default_cta,
@@ -341,6 +352,130 @@ class WebsiteService:
                 add(keyword)
         return [keywords[key] for key in sorted(keywords)]
 
+    def get_planned_keywords(self, website_id: int) -> PlannedKeywordsResponse:
+        site = self.website_repo.get_by_id(website_id)
+        if site is None:
+            raise NotFoundError(f"Website #{website_id} not found.")
+        current_bank = self.get_keyword_bank(website_id)
+        planned = _clean_string_list(getattr(site, "planned_keyword_bank", None))
+        return PlannedKeywordsResponse(
+            planned_keywords=planned,
+            current_keyword_count=len(current_bank),
+        )
+
+    def add_planned_keywords(
+        self,
+        website_id: int,
+        raw_keywords: list[str],
+        *,
+        user_id: int | None,
+        ip_address: str | None,
+    ) -> PlannedKeywordsMutationResponse:
+        site = self.website_repo.get_by_id(website_id)
+        if site is None:
+            raise NotFoundError(f"Website #{website_id} not found.")
+        cleaned_incoming = _clean_string_list(raw_keywords, max_len=120)
+        if not cleaned_incoming:
+            raise ValidationAppError("Enter at least one keyword to add to Planned Keywords.")
+
+        current_bank = self.get_keyword_bank(website_id)
+        current_keys = {
+            _keyword_match_key(item) for item in current_bank if _keyword_match_key(item)
+        }
+        existing_planned = _clean_string_list(getattr(site, "planned_keyword_bank", None))
+        planned_keys = {
+            _keyword_match_key(item) for item in existing_planned if _keyword_match_key(item)
+        }
+
+        added: list[str] = []
+        existing_in_bank: list[str] = []
+        already_planned: list[str] = []
+        updated_planned = list(existing_planned)
+
+        for phrase in cleaned_incoming:
+            key = _keyword_match_key(phrase)
+            if not key:
+                continue
+            if key in current_keys:
+                existing_in_bank.append(phrase)
+                continue
+            if key in planned_keys:
+                already_planned.append(phrase)
+                continue
+            planned_keys.add(key)
+            added.append(phrase)
+            updated_planned.append(phrase)
+
+        if not added and existing_in_bank:
+            preview = ", ".join(f"'{item}'" for item in existing_in_bank[:5])
+            suffix = (
+                f" (+{len(existing_in_bank) - 5} more)" if len(existing_in_bank) > 5 else ""
+            )
+            raise ConflictError(
+                f"Cannot add to Planned Keywords because it already exists in the current "
+                f"Keyword Bank: {preview}{suffix}."
+            )
+
+        if added:
+            self.website_repo.update(site, {"planned_keyword_bank": updated_planned})
+            self.activity_repo.create(
+                user_id=user_id,
+                actor_type="admin",
+                category="websites",
+                action="website.planned_keywords_added",
+                level="info",
+                message=(
+                    f"Added {len(added)} planned keyword(s) to {site.name}."
+                ),
+                metadata={
+                    "website_id": site.id,
+                    "added_count": len(added),
+                    "skipped_existing_count": len(existing_in_bank),
+                },
+                ip_address=ip_address,
+            )
+
+        return PlannedKeywordsMutationResponse(
+            planned_keywords=updated_planned,
+            added=added,
+            existing_in_keyword_bank=existing_in_bank,
+            already_planned=already_planned,
+            current_keyword_count=len(current_bank),
+        )
+
+    def remove_planned_keyword(
+        self,
+        website_id: int,
+        keyword: str,
+        *,
+        user_id: int | None,
+        ip_address: str | None,
+    ) -> PlannedKeywordsResponse:
+        site = self.website_repo.get_by_id(website_id)
+        if site is None:
+            raise NotFoundError(f"Website #{website_id} not found.")
+        target_key = _keyword_match_key(keyword)
+        if not target_key:
+            raise ValidationAppError("Keyword is required.")
+        existing_planned = _clean_string_list(getattr(site, "planned_keyword_bank", None))
+        remaining = [item for item in existing_planned if _keyword_match_key(item) != target_key]
+        if len(remaining) != len(existing_planned):
+            self.website_repo.update(site, {"planned_keyword_bank": remaining})
+            self.activity_repo.create(
+                user_id=user_id,
+                actor_type="admin",
+                category="websites",
+                action="website.planned_keyword_removed",
+                level="info",
+                message=f"Removed planned keyword from {site.name}.",
+                metadata={"website_id": site.id},
+                ip_address=ip_address,
+            )
+        return PlannedKeywordsResponse(
+            planned_keywords=remaining,
+            current_keyword_count=len(self.get_keyword_bank(website_id)),
+        )
+
     def create_website(
         self,
         payload: WebsiteCreateRequest,
@@ -408,6 +543,7 @@ class WebsiteService:
                 "tone": payload.tone.strip() if payload.tone else None,
                 "target_keywords": _clean_string_list(payload.target_keywords),
                 "keyword_bank": _clean_string_list(payload.keyword_bank),
+                "planned_keyword_bank": _clean_string_list(payload.planned_keyword_bank),
                 "restricted_keywords": _clean_string_list(payload.restricted_keywords),
                 "default_hashtags": _clean_string_list(payload.default_hashtags),
                 "default_cta": payload.default_cta.strip() if payload.default_cta else None,
@@ -559,12 +695,29 @@ class WebsiteService:
             "secondary_languages",
             "target_keywords",
             "keyword_bank",
+            "planned_keyword_bank",
             "restricted_keywords",
             "default_hashtags",
         ):
             if list_field in raw and raw[list_field] is not None:
                 max_len = 32 if list_field == "secondary_languages" else 120
                 updates[list_field] = _clean_string_list(raw[list_field], max_len=max_len)
+
+        if "planned_keyword_bank" in updates:
+            effective_bank = set(self.get_keyword_bank(website_id))
+            if "keyword_bank" in updates:
+                effective_bank.update(updates["keyword_bank"])
+            bank_keys = {_keyword_match_key(item) for item in effective_bank}
+            collisions = [
+                item
+                for item in updates["planned_keyword_bank"]
+                if _keyword_match_key(item) in bank_keys
+            ]
+            if collisions:
+                preview = ", ".join(f"'{item}'" for item in collisions[:5])
+                raise ConflictError(
+                    f"Planned keywords cannot overlap with the current Keyword Bank: {preview}."
+                )
 
         if "gsc_property_url" in raw:
             value = str(raw["gsc_property_url"] or "").strip()

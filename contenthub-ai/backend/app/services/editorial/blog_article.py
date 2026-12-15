@@ -37,6 +37,15 @@ BLOG_SYSTEM_PROMPT = (
     "code fences. Write at least 300 words. Finish every sentence and section. Keep the "
     "article complete within the available response limit."
 )
+WEBSITE_BLOG_SYSTEM_PROMPT = (
+    BLOG_SYSTEM_PROMPT.replace("2 to 3", "5").replace(
+        "Start the body with exactly one introductory paragraph",
+        "Start with exactly one H1 matching the blog title, then one introductory paragraph",
+    )
+    + " Include exactly two approved regular or game page links and two approved blog post "
+    "links after the homepage. List all five approved URLs in internal_links. "
+    "Follow the selected language and compatible writing instructions."
+)
 _IMAGE_MARKDOWN = re.compile(r"!\[([^\]\n]*)\]\((.*)\)")
 
 ENDING_HEADINGS = {
@@ -54,6 +63,18 @@ class BlogArticleOutput(BaseModel):
     suggested_slug: str = Field(max_length=255)
     body_markdown: str = Field(max_length=500_000)
     references_used: list[str] = Field(max_length=20)
+
+
+class WebsiteBlogArticleOutput(BlogArticleOutput):
+    internal_links: list[str] = Field(min_length=5, max_length=5)
+
+
+def render_blog_body(markdown: str, *, website_blog: bool = False) -> str:
+    if website_blog:
+        heading, _, body = markdown.lstrip().partition("\n")
+        if re.match(r"^#[ \t]+\S", heading):
+            markdown = body
+    return render_blog_markdown(markdown)
 
 
 def selected_blog_titles(article: Any, topic: Any) -> tuple[str, str, str, list[str]]:

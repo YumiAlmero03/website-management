@@ -1,3 +1,4 @@
+import type { BacklinkIndexingItem, MediumBacklinkAvailabilityResponse } from '~/types/api'
 import type {
   ManualPostingTask,
   ManualPostingTaskInput,
@@ -79,5 +80,9 @@ export function useMediumsApi() {
       request<ManualPostingTask>(`${manualPath}/${taskId}/cancel`, { method: 'POST' }),
     listPublished: (query: MediumPublishedQuery = {}, mediumId?: number) =>
       request<MediumPublishedList>(mediumId ? `${path(mediumId)}/published` : `${root}/published`, { query }),
+    backlinkAvailability: (mediumId: number) =>
+      request<MediumBacklinkAvailabilityResponse>(`${path(mediumId)}/backlink-availability`),
+    addBacklink: (mediumId: number, body: { website_id: number; url: string }) =>
+      request<BacklinkIndexingItem>(`${path(mediumId)}/backlinks`, { method: 'POST', body }),
   }
 }

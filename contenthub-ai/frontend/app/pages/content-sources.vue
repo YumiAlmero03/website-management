@@ -1,12 +1,15 @@
 <script setup lang="ts">
 import { ExternalLink, Plus, RefreshCw } from 'lucide-vue-next'
+import type { AutomationJob } from '~/types/automation'
 import type { ContentSource, ContentSourceInput, ContentSourceType } from '~/types/contentSources'
 import type { Medium } from '~/types/mediums'
-import { sourceTypes, sourceUsageModes } from '~/utils/contentSources'
-import { extractErrorMessage, formatDateTime, humanizeCategory } from '~/utils/format'
+import { refreshInProgress, sourceRefreshError, sourceTypes, sourceUsageModes } from '~/utils/contentSources'
+import { extractErrorMessage } from '~/utils/format'
 import { publicHttpLink } from '~/utils/mediums'
 
 const api = useContentSourcesApi()
+const automation = useAutomationApi()
+const ui = useUiStore()
 const mediumApi = useMediumsApi()
 const toast = useToast()
 const sources = ref<ContentSource[]>([])
@@ -22,10 +25,14 @@ const editorOpen = ref(false)
 const itemsOpen = ref(false)
 const archiveOpen = ref(false)
 const editing = ref<ContentSource | null>(null)
-const selected = ref<ContentSource | null>(null)
+const selectedId = ref<number | null>(null)
+const selected = computed(() => sources.value.find(source => source.id === selectedId.value) ?? null)
 const archiveTarget = ref<ContentSource | null>(null)
 const saving = ref(false)
 const refreshingId = ref<number | null>(null)
+const refreshJobs = ref<Partial<Record<number, AutomationJob>>>({})
+const timers = new Map<number, ReturnType<typeof setTimeout>>()
+let disposed = false
 const actionError = ref('')
 let version = 0
 
@@ -74,6 +81,10 @@ function mediumName(id: number) {
   return medium ? `${medium.account_name} · ${medium.platform_name}` : `Medium #${id}`
 }
 
+function websiteName(id: number) {
+  return ui.websitesCatalog.find(site => site.id === id)?.name ?? `Website #${id}`
+}
+
 function openEditor(source: ContentSource | null = null) {
   editing.value = source
   actionError.value = ''
@@ -116,21 +127,50 @@ async function updateStatus(source: ContentSource, action: 'toggle' | 'archive' 
   }
 }
 
+async function trackRefresh(sourceId: number, job: AutomationJob) {
+  if (disposed) return
+  refreshJobs.value[sourceId] = job
+  if (refreshInProgress(job)) {
+    const timer = setTimeout(async () => {
+      timers.delete(sourceId)
+      try {
+        await trackRefresh(sourceId, await automation.getJob(job.id))
+      }
+      catch (err) {
+        delete refreshJobs.value[sourceId]
+        toast.add({
+          title: `Could not check refresh job #${job.id}`,
+          description: extractErrorMessage(err, 'Check the job history in Automation.'),
+          color: 'error',
+        })
+      }
+    }, job.status === 'deferred' ? 15000 : 3000)
+    timers.set(sourceId, timer)
+    return
+  }
+  try {
+    const latest = await api.get(sourceId)
+    if (disposed) return
+    sources.value = sources.value.map(source => source.id === sourceId ? latest : source)
+    const failure = sourceRefreshError(job, latest)
+    toast.add({
+      title: failure ? `${latest.name} refresh failed` : `${latest.name} refreshed`,
+      description: failure ?? latest.retrieval_message ?? undefined,
+      color: failure ? 'error' : latest.retrieval_status === 'partial' ? 'warning' : 'success',
+    })
+  }
+  finally {
+    delete refreshJobs.value[sourceId]
+  }
+}
+
 async function refreshSource(source: ContentSource) {
-  if (refreshingId.value !== null) return
+  if (refreshingId.value !== null || refreshJobs.value[source.id]) return
   refreshingId.value = source.id
   try {
-    const job = await api.refresh(source.id)
-    if (job.status === 'blocked' || job.status === 'failed') {
-      toast.add({
-        title: 'Refresh failed',
-        description: job.dependency_reason || job.error || `Job #${job.id} is ${job.status}.`,
-        color: 'error',
-      })
-      return
-    }
-    await load()
-    toast.add({ title: `Source refresh job #${job.id} requested`, color: 'success' })
+    const website = ui.websitesCatalog.find(site => site.status === 'active' && source.website_ids.includes(site.id))
+    const job = await api.refresh(source.id, website?.id)
+    await trackRefresh(source.id, job)
   }
   catch (err) {
     toast.add({
@@ -146,8 +186,13 @@ async function refreshSource(source: ContentSource) {
 
 watch(status, () => void load())
 onMounted(() => {
+  if (!ui.filtersLoaded) void ui.refreshGlobalSelectors()
   void load()
   void loadMediums()
+})
+onBeforeUnmount(() => {
+  disposed = true
+  for (const timer of timers.values()) clearTimeout(timer)
 })
 </script>
 
@@ -200,10 +245,14 @@ onMounted(() => {
               {{ source.archived_at ? 'Archived' : source.is_active ? 'Active' : 'Disabled' }}
             </UBadge>
           </div>
-          <p class="mt-1 text-xs text-muted">{{ sourceTypes[source.source_type] }} · Every {{ source.refresh_interval_minutes }} minutes</p>
+          <p class="mt-1 text-xs text-muted">{{ sourceTypes[source.source_type] }} · Refresh interval {{ source.refresh_interval_minutes }} min</p>
           <a v-if="publicHttpLink(source.source_url)" :href="publicHttpLink(source.source_url)" target="_blank" rel="noopener noreferrer" class="mt-1 inline-flex items-center gap-1 text-xs text-primary">
             Open source <ExternalLink class="h-3 w-3" />
           </a>
+        </div>
+        <div class="flex flex-wrap gap-1">
+          <UBadge v-if="!source.website_ids.length" color="neutral" variant="soft" size="sm">All active websites</UBadge>
+          <UBadge v-for="websiteId in source.website_ids" :key="websiteId" color="neutral" variant="soft" size="sm">{{ websiteName(websiteId) }}</UBadge>
         </div>
         <div class="flex flex-wrap gap-1">
           <UBadge v-for="mode in source.usage_modes" :key="mode" color="neutral" variant="outline" size="sm">{{ sourceUsageModes[mode] }}</UBadge>
@@ -212,17 +261,18 @@ onMounted(() => {
           <UBadge v-if="!source.medium_ids.length" color="neutral" variant="soft" size="sm">All active mediums</UBadge>
           <UBadge v-for="mediumId in source.medium_ids" :key="mediumId" color="primary" variant="outline" size="sm">{{ mediumName(mediumId) }}</UBadge>
         </div>
-        <dl class="space-y-1 rounded-md border border-default p-2.5 text-xs">
-          <div class="flex justify-between gap-2"><dt class="text-muted">Retrieval</dt><dd>{{ humanizeCategory(source.retrieval_status) }}</dd></div>
-          <div class="flex justify-between gap-2"><dt class="text-muted">Last checked</dt><dd>{{ formatDateTime(source.last_checked_at) }}</dd></div>
-          <div class="flex justify-between gap-2"><dt class="text-muted">Last success</dt><dd>{{ formatDateTime(source.last_success_at) }}</dd></div>
-          <div v-if="source.retry_after_at" class="flex justify-between gap-2"><dt class="text-muted">Retry after</dt><dd>{{ formatDateTime(source.retry_after_at) }}</dd></div>
-          <p v-if="source.retrieval_message" class="break-words text-muted">{{ source.retrieval_message }}</p>
-        </dl>
+        <ContentSourceRefreshSummary :source="source" :job="refreshJobs[source.id]" />
         <div class="mt-auto flex flex-wrap gap-1.5 border-t border-default pt-3">
-          <UButton color="neutral" variant="outline" size="xs" @click="selected = source; itemsOpen = true">View records</UButton>
+          <UButton color="neutral" variant="outline" size="xs" @click="selectedId = source.id; itemsOpen = true">View records</UButton>
           <template v-if="!source.archived_at">
-            <UButton v-if="source.is_active && source.source_type !== 'manual_reference'" size="xs" variant="soft" :loading="refreshingId === source.id" :disabled="saving" @click="refreshSource(source)">Refresh source</UButton>
+            <UButton
+              v-if="source.is_active && source.source_url && source.source_type !== 'manual_reference'"
+              size="xs"
+              variant="soft"
+              :loading="refreshingId === source.id || !!refreshJobs[source.id]"
+              :disabled="saving || refreshingId !== null || !!refreshJobs[source.id]"
+              @click="refreshSource(source)"
+            >Refresh source</UButton>
             <UButton color="neutral" variant="ghost" size="xs" :disabled="saving" @click="openEditor(source)">Edit</UButton>
             <UButton color="neutral" variant="ghost" size="xs" :disabled="saving" @click="updateStatus(source, 'toggle')">{{ source.is_active ? 'Disable' : 'Enable' }}</UButton>
             <UButton color="error" variant="ghost" size="xs" :disabled="saving" @click="archiveTarget = source; archiveOpen = true">Archive</UButton>
@@ -235,6 +285,7 @@ onMounted(() => {
     <ContentSourceEditor
       v-model:open="editorOpen"
       :source="editing"
+      :websites="ui.websitesCatalog"
       :mediums="mediums"
       :medium-loading="mediumLoading"
       :medium-error="mediumError"
@@ -242,7 +293,7 @@ onMounted(() => {
       :error="actionError"
       @save="saveSource"
     />
-    <ContentSourceItemsDialog v-model:open="itemsOpen" :source="selected" />
+    <ContentSourceItemsDialog v-model:open="itemsOpen" :source="selected" :job="selected ? refreshJobs[selected.id] : undefined" />
     <AppConfirmDialog
       v-model:open="archiveOpen"
       title="Archive content source?"

@@ -98,8 +98,12 @@ class BacklinkRecord(TimestampMixin, Base):
         UniqueConstraint(
             "root_website_id", "referring_url_hash", name="uq_backlink_record_site_url"
         ),
+        UniqueConstraint(
+            "root_website_id", "manual_platform_slot", name="uq_backlink_record_site_manual_slot"
+        ),
         Index("ix_backlink_record_tier", "root_website_id", "backlink_tier"),
         Index("ix_backlink_record_medium", "medium_id", "published_at"),
+        Index("ix_backlink_record_manual_platform", "root_website_id", "manual_platform_id"),
         Index(
             "ix_backlink_record_statuses",
             "google_index_status",
@@ -124,6 +128,19 @@ class BacklinkRecord(TimestampMixin, Base):
         BigInteger,
         ForeignKey("mediums.id", name="fk_backlink_rec_medium", ondelete="SET NULL"),
         nullable=True,
+    )
+    manual_platform_id: Mapped[int | None] = mapped_column(
+        BigInteger,
+        ForeignKey(
+            "medium_platforms.id",
+            name="fk_backlink_rec_manual_platform",
+            ondelete="SET NULL",
+        ),
+        nullable=True,
+    )
+    manual_platform_slot: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    duplicate_review_required: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("0")
     )
     parent_backlink_id: Mapped[int | None] = mapped_column(
         BigInteger,

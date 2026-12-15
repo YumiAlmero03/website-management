@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from sqlalchemy import select
+from datetime import datetime
+
+from sqlalchemy import ColumnElement, or_, select
 from sqlalchemy.orm import Session
 
 from app.models.content_source import (
@@ -12,6 +14,16 @@ from app.models.content_source import (
 )
 from app.models.medium import Medium
 from app.models.website import Website
+
+
+def source_for_website(website_id: int) -> ColumnElement[bool]:
+    assignments = select(ContentSourceWebsite.source_id).where(
+        ContentSourceWebsite.source_id == ContentSource.id
+    )
+    return or_(
+        ~assignments.exists(),
+        assignments.where(ContentSourceWebsite.website_id == website_id).exists(),
+    )
 
 
 class SQLAlchemyContentSourceRepository:
@@ -27,13 +39,20 @@ class SQLAlchemyContentSourceRepository:
         *,
         source_type: str | None = None,
         active_only: bool = False,
+        unrestricted_medium: bool = False,
     ) -> list[ContentSource]:
         statement = select(ContentSource)
         if website_id is not None:
             site_filter = select(Website.id).where(Website.id == website_id)
             if active_only:
                 site_filter = site_filter.where(Website.status == "active")
-            statement = statement.where(site_filter.exists())
+            statement = statement.where(site_filter.exists(), source_for_website(website_id))
+        if unrestricted_medium:
+            statement = statement.where(
+                ~select(ContentSourceMedium.source_id)
+                .where(ContentSourceMedium.source_id == ContentSource.id)
+                .exists()
+            )
         if source_type is not None:
             statement = statement.where(ContentSource.source_type == source_type)
         if active_only:
@@ -54,10 +73,15 @@ class SQLAlchemyContentSourceRepository:
     def assignments(
         self, source_ids: list[int]
     ) -> tuple[dict[int, list[int]], dict[int, list[int]]]:
-        site_ids = self.active_website_ids()
-        websites = {source_id: list(site_ids) for source_id in source_ids}
+        websites: dict[int, list[int]] = {source_id: [] for source_id in source_ids}
         mediums = {source_id: [] for source_id in source_ids}
         if source_ids:
+            for source_id, site_id in self.db.execute(
+                select(ContentSourceWebsite.source_id, ContentSourceWebsite.website_id)
+                .where(ContentSourceWebsite.source_id.in_(source_ids))
+                .order_by(ContentSourceWebsite.source_id, ContentSourceWebsite.website_id)
+            ).tuples():
+                websites[source_id].append(site_id)
             for source_id, medium_id in self.db.execute(
                 select(ContentSourceMedium.source_id, ContentSourceMedium.medium_id)
                 .where(ContentSourceMedium.source_id.in_(source_ids))
@@ -88,6 +112,10 @@ class SQLAlchemyContentSourceRepository:
                 self.db.delete(row)
         self.db.flush()
         self.db.add_all(
+            ContentSourceWebsite(source_id=source.id, website_id=website_id)
+            for website_id in website_ids
+        )
+        self.db.add_all(
             ContentSourceMedium(source_id=source.id, medium_id=medium_id)
             for medium_id in medium_ids
         )
@@ -96,8 +124,41 @@ class SQLAlchemyContentSourceRepository:
         site_status = self.db.scalar(select(Website.status).where(Website.id == website_id))
         if site_status != "active":
             return False
-        source = self.get(source_id, lock=lock)
-        return source is not None and source.is_active and source.archived_at is None
+        statement = select(ContentSource.id).where(
+            ContentSource.id == source_id,
+            ContentSource.is_active.is_(True),
+            ContentSource.archived_at.is_(None),
+            source_for_website(website_id),
+        )
+        if lock:
+            statement = statement.with_for_update()
+        return self.db.scalar(statement) is not None
+
+    def current_sports_items(
+        self, source_id: int, last_success: datetime
+    ) -> list[ContentSourceItem]:
+        return list(self.db.scalars(select(ContentSourceItem).where(
+            ContentSourceItem.source_id == source_id,
+            ContentSourceItem.retrieval_method != "manual",
+            ContentSourceItem.retrieved_at >= last_success,
+        )))
+
+    def match_projections(
+        self, source_id: int, identities: list[str]
+    ) -> dict[str, ContentSourceItem]:
+        return {
+            item.identity_hash: item for item in self.db.scalars(
+                select(ContentSourceItem).where(
+                    ContentSourceItem.source_id == source_id,
+                    ContentSourceItem.identity_hash.in_(identities),
+                )
+            )
+        }
+
+    def matching_teams(self, source_id: int, league: str) -> list[SportsScheduleItem]:
+        return list(self.db.scalars(select(SportsScheduleItem).where(
+            SportsScheduleItem.source_id == source_id, SportsScheduleItem.league == league
+        )))
 
     def list_items(self, source_id: int, limit: int) -> list[ContentSourceItem]:
         return list(

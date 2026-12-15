@@ -1,5 +1,6 @@
 import base64
 import json
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import httpx
@@ -36,10 +37,13 @@ class _EditorialRepo:
             destination_url=(
                 "https://cms.example.com"
                 if platform == "wordpress"
+                else "https://example.wordpress.com"
+                if platform == "wordpress_com"
                 else "https://example.blogspot.com/"
             ),
             api_url=None,
-            account_id="123456789" if platform == "blogger" else None,
+            account_id="123456789" if platform in {"blogger", "wordpress_com"} else None,
+            medium_id=None,
             encrypted_credentials=encrypt_secret(
                 json.dumps(credentials), Fernet.generate_key().decode()
             ),
@@ -52,6 +56,7 @@ class _EditorialRepo:
         )
         self.jobs: dict[int, SimpleNamespace] = {}
         self.records: list[SimpleNamespace] = []
+        self.topic = SimpleNamespace(reservation_id=44, status="approved")
         self.next_job_id = 1
 
     def list_profiles(self, _website_id: int):
@@ -85,7 +90,7 @@ class _EditorialRepo:
     def get_publication_job_by_idempotency_key(self, key: str):
         return next((job for job in self.jobs.values() if job.idempotency_key == key), None)
 
-    def create_publication_job(self, data: dict):
+    def create_publication_job(self, data: dict, *, commit: bool = True):
         job = SimpleNamespace(id=self.next_job_id, **data)
         self.jobs[job.id] = job
         self.next_job_id += 1
@@ -106,10 +111,37 @@ class _EditorialRepo:
     def get_article_by_id(self, article_id: int):
         return self.article if article_id == self.article.id else None
 
+    def get_topic(self, _website_id: int, _topic_id: int):
+        return self.topic
+
+    def update_topic(self, topic, data: dict):
+        for key, value in data.items():
+            setattr(topic, key, value)
+        return topic
+
     def create_publication_record(self, data: dict):
         record = SimpleNamespace(id=len(self.records) + 1, **data)
         self.records.append(record)
         return record
+
+    def get_publication_record_by_idempotency_key(self, key: str):
+        return next((record for record in self.records if record.idempotency_key == key), None)
+
+    def update_publication_record(self, record, data: dict, *, commit: bool = True):
+        for key, value in data.items():
+            setattr(record, key, value)
+        return record
+
+    def list_scheduled_publication_records(
+        self, *, platform: str, due_before: datetime, limit: int = 100
+    ):
+        return [
+            record
+            for record in self.records
+            if record.platform == platform
+            and record.status == "scheduled"
+            and record.scheduled_at <= due_before
+        ][:limit]
 
     def update_publication_job(self, job, data: dict):
         for key, value in data.items():
@@ -132,6 +164,7 @@ def _service(repo: _EditorialRepo, transport: httpx.MockTransport):
                 "client_id": "google-client",
                 "client_secret": "google-secret",
                 "refresh_token": "user-consented-refresh-token",
+                "access_token": "mock-wordpress-token",
             }
         ),
         key,
@@ -235,6 +268,116 @@ def test_blogger_refreshes_user_oauth_and_captures_published_permalink() -> None
     assert seen[1].headers["authorization"] == "Bearer mock-access-token"
     assert seen[-1].url.params["isDraft"] == "false"
     assert json.loads(seen[-1].content)["title"] == "Approved article"
+
+
+def test_wordpress_com_schedules_natively_and_waits_for_remote_publication() -> None:
+    observed: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        observed.append(request)
+        if request.url.path.endswith("/rest/v1.1/me"):
+            return httpx.Response(200, json={"ID": 3, "username": "editor"})
+        if request.url.path.endswith("/wp/v2/sites/123456789/"):
+            return httpx.Response(200, json={"ID": 123456789, "URL": "https://example.wordpress.com"})
+        return httpx.Response(
+            201,
+            json={
+                "id": 321,
+                "link": "https://example.wordpress.com/approved-article/",
+                "status": "future",
+            },
+        )
+
+    repo = _EditorialRepo(platform="wordpress_com", credentials={})
+    service = _service(repo, httpx.MockTransport(handler))
+    _verified_profile(service, repo)
+
+    scheduled_at = datetime.now(UTC) + timedelta(days=2)
+    queued = service.enqueue_publication(
+        7,
+        3,
+        repo.profile.id,
+        requested_status="schedule",
+        available_at=scheduled_at,
+        dispatch=False,
+    )
+    completed = service.execute_job(queued.job.id)
+
+    request = next(request for request in observed if request.url.path.endswith("/posts"))
+    payload = json.loads(request.content)
+    assert completed.status == "completed"
+    assert payload["status"] == "future"
+    assert payload["date_gmt"] == scheduled_at.astimezone(UTC).replace(
+        tzinfo=None, microsecond=0
+    ).isoformat(timespec="seconds")
+    assert request.headers["authorization"] == "Bearer mock-wordpress-token"
+    assert repo.records[0].status == "scheduled"
+    assert repo.records[0].external_id == "321"
+    assert repo.records[0].published_at is None
+    assert repo.article.status == "scheduled"
+
+
+def test_wordpress_com_does_not_mark_publish_when_remote_status_is_unconfirmed() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/rest/v1.1/me"):
+            return httpx.Response(200, json={"ID": 3, "username": "editor"})
+        if request.url.path.endswith("/wp/v2/sites/123456789/"):
+            return httpx.Response(200, json={"ID": 123456789})
+        return httpx.Response(
+            201,
+            json={"id": 322, "link": "https://example.wordpress.com/draft/", "status": "draft"},
+        )
+
+    repo = _EditorialRepo(platform="wordpress_com", credentials={})
+    service = _service(repo, httpx.MockTransport(handler))
+    _verified_profile(service, repo)
+
+    queued = service.enqueue_publication(
+        7, 3, repo.profile.id, requested_status="publish", dispatch=False
+    )
+    completed = service.execute_job(queued.job.id)
+
+    assert completed.status == "verification_required"
+    assert repo.records[0].status == "reconciliation_required"
+    assert repo.article.status == "approved"
+
+
+def test_wordpress_com_sync_waits_for_remote_publication_confirmation() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        return httpx.Response(
+            200,
+            json={
+                "id": 323,
+                "link": "https://example.wordpress.com/confirmed/",
+                "status": "publish",
+                "date_gmt": "2026-12-14T03:04:05",
+            },
+        )
+
+    repo = _EditorialRepo(platform="wordpress_com", credentials={})
+    service = _service(repo, httpx.MockTransport(handler))
+    repo.records.append(
+        SimpleNamespace(
+            id=1,
+            article_id=3,
+            medium_id=None,
+            profile_id=12,
+            platform="wordpress_com",
+            external_id="323",
+            published_url=None,
+            status="scheduled",
+            api_verified=True,
+            published_at=None,
+            scheduled_at=utc_now_naive() - timedelta(minutes=1),
+            response_json={},
+        )
+    )
+
+    assert service.sync_wordpress_com_publications() == 1
+    assert repo.records[0].status == "published"
+    assert repo.records[0].published_url == "https://example.wordpress.com/confirmed/"
+    assert repo.article.status == "published"
 
 
 def test_publishing_requires_approved_article_and_https_for_wordpress() -> None:

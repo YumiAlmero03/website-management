@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { ManualPostingTask, Medium, MediumPostType } from '~/types/mediums'
 import { localInputToUtcIso } from '~/utils/ai'
-import { extractErrorMessage, formatDateTime } from '~/utils/format'
+import { extractErrorMessage, formatDateTime, humanizeCategory } from '~/utils/format'
 import { mediumPostTypes, publicHttpLink } from '~/utils/mediums'
 
 const props = defineProps<{ medium?: Medium; websiteId?: number | null }>()
@@ -198,7 +198,7 @@ watch([() => props.websiteId, () => props.medium?.id, status], () => {
           <h3 class="font-medium">{{ task.account_name }} · {{ mediumPostTypes[task.post_type] }}</h3>
           <p class="text-sm text-muted">{{ task.post_type === 'random_post' ? 'Random' : websiteName(task.website_id) }} · {{ formatDateTime(task.scheduled_at) }} Asia/Manila</p>
         </div>
-        <UBadge :color="task.status === 'completed' ? 'success' : 'neutral'" variant="subtle" class="self-start capitalize">{{ task.status }}</UBadge>
+        <UBadge :color="task.status === 'completed' ? 'success' : 'neutral'" variant="subtle" class="self-start">{{ humanizeCategory(task.status) }}</UBadge>
       </div>
       <p class="whitespace-pre-wrap break-words text-sm">{{ task.caption }}</p>
       <p v-if="task.instructions" class="whitespace-pre-wrap break-words text-sm text-muted">{{ task.instructions }}</p>

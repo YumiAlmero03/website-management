@@ -134,8 +134,8 @@ class WebsiteDiscoveryManager:
 
             ep_etag = existing_state.etag if existing_state else None
             ep_last_mod = existing_state.last_modified_header if existing_state else None
-            if scan_mode == "full" and source_type in {"html_links", "homepage"}:
-                # In full scan mode, refresh homepage links so newly linked pages appear.
+            if scan_mode == "full":
+                # Queue every discovered URL for extraction, even from unchanged sources.
                 ep_etag = None
                 ep_last_mod = None
 
@@ -386,8 +386,8 @@ class WebsiteDiscoveryManager:
             return [("sitemap", website.sitemap_url or f"{origin}/sitemap.xml")]
         if preferred == "llms_txt":
             return [("llms_txt", website.llms_url or f"{origin}/llms.txt")]
-        if preferred == "html":
-            return [("html", f"{origin}/")]
+        if preferred in {"html", "html_links", "homepage"}:
+            return [(preferred, f"{origin}/")]
         if preferred == "playwright":
             return [("playwright", f"{origin}/")]
         raise DiscoveryError(f"Unsupported discovery method: '{preferred}'.")
@@ -403,7 +403,8 @@ class WebsiteDiscoveryManager:
         last_modified: str | None,
         endpoint_states: dict[str, tuple[str | None, str | None]] | None = None,
     ) -> DiscoveryResult:
-        if source_type == "rest_api":
+        normalized_source_type = (source_type or "").strip().lower()
+        if normalized_source_type == "rest_api":
             return self.rest_api.discover(
                 domain=domain,
                 endpoint_url=endpoint_url,
@@ -411,7 +412,7 @@ class WebsiteDiscoveryManager:
                 etag=etag,
                 last_modified=last_modified,
             )
-        if source_type in {"wordpress", "wordpress_api"}:
+        if normalized_source_type in {"wordpress", "wordpress_api"}:
             return self.wordpress.discover(
                 domain=domain,
                 endpoint_url=endpoint_url,
@@ -419,7 +420,7 @@ class WebsiteDiscoveryManager:
                 etag=etag,
                 last_modified=last_modified,
             )
-        if source_type in {"rss", "atom"}:
+        if normalized_source_type in {"rss", "atom"}:
             return self.rss.discover(
                 domain=domain,
                 endpoint_url=endpoint_url,
@@ -427,7 +428,7 @@ class WebsiteDiscoveryManager:
                 etag=etag,
                 last_modified=last_modified,
             )
-        if source_type in {"sitemap", "sitemap_index"}:
+        if normalized_source_type in {"sitemap", "sitemap_index"}:
             return self.sitemap.discover(
                 domain=domain,
                 endpoint_url=endpoint_url,
@@ -436,7 +437,7 @@ class WebsiteDiscoveryManager:
                 last_modified=last_modified,
                 endpoint_states=endpoint_states,
             )
-        if source_type == "llms_txt":
+        if normalized_source_type == "llms_txt":
             return self.llms.discover(
                 domain=domain,
                 endpoint_url=endpoint_url,
@@ -444,7 +445,7 @@ class WebsiteDiscoveryManager:
                 etag=etag,
                 last_modified=last_modified,
             )
-        if source_type in {"html", "html_links"}:
+        if normalized_source_type in {"html", "html_links", "homepage"}:
             return self.html.discover(
                 domain=domain,
                 endpoint_url=endpoint_url,
@@ -454,7 +455,7 @@ class WebsiteDiscoveryManager:
                 include_nav_links=True,
                 max_pages=10,
             )
-        if source_type == "playwright":
+        if normalized_source_type == "playwright":
             rendered_html = self.browser.render_html(endpoint_url)
             soup = BeautifulSoup(rendered_html, "html.parser")
             candidates: list[DiscoveredCandidate] = []

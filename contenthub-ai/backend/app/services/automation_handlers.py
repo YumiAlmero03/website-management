@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import contextlib
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -10,8 +10,10 @@ from sqlalchemy.orm import Session
 from app.config import Settings
 from app.core.exceptions import ConflictError, ValidationAppError
 from app.models.ai_provider import AiProvider
+from app.models.automation import AutomationJob
 from app.models.backlink_indexing import IndexingProviderConfiguration
 from app.models.base import ensure_utc, utc_now_naive
+from app.models.editorial import is_website_blog_topic
 from app.models.website import Website
 from app.models.website_content import WebsiteContent
 from app.repositories.activity_log_repo import SQLAlchemyActivityLogRepository
@@ -37,6 +39,7 @@ from app.services.content_approval_service import ContentApprovalService
 from app.services.content_source import ContentSourceService
 from app.services.editorial.editorial_service import EditorialService
 from app.services.indexing_service import IndexingService
+from app.services.match_eligibility import match_reference
 from app.services.medium_scheduling import MANILA, calendar_period_window, publication_slot
 from app.services.mediums import MediumService
 from app.services.monitoring.health_service import HealthService
@@ -132,6 +135,14 @@ HANDLER_CATALOG = {
     "article_publish": HandlerDefinition(
         "Scheduled article publishing",
         "Publish due approved articles through connected CMS/Telegraph profiles.",
+    ),
+    "website_blog_prepare": HandlerDefinition(
+        "Weekly website blog generation",
+        "Reserve available slots and generate website blog drafts for review.",
+    ),
+    "website_blog_publish": HandlerDefinition(
+        "Scheduled website blog publication",
+        "Run due approved website blog jobs through a verified integration.",
     ),
     "daily_report": HandlerDefinition(
         "Daily activity report",
@@ -394,16 +405,30 @@ class HandlerRegistry:
                 return self._article_generate(site, run_id)
             if kind == "article_publish":
                 return self._article_publish(site)
+            if kind == "website_blog_prepare":
+                return self._website_blog_prepare(site, run_id)
+            if kind == "website_blog_publish":
+                return self._website_blog_publish(site)
             if kind == "daily_report":
                 return self._report(site)
             if kind in _SOURCE_JOBS:
                 source_type = "sports_schedule" if kind == "sports_schedule_sync" else None
+                job = self.db.get(AutomationJob, run_id)
+                source_id = (job.parameters or {}).get("source_id") if job else None
                 result = ContentSourceService(self.db, self.settings).refresh_for_website(
                     site.id,
                     source_type=source_type,
+                    source_ids={source_id} if source_id else None,
+                    force=bool(source_id),
+                    use_localai=True,
                 )
                 if wait := result.get("retry_after_seconds"):
-                    raise HandlerError(result["summary"], retryable=True, retry_after_seconds=wait)
+                    detail = result["sources"][-1].get("message") or result["summary"]
+                    raise HandlerError(detail, retryable=True, retry_after_seconds=wait)
+                if source_id and not result["succeeded"]:
+                    outcomes = result["sources"]
+                    detail = outcomes[0].get("message") if outcomes else None
+                    raise HandlerError(detail or "Source unavailable or already refreshing.")
                 return result
             if kind in _MEDIUM_JOBS:
                 return self._medium_work(kind, site)
@@ -531,25 +556,13 @@ class HandlerRegistry:
         if not slots:
             return 0
         sources = {source.id: source for source in editorial.medium_sources(website_id, medium.id)}
-        candidates = editorial.available_source_items(
-            list(sources),
-            medium.id,
-            utc_now_naive() - timedelta(days=7),
-        )
-        pending = iter(
-            item
-            for item in candidates
-            if not mediums.repo.reservation_by_key(medium.id, f"manual:reference:{item.id}")
-        )
+        sports = next((s for s in sources.values() if s.source_type == "sports_schedule"), None)
         occupied = planner.planner_occupied_times(start, end) | set(
             planner.planned_medium_times(medium.id, "random_post", start, end)
         )
         preferred = planner.get_settings(website_id)["publication_times"]
         prepared = 0
-        item = next(pending, None)
         for day, offset in slots:
-            if item is None:
-                break
             scheduled = publication_slot(
                 day,
                 offset,
@@ -561,7 +574,24 @@ class HandlerRegistry:
             )
             if scheduled is None:
                 continue
-            source = sources[item.source_id]
+            candidates = editorial.available_source_items(
+                list(sources), medium.id, utc_now_naive() - timedelta(days=7),
+                publication_at=scheduled,
+            )
+            item = next((
+                item for item in candidates
+                if not mediums.repo.reservation_by_key(medium.id, f"manual:reference:{item.id}")
+            ), None)
+            source = sources[item.source_id] if item else sports
+            if source is None:
+                continue
+            reference = None
+            if source.source_type == "sports_schedule":
+                reference = match_reference(item) if item else {"source_id": source.id}
+            key = (
+                f"manual:reference:{item.id}" if item
+                else f"manual:awaiting:{source.id}:{scheduled.isoformat()}"
+            )
             instructions = [source.instructions or "Review the original source before posting."]
             if medium.ai_instructions:
                 instructions.append(f"AI instructions: {medium.ai_instructions}")
@@ -576,23 +606,24 @@ class HandlerRegistry:
                         website_id=website_id,
                         post_type="random_post",
                         scheduled_at=scheduled.replace(tzinfo=UTC),
-                        idempotency_key=f"manual:reference:{item.id}",
-                        caption=f"Discussion: {item.title}\n\nSource: {item.source_url}",
-                        target_url=item.source_url,
+                        idempotency_key=key,
+                        caption=(
+                            f"Discussion: {item.title}\n\nSource: {item.source_url}" if item
+                            else "Awaiting Source Update"
+                        ),
+                        target_url=item.source_url if item else None,
                         instructions="\n".join(instructions)[:8000],
                     ),
                     allow_existing=False,
                     planned_slot_offset=offset,
+                    match_reference=reference,
                 )
             except ConflictError as exc:
                 if exc.code not in {"MEDIUM_POSTING_LIMIT", "MEDIUM_POSTING_SLOT_EXISTS"}:
                     raise
-                if mediums.repo.reservation_by_key(medium.id, f"manual:reference:{item.id}"):
-                    item = next(pending, None)
                 continue
             occupied.add(scheduled)
             prepared += 1
-            item = next(pending, None)
         return prepared
 
     def _approval_service(self) -> ContentApprovalService:
@@ -934,6 +965,8 @@ class HandlerRegistry:
             skipped = 0
             failed = 0
             for topic in topics:
+                if is_website_blog_topic(topic):
+                    continue
                 article = editorial.create_article(site.id, topic.id, user_id=None)
                 if AiGenerationService._article_has_body(article):
                     continue
@@ -989,6 +1022,70 @@ class HandlerRegistry:
             )
         finally:
             fetcher.close()
+
+    def _website_blog_prepare(self, site: Website, run_id: int) -> dict[str, Any]:
+        from app.cli import _build_ai_generation_service
+        from app.repositories.blog_generation_repo import SQLAlchemyBlogGenerationRepository
+        from app.services.editorial.weekly_blog_service import WeeklyBlogService, monday_for
+
+        job = self.db.get(AutomationJob, run_id)
+        if job is None:
+            raise HandlerError("The weekly blog preparation job is unavailable.")
+        parameters = job.parameters or {}
+        ai = _build_ai_generation_service(self.db, self.settings)
+        fetcher = SafeHttpFetcher(settings=self.settings)
+        editorial = EditorialService(
+            settings=self.settings, website_repo=self.website_repo,
+            content_repo=SQLAlchemyContentRepository(self.db), keyword_repo=self.review_repo,
+            editorial_repo=SQLAlchemyEditorialRepository(self.db), fetcher=fetcher,
+            ai_repo=self.ai_repo, ai_generation_service=ai,
+        )
+        try:
+            service = WeeklyBlogService(
+                SQLAlchemyBlogGenerationRepository(self.db), editorial, ai,
+            )
+            if parameters.get("week_start"):
+                monday = date.fromisoformat(parameters["week_start"])
+            else:
+                config = service.settings(site.id)
+                if job.trigger == "schedule" and not config.automatic_generation_enabled:
+                    return _result("Automatic weekly blog generation is disabled.")
+                run_day = ensure_utc(job.created_at).astimezone(MANILA).date()
+                if job.trigger == "schedule" and config.generation_day != 0:
+                    run_day += timedelta(days=7)
+                monday = monday_for(run_day)
+            week = service.generate_week(
+                site.id, monday, user_id=parameters.get("user_id"), automation_run_id=run_id,
+            )
+            if service.ready_for_retry:
+                raise HandlerError(
+                    "One or more drafts are waiting for generation capacity.",
+                    retryable=True, retry_after_seconds=service.retry_after_seconds,
+                )
+            return _result(
+                f"Prepared {week.planned_article_count} planned website blogs.",
+                processed=len(week.articles), succeeded=week.pending_approval_count,
+                failed=sum(article.status == "needs_review" for article in week.articles),
+                shortage_count=week.shortage_count, week_start=monday.isoformat(),
+                shortage_reasons=week.shortage_reasons[:10],
+                rejected_candidates=week.rejected_candidates[:20],
+                inventory_warning=week.inventory_warning,
+            )
+        finally:
+            fetcher.close()
+
+    def _website_blog_publish(self, site: Website) -> dict[str, Any]:
+        from app.cli import _build_article_publishing_service
+
+        service = _build_article_publishing_service(self.db, self.settings)
+        jobs = service.run_due_website_blog_jobs(site.id, limit=10)
+        published = sum(job.status == "completed" for job in jobs)
+        return _result(
+            f"Published {published} approved website blogs.",
+            processed=len(jobs), succeeded=published,
+            failed=sum(job.status in {"failed", "verification_required"} for job in jobs),
+            api_calls=None,
+        )
 
     def _article_publish(self, site: Website) -> dict[str, Any]:
         from app.cli import _build_article_publishing_service

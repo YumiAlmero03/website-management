@@ -12,12 +12,15 @@ x-backend: &backend
   image: contenthub-ai-backend:local
   env_file: .env
   restart: unless-stopped
+  security_opt:
+    - seccomp=./deploy/docker/playwright-seccomp.json
   environment: &backend-env
     # Container-specific overrides (take precedence over .env).
     STORAGE_ROOT: /data/storage
     DB_HOST: ${DOCKER_DB_HOST:-host.docker.internal}
     DB_PORT: ${DOCKER_DB_PORT:-3306}
     BACKEND_HOST: 0.0.0.0
+    SCANNER_ENABLE_PLAYWRIGHT: ${SCANNER_ENABLE_PLAYWRIGHT:-true}
   extra_hosts:
     - "host.docker.internal:host-gateway"
   volumes:

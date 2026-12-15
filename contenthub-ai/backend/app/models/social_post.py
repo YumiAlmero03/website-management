@@ -22,6 +22,7 @@ from app.models.base import MYSQL_TABLE_ARGS, Base, TimestampMixin, utc_now_naiv
 
 class SocialPost(TimestampMixin, Base):
     __tablename__ = "social_posts"
+    match_reference: Mapped[dict | None] = mapped_column(JSON)
     __table_args__ = (
         UniqueConstraint("dedupe_key", name="uq_social_posts_dedupe_key"),
         Index("ix_social_posts_status", "status", "created_at"),

@@ -29,12 +29,20 @@ class RuleSettings(BaseModel):
     enabled: bool = False
     frequency: Frequency = "daily"
     timezone: str = Field(default="Asia/Manila", max_length=64)
+    notes: str = Field(default="", max_length=2000)
     time: str = Field(default="09:00", pattern=r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
     weekdays: list[int] = Field(default_factory=list, max_length=7)
     day_of_month: int = Field(default=1, ge=1, le=28)
     interval_minutes: int = Field(default=60, ge=5, le=43200)
     priority: int = Field(default=50, ge=1, le=100)
     max_attempts: int = Field(default=3, ge=1, le=10)
+
+    @field_validator("notes", mode="before")
+    @classmethod
+    def clean_notes(cls, value: Any) -> Any:
+        if value is None:
+            return ""
+        return value.strip() if isinstance(value, str) else value
 
     @field_validator("timezone")
     @classmethod

@@ -40,6 +40,15 @@ def test_scheduler_calculates_first_future_occurrence(
     assert next_schedule(RuleSettings(**schedule), datetime(2026, 12, 2, 9, 10)) == expected
 
 
+def test_automation_rule_notes_are_trimmed_and_length_limited() -> None:
+    assert RuleSettings(notes="  Checks my website for new pages.  ").notes == (
+        "Checks my website for new pages."
+    )
+    assert RuleSettings(notes=None).notes == ""
+    with pytest.raises(ValueError):
+        RuleSettings(notes="x" * 2001)
+
+
 def test_interrupted_jobs_defer_or_require_verification() -> None:
     now = datetime(2026, 12, 2)
     jobs = [

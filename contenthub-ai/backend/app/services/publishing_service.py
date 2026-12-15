@@ -80,7 +80,7 @@ from app.services.publishers.validator import (
 from app.services.scanner.exceptions import ScannerError
 from app.services.scanner.security import SafeHttpFetcher
 from app.services.settings_service import SettingsService
-from app.services.social_post_service import SocialPostService
+from app.services.social_post_service import SocialPostService, social_match_block_reason
 from app.services.social_profile_service import CREDENTIAL_COLUMN_MAP
 
 PublishJobDispatcher = Callable[[int], None]
@@ -210,6 +210,11 @@ class PublishingService:
     ) -> str | None:
         if profile is None:
             return None
+        check_at = when_utc or post.scheduled_for or utc_now_naive()
+        if reason := social_match_block_reason(
+            self.post_repo, post, getattr(profile, "medium_id", None), check_at
+        ):
+            return reason
         if reason := self.profile_repo.medium_block_reason(profile, external=external):
             return reason
         mediums = self._medium_service()
@@ -218,7 +223,6 @@ class PublishingService:
         medium = mediums.resolve_social_medium(profile.medium_id)
         if medium is None:
             return None
-        check_at = when_utc or post.scheduled_for or utc_now_naive()
         try:
             mediums.check_quota(
                 medium.id,
@@ -228,7 +232,7 @@ class PublishingService:
                 exclude_key_prefix=f"social:{post.id}:",
             )
         except (ConflictError, ValidationAppError) as exc:
-            return exc.message
+            return exc.detail
         return None
 
     def _reserve_social_medium_slot(
@@ -241,6 +245,10 @@ class PublishingService:
         planned: bool,
         key_suffix: str,
     ) -> int | None:
+        if reason := social_match_block_reason(
+            self.post_repo, post, getattr(profile, "medium_id", None), scheduled_at
+        ):
+            raise ValidationAppError(reason)
         mediums = self._medium_service()
         if mediums is None or profile is None or platform is None:
             return None
@@ -766,6 +774,7 @@ class PublishingService:
                 profile=profile,
                 platform=platform,
                 external=True,
+                when_utc=utc_now_naive(),
             ),
             target_method="api",
             confirm_paid_api=payload.confirm_paid_api,
@@ -1366,6 +1375,23 @@ class PublishingService:
         platform: Platform | None = ctx["platform"]
         conn: SocialProfileConnection | None = ctx["connection"]
         confirm_paid = bool((claimed.payload_json or {}).get("confirm_paid_api"))
+        if reason := social_match_block_reason(
+            self.post_repo, post, getattr(profile, "medium_id", None),
+            max(claimed.scheduled_at or utc_now_naive(), utc_now_naive()),
+        ):
+            self.post_repo.update_post(
+                post.id,
+                {
+                    "status": "needs_review",
+                    "approved_at": None,
+                    "approved_by": None,
+                    "approved_revision_id": None,
+                },
+            )
+            return self._mark_job_failed(
+                claimed=claimed, post=post, profile=profile, platform=platform,
+                category="policy_restriction", message=reason, http_status=None,
+            )
         res = validate_publish_preflight(
             website=ctx["website"],
             post=post,

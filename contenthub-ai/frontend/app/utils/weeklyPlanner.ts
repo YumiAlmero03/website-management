@@ -223,6 +223,8 @@ export function normalizeTopicStatus(status: string): { bucket: PlannerStatusBuc
       return { bucket: 'failed', label: 'Rejected', approvable: false }
     case 'pending_review':
       return { bucket: 'pending_review', label: 'Pending review', approvable: true }
+    case 'awaiting_source_update':
+      return { bucket: 'pending_review', label: 'Awaiting Source Update', approvable: false }
     case 'needs_review':
       return { bucket: 'pending_review', label: 'Needs Review', approvable: false }
     case 'needs_update':
@@ -241,6 +243,9 @@ export function normalizeSocialStatus(post: Pick<SocialPostItem, 'status' | 'pub
   label: string
   approvable: boolean
 } {
+  if (post.status === 'awaiting_source_update' || post.publishing_status === 'awaiting_source_update') {
+    return normalizeTopicStatus('awaiting_source_update')
+  }
   if (post.status === 'generation_failed' || post.publishing_status === 'failed') {
     return { bucket: 'failed', label: 'Failed', approvable: false }
   }
@@ -263,6 +268,7 @@ export function normalizeSocialStatus(post: Pick<SocialPostItem, 'status' | 'pub
 }
 
 export function normalizeManualTaskStatus(status: string): { bucket: PlannerStatusBucket; label: string } {
+  if (status === 'awaiting_source_update') return normalizeTopicStatus(status)
   if (status === 'completed') return { bucket: 'published', label: 'Completed' }
   if (status === 'cancelled') return { bucket: 'failed', label: 'Cancelled' }
   return { bucket: 'pending_review', label: 'Pending task' }
@@ -283,7 +289,8 @@ export function mapTopicToPlannerCard(
     || (topic.post_type === null && Boolean(topic.target_url || topic.target_content_id))
   const contentType: PlannerContentType = isBacklink ? 'backlink' : 'random'
   const linkedArticle = articleByTopicId.get(topic.id)
-  const status = topic.status === 'approved' && linkedArticle?.status === 'needs_review'
+  const status = topic.status === 'approved' && linkedArticle
+    && ['needs_review', 'awaiting_source_update'].includes(linkedArticle.status)
     ? linkedArticle.status
     : topic.status
   const statusMeta = normalizeTopicStatus(status)
@@ -363,7 +370,7 @@ export function mapSocialPostToPlannerCard(
     scheduledAtIso,
     dateKey: toManilaDateKey(scheduledAtIso),
     timeLabel: formatCardTimeManila(scheduledAtIso),
-    rawStatus: post.publishing_status || post.status,
+    rawStatus: post.status === 'awaiting_source_update' ? post.status : post.publishing_status || post.status,
     statusBucket: statusMeta.bucket,
     statusLabel: statusMeta.label,
     approvable: statusMeta.approvable,

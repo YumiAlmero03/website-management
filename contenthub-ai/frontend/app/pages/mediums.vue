@@ -7,10 +7,12 @@ import type {
   MediumPlatform,
   TelegraphMediumConfig,
 } from '~/types/mediums'
+import type { WordPressComAppSettingsInput } from '~/types/wordpressCom'
 import { formatAccountPostingLimit, mediumCategories, publicHttpLink } from '~/utils/mediums'
-import { extractErrorMessage } from '~/utils/format'
+import { extractErrorMessage, formatDateTime } from '~/utils/format'
 
 const api = useMediumsApi()
+const wordpressComApi = useWordPressComApi()
 const route = useRoute()
 const router = useRouter()
 const sites = useUiStore()
@@ -18,7 +20,8 @@ const toast = useToast()
 const categories = { all: 'All', ...mediumCategories } as const
 const initialCategory = String(route.query.category ?? '')
 const initialMediumIdRaw = Number(route.query.medium_id)
-const initialPublishedMediumId = Number.isSafeInteger(initialMediumIdRaw) && initialMediumIdRaw > 0
+const initialPublishedMediumId = route.query.reason !== 'global_scope_required'
+  && Number.isSafeInteger(initialMediumIdRaw) && initialMediumIdRaw > 0
   ? initialMediumIdRaw
   : null
 const activeView = ref<'accounts' | 'published'>(route.query.tab === 'published' ? 'published' : 'accounts')
@@ -39,18 +42,29 @@ const editorOpen = ref(false)
 const platformsOpen = ref(false)
 const targetsOpen = ref(false)
 const manualOpen = ref(false)
+const addBacklinkOpen = ref(false)
 const publishedOpen = ref(false)
 const editing = ref<Medium | null>(null)
 const selected = ref<Medium | null>(null)
+const backlinkMedium = ref<Medium | null>(null)
 const archiveTarget = ref<Medium | null>(null)
 const archiveOpen = ref(false)
 const saving = ref(false)
 const telegraphBusy = ref(false)
+const wordpressBusy = ref<number | null>(null)
+const wordpressGlobalRetryMediumId = ref<number | null>(null)
 const saveError = ref('')
+let handledInitialMedium = false
 let version = 0
 let saveVersion = 0
 
 const activeWebsites = computed(() => sites.websitesCatalog.filter(site => site.status === 'active'))
+const wordpressGlobalRetryMedium = computed(() => {
+  const id = wordpressGlobalRetryMediumId.value
+  if (id === null) return undefined
+  const medium = mediums.value.find(item => item.id === id) ?? allMediums.value.find(item => item.id === id)
+  return medium?.platform_key === 'wordpress_com' && !medium.is_archived ? medium : undefined
+})
 const totalPublishedCount = computed(() =>
   allMediums.value.reduce((sum, item) => sum + (item.published_count ?? 0), 0),
 )
@@ -66,6 +80,11 @@ function setActiveView(next: 'accounts' | 'published') {
 function openPublished(medium: Medium) {
   selected.value = medium
   publishedOpen.value = true
+}
+
+function openAddBacklink(medium: Medium) {
+  backlinkMedium.value = medium
+  addBacklinkOpen.value = true
 }
 
 async function loadAllMediumsCatalog() {
@@ -98,6 +117,13 @@ async function loadMediums() {
       && status.value === 'all'
     ) {
       allMediums.value = mediums.value
+    }
+    if (!handledInitialMedium && activeView.value === 'accounts' && initialPublishedMediumId) {
+      const target = mediums.value.find(item => item.id === initialPublishedMediumId)
+      if (target) {
+        handledInitialMedium = true
+        openEditor(target)
+      }
     }
   }
   catch (err) {
@@ -134,6 +160,7 @@ function closeEditor() {
 async function saveMedium(
   input: MediumInput,
   telegraph?: { config: TelegraphMediumConfig; createAccountIfMissing: boolean },
+  wordpressCom?: WordPressComAppSettingsInput,
 ) {
   const currentSaveVersion = ++saveVersion
   saving.value = true
@@ -156,6 +183,9 @@ async function saveMedium(
         }
       }
       savedMedium = updated
+    }
+    if (wordpressCom && (wordpressCom.client_id || wordpressCom.client_secret || wordpressCom.timezone)) {
+      await wordpressComApi.saveSettings(savedMedium.id, wordpressCom)
     }
     if (currentSaveVersion !== saveVersion) return
     const wasEditing = Boolean(editing.value)
@@ -281,8 +311,166 @@ function handlePlatformCreated(platform: MediumPlatform) {
   }
 }
 
+async function connectWordPressMedium(medium: Medium, requestGlobalScope = false) {
+  if (wordpressBusy.value !== null) return
+  const targetWebsiteId = medium.assigned_website_ids[0] ?? activeWebsites.value[0]?.id
+  const hasAppCreds = Boolean(
+    medium.wordpress_com?.client_id && medium.wordpress_com?.has_client_secret,
+  )
+  if (!medium.profile_url || !targetWebsiteId || !hasAppCreds) {
+    openEditor(medium)
+    toast.add({
+      title: 'Complete WordPress.com setup first',
+      description: 'Configure the WordPress.com website URL, Client ID, and Client Secret in this medium before connecting.',
+      color: 'warning',
+    })
+    return
+  }
+  wordpressBusy.value = medium.id
+  try {
+    const result = await wordpressComApi.connect(medium.id, targetWebsiteId, requestGlobalScope)
+    window.location.assign(result.authorization_url)
+  }
+  catch (err) {
+    toast.add({
+      title: 'Could not start WordPress.com OAuth',
+      description: extractErrorMessage(err, 'Check this medium\'s WordPress.com Client ID and Secret.'),
+      color: 'error',
+    })
+    wordpressBusy.value = null
+  }
+}
+
+async function testWordPressMedium(medium: Medium) {
+  if (wordpressBusy.value !== null) return
+  wordpressBusy.value = medium.id
+  try {
+    await wordpressComApi.test(medium.id)
+    toast.add({ title: 'WordPress.com connection verified', color: 'success' })
+    await loadMediums()
+  }
+  catch (err) {
+    toast.add({
+      title: 'WordPress.com connection test failed',
+      description: extractErrorMessage(err, 'Reconnect this WordPress.com account.'),
+      color: 'error',
+    })
+    await loadMediums()
+  }
+  finally {
+    wordpressBusy.value = null
+  }
+}
+
+async function disconnectWordPressMedium(medium: Medium) {
+  if (wordpressBusy.value !== null) return
+  wordpressBusy.value = medium.id
+  try {
+    await wordpressComApi.disconnect(medium.id)
+    toast.add({ title: 'WordPress.com disconnected', color: 'success' })
+    await loadMediums()
+  }
+  catch (err) {
+    toast.add({
+      title: 'Could not disconnect WordPress.com',
+      description: extractErrorMessage(err, 'Please try again.'),
+      color: 'error',
+    })
+  }
+  finally {
+    wordpressBusy.value = null
+  }
+}
+
 watch([category, appliedSearch, website, status], () => void loadMediums())
+function showWordPressGlobalRetry(mediumId: unknown) {
+  if (typeof mediumId !== 'string' && typeof mediumId !== 'number') return false
+  const id = Number(mediumId)
+  if (!Number.isSafeInteger(id) || id <= 0) return false
+  wordpressGlobalRetryMediumId.value = id
+  return true
+}
+
+const wordpressOauthReasons: Record<string, string> = {
+  denied: 'Authorization was denied on WordPress.com. Reconnect when ready.',
+  expired: 'The authorization request expired. Reconnect and complete login within 10 minutes.',
+  state_invalid: 'The OAuth state was invalid or already used. Start a new connection.',
+  state_mismatch: 'The OAuth callback did not match the signed-in administrator.',
+  site_not_found: 'The authorized WordPress.com account does not include the configured website URL.',
+  site_mismatch: 'The authorized WordPress.com site did not match the URL saved on this medium.',
+  invalid_client: 'WordPress.com rejected the Client ID or Client Secret. Verify both values in this medium\'s WordPress.com settings and retry.',
+  redirect_uri_mismatch: 'The OAuth Redirect URL does not match the Redirect URL registered in your WordPress.com application settings.',
+  invalid_grant: 'The WordPress.com authorization code expired or was already used. Start a new connection.',
+  insufficient_permissions: 'WordPress.com denied access to this site with the granted permissions. Confirm you authorized the matching site and retry.',
+  global_scope_required: 'WordPress.com requires account-wide authorization for this connection. Start a new connection to review that option.',
+  network_error: 'Could not reach WordPress.com while completing authorization. Check connectivity and retry.',
+  provider_error: 'WordPress.com returned an error while completing authorization. Check credentials and site permissions, then retry.',
+}
+watch(() => route.query.wordpress_oauth, (outcome) => {
+  if (outcome !== 'connected' && outcome !== 'error') return
+  const reason = typeof route.query.reason === 'string' ? route.query.reason : ''
+  const needsGlobalScope = outcome === 'error' && reason === 'global_scope_required'
+  if (outcome === 'connected') wordpressGlobalRetryMediumId.value = null
+  if (!needsGlobalScope || !showWordPressGlobalRetry(route.query.medium_id)) {
+    toast.add({
+      title: outcome === 'connected' ? 'WordPress.com connected' : 'WordPress.com authorization failed',
+      description: outcome === 'connected'
+        ? 'The WordPress.com site is connected. Test the connection or set default categories and tags.'
+        : (wordpressOauthReasons[reason] ?? 'Authorization was denied or could not be completed. Reconnect and try again.'),
+      color: outcome === 'connected' ? 'success' : 'error',
+    })
+  }
+  const query = { ...route.query }
+  delete query.wordpress_oauth
+  delete query.reason
+  if (needsGlobalScope) delete query.medium_id
+  void router.replace({ query })
+}, { immediate: true })
+let completingWordPressRelay = false
+
+async function completeRelayedWordPressOAuth() {
+  if (completingWordPressRelay) return
+  if (route.query.wordpress_oauth_complete !== '1') return
+  const state = typeof route.query.state === 'string' ? route.query.state : ''
+  const code = typeof route.query.code === 'string' ? route.query.code : null
+  const oauthError = typeof route.query.error === 'string' ? route.query.error : null
+  const query = { ...route.query }
+  delete query.wordpress_oauth_complete
+  delete query.state
+  delete query.code
+  delete query.error
+  await router.replace({ query })
+  if (!state) return
+  completingWordPressRelay = true
+  try {
+    await wordpressComApi.completeCallback({ state, code, error: oauthError })
+    wordpressGlobalRetryMediumId.value = null
+    toast.add({
+      title: 'WordPress.com connected',
+      description: 'The WordPress.com site is connected. Test the connection or set default categories and tags.',
+      color: 'success',
+    })
+    await loadMediums()
+  }
+  catch (err) {
+    const data = (err as { data?: { code?: unknown; details?: { medium_id?: unknown } } } | null)?.data
+    if (data?.code === 'WORDPRESS_GLOBAL_SCOPE_REQUIRED' && showWordPressGlobalRetry(data.details?.medium_id)) return
+    toast.add({
+      title: 'WordPress.com authorization failed',
+      description: extractErrorMessage(
+        err,
+        'Authorization was denied or could not be completed. Reconnect and try again.',
+      ),
+      color: 'error',
+    })
+  }
+  finally {
+    completingWordPressRelay = false
+  }
+}
+
 onMounted(() => {
+  void completeRelayedWordPressOAuth()
   void loadMediums()
   if (category.value !== 'all') void loadAllMediumsCatalog()
   void loadPlatforms()
@@ -302,6 +490,28 @@ onMounted(() => {
         <UButton size="sm" @click="openEditor()"><Plus class="h-4 w-4" /> Add medium</UButton>
       </div>
     </header>
+
+    <UAlert
+      v-if="wordpressGlobalRetryMedium"
+      color="warning"
+      variant="soft"
+      :title="`WordPress.com requires account-wide access for ${wordpressGlobalRetryMedium.account_name}`"
+      description="This authorization can grant access to all sites on your WordPress.com account. ContentHub will use the site configured for this medium."
+      close
+      @update:open="wordpressGlobalRetryMediumId = null"
+    >
+      <template #actions>
+        <UButton
+          size="sm"
+          color="warning"
+          :loading="wordpressBusy === wordpressGlobalRetryMedium.id"
+          :disabled="wordpressBusy !== null"
+          @click="connectWordPressMedium(wordpressGlobalRetryMedium, true)"
+        >
+          Authorize account-wide access
+        </UButton>
+      </template>
+    </UAlert>
 
     <nav aria-label="Mediums views" class="flex flex-wrap gap-2 border-b border-default pb-2">
       <UButton
@@ -398,6 +608,20 @@ onMounted(() => {
             >
               {{ medium.telegraph?.auto_publish_enabled ? 'Auto-publish' : medium.telegraph?.connection_status === 'connected' ? 'Telegraph connected' : 'Setup Telegraph' }}
             </UBadge>
+            <UBadge
+              v-if="medium.platform_key === 'wordpress_com'"
+              :color="medium.wordpress_com?.connected ? 'success' : medium.wordpress_com?.connection_status === 'error' ? 'error' : 'neutral'"
+              variant="soft"
+              size="sm"
+            >
+              {{ medium.wordpress_com?.connected
+                ? 'WordPress.com connected'
+                : medium.wordpress_com?.connection_status === 'error'
+                  ? 'Connection error'
+                  : medium.wordpress_com?.connection_status === 'disconnected'
+                    ? 'Disconnected'
+                    : 'Not connected' }}
+            </UBadge>
           </div>
           <p class="mt-1 text-xs text-muted">{{ medium.platform_name }} · {{ mediumCategories[medium.category] }}</p>
           <a v-if="publicHttpLink(medium.profile_url)" :href="publicHttpLink(medium.profile_url)" target="_blank" rel="noopener noreferrer" class="mt-1 inline-flex items-center gap-1 text-xs text-primary">
@@ -459,13 +683,73 @@ onMounted(() => {
             </UButton>
           </div>
         </div>
+        <div v-if="medium.platform_key === 'wordpress_com'" class="space-y-1.5 rounded-md border border-default bg-slate-50/50 p-2.5 text-xs dark:bg-slate-900/40">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="font-medium">WordPress.com REST API</span>
+            <span v-if="medium.wordpress_com?.site_id" class="font-mono text-muted">
+              Site ID: {{ medium.wordpress_com.site_id }}
+            </span>
+          </div>
+          <p v-if="medium.wordpress_com?.site_url" class="truncate text-muted">
+            {{ medium.wordpress_com.site_url }}
+          </p>
+          <div v-if="medium.wordpress_com?.connected" class="flex flex-wrap gap-x-3 gap-y-0.5 text-muted">
+            <span>Categories: {{ medium.wordpress_com.default_categories.length }}</span>
+            <span>Tags: {{ medium.wordpress_com.default_tags.length }}</span>
+            <span>
+              Last published: {{ formatDateTime(medium.wordpress_com.last_successful_publication) }}
+            </span>
+          </div>
+          <div class="flex flex-wrap gap-1.5 pt-0.5">
+            <UButton
+              v-if="!medium.wordpress_com?.connected"
+              size="xs"
+              color="primary"
+              variant="soft"
+              :loading="wordpressBusy === medium.id"
+              :disabled="medium.is_archived"
+              @click="connectWordPressMedium(medium)"
+            >
+              {{ medium.wordpress_com?.connection_status === 'error' || medium.wordpress_com?.connection_status === 'disconnected' ? 'Reconnect' : 'Connect' }}
+            </UButton>
+            <template v-else>
+              <UButton
+                size="xs"
+                color="neutral"
+                variant="outline"
+                :loading="wordpressBusy === medium.id"
+                @click="testWordPressMedium(medium)"
+              >
+                Test Connection
+              </UButton>
+              <UButton
+                size="xs"
+                color="neutral"
+                variant="outline"
+                :loading="wordpressBusy === medium.id"
+                @click="connectWordPressMedium(medium)"
+              >
+                Reconnect
+              </UButton>
+              <UButton
+                size="xs"
+                color="error"
+                variant="ghost"
+                :loading="wordpressBusy === medium.id"
+                @click="disconnectWordPressMedium(medium)"
+              >
+                Disconnect
+              </UButton>
+            </template>
+          </div>
+        </div>
         <div v-if="medium.category === 'editorial' && activeWebsites.length" class="space-y-1">
           <h3 class="text-xs font-medium">Editorial integration settings</h3>
           <div class="flex flex-wrap gap-2">
             <UButton
               v-for="site in activeWebsites"
               :key="site.id"
-              :to="{ path: '/articles', query: { website_id: site.id, medium_id: medium.id } }"
+              :to="{ path: '/medium-blogs', query: { website_id: site.id, medium_id: medium.id } }"
               color="neutral"
               variant="outline"
               size="xs"
@@ -479,6 +763,7 @@ onMounted(() => {
             Published{{ (medium.published_count ?? 0) > 0 ? ` (${medium.published_count})` : '' }}
           </UButton>
           <UButton color="neutral" variant="outline" size="xs" @click="selected = medium; targetsOpen = true">Posting targets</UButton>
+          <UButton v-if="medium.category === 'manual' && !medium.is_archived" color="primary" variant="soft" size="xs" @click="openAddBacklink(medium)">Add Backlink</UButton>
           <UButton v-if="medium.category === 'manual'" color="neutral" variant="outline" size="xs" @click="selected = medium; manualOpen = true">Manual tasks</UButton>
           <template v-if="!medium.is_archived">
             <UButton color="neutral" variant="ghost" size="xs" :disabled="saving" @click="openEditor(medium)">Edit</UButton>
@@ -495,6 +780,7 @@ onMounted(() => {
       v-model:open="editorOpen"
       :medium="editing"
       :platforms="platforms"
+      :websites="activeWebsites.map(site => ({ id: site.id, name: site.name }))"
       :category="category === 'all' ? 'editorial' : category"
       :saving="saving"
       :telegraph-busy="telegraphBusy"
@@ -514,6 +800,11 @@ onMounted(() => {
     <UModal v-model:open="manualOpen" :title="selected ? `Manual tasks · ${selected.account_name}` : 'Manual tasks'" :ui="{ content: 'sm:max-w-3xl' }">
       <template #body><MediumManualTasks v-if="manualOpen && selected" :medium="selected" @changed="loadMediums" /></template>
     </UModal>
+    <AddBacklinkModal
+      v-model:open="addBacklinkOpen"
+      :websites="sites.websitesCatalog"
+      :medium="backlinkMedium"
+    />
     <UModal
       v-model:open="publishedOpen"
       :title="selected ? `Published articles & posts · ${selected.account_name}` : 'Published articles & posts'"

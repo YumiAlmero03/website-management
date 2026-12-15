@@ -118,3 +118,13 @@ separately from individual integration readiness.
 - Production `deploy/` configs (`nginx.conf`, `supervisor.conf`, `ecosystem.config.cjs`)
 - Non-destructive `scripts/` (`setup.sh`, `deploy.sh`, `cron.sh`, `backup.sh`, `restore.sh`, `health-check.sh`)
 - End-to-end backup/recovery drills and aaPanel rollout verification
+
+## Weekly website blog generation
+
+- Website-specific keyword selection, Monday–Sunday planning, and background
+  article generation reuse the Blog Planner and Content Library.
+- Explicit approval binds a revision to its publishing schedule. Verified CMS
+  profiles use Automation, and websites without a supported integration can
+  export approved drafts for manual posting.
+- The weekly workspace reports confirmed publication and Search Console
+  inspection progress. [Blog Generation](BLOG_GENERATION.md)

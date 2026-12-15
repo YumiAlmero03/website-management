@@ -16,6 +16,26 @@ ARTICLE_JSONLD_TYPES: frozenset[str] = frozenset(
 )
 
 
+def is_javascript_shell(html: str) -> bool:
+    """Identify an HTML document whose visible body depends on executable scripts."""
+    soup = BeautifulSoup(html, "html.parser")
+    javascript_types = {"", "module", "text/javascript", "application/javascript"}
+    if soup.body is None or not any(
+        script.get("type", "").lower() in javascript_types
+        and (script.get("src") or script.string)
+        for script in soup.find_all("script")
+    ):
+        return False
+    for tag in soup.body.find_all(
+        ["script", "style", "noscript", "template", "svg", "header", "nav", "footer", "aside"]
+    ):
+        tag.decompose()
+    return not (
+        soup.body.get_text(" ", strip=True)
+        or soup.body.find(["img", "video", "audio", "canvas", "iframe", "object"])
+    )
+
+
 class HtmlDiscoveryAdapter:
     """Discovers internal URLs from HTML pages, navigation, JSON-LD, and rel=next links."""
 

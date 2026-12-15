@@ -22,6 +22,7 @@ interface LinkSetup {
   page_ids: number[]
   blog_ids: number[]
   homepage_url: string | null
+  required_link_count?: number
 }
 
 const props = defineProps<{
@@ -50,13 +51,17 @@ const endpoint = computed(() => `/api/v1/editorial/websites/${props.websiteId}/a
 const candidates = computed(() => setup.value?.candidates ?? [])
 
 const totalAdditionalSelected = computed(() => pages.value.length + blogs.value.length)
+const requiredAdditional = computed(() => setup.value?.required_link_count ?? 2)
+const strictCoverage = computed(() => requiredAdditional.value === 4)
 
 function linkOptions(options: LinkCandidate[], selected: number[]) {
   return options.map(candidate => ({
     label: candidate.title || candidate.url,
     description: candidate.url,
     value: candidate.website_content_id,
-    disabled: totalAdditionalSelected.value >= 2 && !selected.includes(candidate.website_content_id),
+    disabled: (totalAdditionalSelected.value >= requiredAdditional.value
+      || (strictCoverage.value && selected.length >= 2))
+      && !selected.includes(candidate.website_content_id),
   }))
 }
 
@@ -71,7 +76,10 @@ const blogOptions = computed(() => linkOptions(
 const canSave = computed(() => {
   const ids = [...pages.value, ...blogs.value]
   const urls = ids.map(id => candidates.value.find(candidate => candidate.website_content_id === id)?.url)
-  return ids.length >= 1 && ids.length <= 2
+  const meetsCount = strictCoverage.value
+    ? pages.value.length === 2 && blogs.value.length === 2
+    : ids.length >= 1 && ids.length <= requiredAdditional.value
+  return meetsCount
     && urls.every(Boolean) && new Set(urls).size === ids.length
     && Boolean(setup.value?.homepage_url) && !urls.includes(setup.value?.homepage_url ?? '')
 })
@@ -179,10 +187,11 @@ watch(() => props.generationActive, (active) => {
           </li>
         </ul>
         <form v-if="canReplace" class="space-y-3" @submit.prevent="saveLinks">
-          <p class="text-sm text-muted">Choose one or two relevant pages or blog posts. The homepage is the first of 2–3 internal links.</p>
+          <p v-if="strictCoverage" class="text-sm text-muted">Choose two pages or game pages and two blog posts in addition to the homepage.</p>
+          <p v-else class="text-sm text-muted">Choose one or two relevant pages or blog posts. The homepage is the first of 2–3 internal links.</p>
           <div class="grid gap-3 md:grid-cols-2">
             <div class="min-w-0 space-y-1">
-              <label for="blog-generation-pages" class="block text-sm">Pages and game pages ({{ pages.length }} selected · {{ totalAdditionalSelected + 1 }}/3 total)</label>
+              <label for="blog-generation-pages" class="block text-sm">Pages and game pages ({{ pages.length }} selected · {{ totalAdditionalSelected + 1 }}/{{ requiredAdditional + 1 }} total)</label>
               <USelectMenu
                 id="blog-generation-pages"
                 v-model="pages"
@@ -213,7 +222,7 @@ watch(() => props.generationActive, (active) => {
             </div>
           </div>
           <p v-if="!candidates.length" class="text-sm text-muted">
-            Add an eligible page or blog post to the Content Library to reach the two-link minimum.
+            Scan eligible pages and published blogs into the Content Library to supply the required links.
           </p>
           <UButton type="submit" size="sm" color="neutral" variant="outline" :disabled="disabled || saveDisabled || loading || !canSave" :loading="saving">
             Save replacement links

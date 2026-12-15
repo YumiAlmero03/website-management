@@ -32,10 +32,20 @@ from app.models.editorial import (
     SearchConsoleQueryMetric,
     WebsiteEditorialSettings,
 )
-from app.models.medium import Medium, MediumPlatform
+from app.models.medium import Medium, MediumManualTask, MediumPlatform, MediumReservation
+from app.models.social_post import SocialPost
+from app.models.social_profile import SocialProfile
 from app.models.website import Website
 from app.models.website_content import WebsiteContent
+from app.repositories.content_source_repo import source_for_website
 from app.repositories.medium_repo import MediumRepository
+from app.services.match_eligibility import (
+    ELIGIBLE_STATUSES,
+    MATCH_MAX_AGE,
+    eligible_match,
+    first_eligible_start,
+    fresh_match_record,
+)
 
 
 class EditorialRepositoryProtocol(Protocol):
@@ -132,16 +142,27 @@ class EditorialRepositoryProtocol(Protocol):
         source_ids: list[int],
         medium_id: int,
         since: datetime,
+        *,
+        publication_at: datetime | None = None,
     ) -> list[ContentSourceItem]: ...
     def get_source_item(self, item_id: int) -> ContentSourceItem | None: ...
     def destination_instructions(self, topic: EditorialTopic) -> dict[str, Any] | None: ...
-    def topic_reference_is_current(self, topic: EditorialTopic) -> bool: ...
+    def topic_reference_is_current(
+        self, topic: EditorialTopic, *, publication_at: datetime | None = None
+    ) -> bool: ...
+    def match_reference_is_current(
+        self, reference: dict[str, Any], website_id: int, medium_id: int, publication_at: datetime
+    ) -> bool: ...
     def create_profile(self, data: dict[str, Any]) -> ArticlePublishingProfile: ...
     def update_profile(
         self, profile: ArticlePublishingProfile, data: dict[str, Any]
     ) -> ArticlePublishingProfile: ...
-    def create_publication_job(self, data: dict[str, Any]) -> ArticlePublicationJob: ...
-    def get_publication_job(self, job_id: int) -> ArticlePublicationJob | None: ...
+    def create_publication_job(
+        self, data: dict[str, Any], *, commit: bool = True
+    ) -> ArticlePublicationJob: ...
+    def get_publication_job(
+        self, job_id: int, *, for_update: bool = False
+    ) -> ArticlePublicationJob | None: ...
     def get_publication_job_by_idempotency_key(
         self, idempotency_key: str
     ) -> ArticlePublicationJob | None: ...
@@ -155,14 +176,28 @@ class EditorialRepositoryProtocol(Protocol):
     def has_active_publication_job(self, article_id: int, profile_id: int) -> bool: ...
     def list_publication_jobs(self, *, limit: int = 20) -> list[ArticlePublicationJob]: ...
     def list_due_publication_jobs(
-        self, *, limit: int = 10, platform: str | None = None
+        self, *, limit: int = 10, platform: str | None = None,
+        website_blog_id: int | None = None, stale_before: datetime | None = None,
     ) -> list[ArticlePublicationJob]: ...
     def get_topic_by_id(self, topic_id: int) -> EditorialTopic | None: ...
     def update_publication_job(
-        self, job: ArticlePublicationJob, data: dict[str, Any]
+        self, job: ArticlePublicationJob, data: dict[str, Any], *, commit: bool = True
     ) -> ArticlePublicationJob: ...
-    def create_publication_record(self, data: dict[str, Any]) -> ArticlePublicationRecord: ...
+    def create_publication_record(
+        self, data: dict[str, Any], *, commit: bool = True
+    ) -> ArticlePublicationRecord: ...
+    def get_publication_record(self, record_id: int) -> ArticlePublicationRecord | None: ...
+    def get_publication_record_by_idempotency_key(
+        self, idempotency_key: str
+    ) -> ArticlePublicationRecord | None: ...
+    def update_publication_record(
+        self, record: ArticlePublicationRecord, data: dict[str, Any], *, commit: bool = True
+    ) -> ArticlePublicationRecord: ...
+    def list_scheduled_publication_records(
+        self, *, platform: str, due_before: datetime, limit: int = 100
+    ) -> list[ArticlePublicationRecord]: ...
     def list_publication_records(self, article_id: int) -> list[ArticlePublicationRecord]: ...
+    def rollback_publication(self) -> None: ...
 
 
 class SQLAlchemyEditorialRepository:
@@ -671,6 +706,7 @@ class SQLAlchemyEditorialRepository:
             select(ContentSource)
             .where(
                 active_site,
+                source_for_website(website_id),
                 ContentSource.is_active.is_(True),
                 ContentSource.archived_at.is_(None),
                 or_(unrestricted, assigned_to_medium),
@@ -686,6 +722,8 @@ class SQLAlchemyEditorialRepository:
         source_ids: list[int],
         medium_id: int,
         since: datetime,
+        *,
+        publication_at: datetime | None = None,
     ) -> list[ContentSourceItem]:
         used = (
             select(EditorialTopic.id)
@@ -695,34 +733,75 @@ class SQLAlchemyEditorialRepository:
             )
             .exists()
         )
-        sports_match = select(SportsScheduleItem.id).where(
-            SportsScheduleItem.source_id == ContentSourceItem.source_id,
-            SportsScheduleItem.original_id == ContentSourceItem.original_id,
-        )
-        upcoming = sports_match.where(
-            or_(
-                (SportsScheduleItem.starts_at >= utc_now_naive())
-                & SportsScheduleItem.status.in_(("scheduled", "upcoming")),
-                SportsScheduleItem.starts_at.is_(None)
-                & (SportsScheduleItem.status == "unknown")
-                & SportsScheduleItem.reported_date.is_not(None),
+        social_used = (
+            select(SocialPost.id)
+            .join(SocialProfile, SocialPost.social_profile_id == SocialProfile.id)
+            .where(
+                SocialProfile.medium_id == medium_id,
+                SocialPost.status != "archived",
+                SocialPost.match_reference["source_item_id"].as_integer() == ContentSourceItem.id,
             )
-        ).exists()
+            .exists()
+        )
+        manual_used = (
+            select(MediumManualTask.id)
+            .join(MediumReservation, MediumManualTask.reservation_id == MediumReservation.id)
+            .where(
+                MediumReservation.medium_id == medium_id,
+                MediumReservation.status.in_(("planned", "reserved", "published")),
+                MediumManualTask.match_reference["source_item_id"].as_integer()
+                == ContentSourceItem.id,
+            )
+            .exists()
+        )
+        statement = (
+            select(ContentSourceItem)
+            .join(ContentSource, ContentSource.id == ContentSourceItem.source_id)
+            .where(
+                ContentSourceItem.source_id.in_(source_ids),
+                ContentSourceItem.retrieved_at >= since,
+                or_(
+                    ContentSourceItem.published_at.is_(None),
+                    ContentSourceItem.published_at >= since,
+                ),
+                ~used,
+            )
+        )
+        if publication_at is None:
+            # Unscheduled inspiration must never pick a fixture using the generation date.
+            statement = statement.where(ContentSource.source_type != "sports_schedule")
+        else:
+            now = utc_now_naive()
+            statement = (
+                statement.outerjoin(
+                    SportsScheduleItem,
+                    (SportsScheduleItem.source_id == ContentSourceItem.source_id)
+                    & (SportsScheduleItem.original_id == ContentSourceItem.original_id),
+                )
+                .where(
+                    or_(
+                        ContentSource.source_type != "sports_schedule",
+                        (SportsScheduleItem.starts_at >= first_eligible_start(publication_at))
+                        & (SportsScheduleItem.starts_at > now)
+                        & SportsScheduleItem.status.in_(ELIGIBLE_STATUSES)
+                        & (ContentSourceItem.retrieved_at >= now - MATCH_MAX_AGE)
+                        & (ContentSourceItem.retrieved_at <= now)
+                        & or_(
+                            ContentSourceItem.retrieval_method == "manual",
+                            ContentSource.last_success_at.is_(None),
+                            ContentSourceItem.retrieved_at >= ContentSource.last_success_at,
+                        )
+                        & ~social_used
+                        & ~manual_used,
+                    )
+                )
+                .order_by(SportsScheduleItem.starts_at.is_(None), SportsScheduleItem.starts_at)
+            )
         return list(
             self.db.scalars(
-                select(ContentSourceItem)
-                .join(ContentSource, ContentSource.id == ContentSourceItem.source_id)
-                .where(
-                    ContentSourceItem.source_id.in_(source_ids),
-                    ContentSourceItem.retrieved_at >= since,
-                    or_(
-                        ContentSourceItem.published_at.is_(None),
-                        ContentSourceItem.published_at >= since,
-                    ),
-                    ~used,
-                    or_(ContentSource.source_type != "sports_schedule", upcoming),
+                statement.order_by(
+                    ContentSourceItem.retrieved_at.desc(), ContentSourceItem.id.desc()
                 )
-                .order_by(ContentSourceItem.retrieved_at.desc(), ContentSourceItem.id.desc())
                 .limit(250)
             )
         )
@@ -772,7 +851,40 @@ class SQLAlchemyEditorialRepository:
             )
         return instructions
 
-    def topic_reference_is_current(self, topic: EditorialTopic) -> bool:
+    def match_reference_is_current(
+        self, reference: dict[str, Any], website_id: int, medium_id: int, publication_at: datetime
+    ) -> bool:
+        item_id = reference.get("source_item_id")
+        source_id = reference.get("source_id")
+        if not item_id or not source_id:
+            return False
+        sources = self.medium_sources(website_id, medium_id, source_id)
+        if not sources or sources[0].source_type != "sports_schedule":
+            return False
+        last_checked = sources[0].last_success_at
+        item = self.db.get(ContentSourceItem, item_id, populate_existing=True)
+        if (
+            item is None or item.source_id != source_id
+            or item.content_hash != reference.get("content_hash")
+            or not fresh_match_record(item.retrieved_at)
+            or (
+                item.retrieval_method != "manual"
+                and last_checked is not None
+                and item.retrieved_at < last_checked
+            )
+        ):
+            return False
+        match = self.db.scalar(
+            select(SportsScheduleItem).where(
+                SportsScheduleItem.source_id == source_id,
+                SportsScheduleItem.original_id == item.original_id,
+            ).execution_options(populate_existing=True)
+        )
+        return match is not None and eligible_match(match, publication_at)
+
+    def topic_reference_is_current(
+        self, topic: EditorialTopic, *, publication_at: datetime | None = None
+    ) -> bool:
         if topic.post_type == "backlink_post":
             return (
                 self.db.scalar(
@@ -793,40 +905,32 @@ class SQLAlchemyEditorialRepository:
                 is not None
             )
         if topic.post_type == "random_post":
+            if topic.status == "awaiting_source_update":
+                return False
             if topic.content_source_id is None and topic.source_item_id is None:
                 return True
-            if topic.source_item_id is None:
-                source = (
-                    self.db.get(ContentSource, topic.content_source_id)
-                    if topic.content_source_id is not None
-                    else None
-                )
-                return source is not None and source.is_active and source.archived_at is None
-            item = self.get_source_item(topic.source_item_id)
-            if item is None or item.source_id != topic.content_source_id:
+            if not topic.content_source_id or not topic.medium_id:
                 return False
-            source = self.db.get(ContentSource, item.source_id)
-            if source is None or not source.is_active or source.archived_at is not None:
-                return False
-            if source.source_type != "sports_schedule":
-                return True
-            match = self.db.scalar(
-                select(SportsScheduleItem).where(
-                    SportsScheduleItem.source_id == item.source_id,
-                    SportsScheduleItem.original_id == item.original_id,
-                )
+            sources = self.medium_sources(
+                topic.website_id, topic.medium_id, topic.content_source_id
             )
-            return match is not None and (
-                (
-                    match.status in {"scheduled", "upcoming"}
-                    and match.starts_at is not None
-                    and match.starts_at > utc_now_naive()
-                )
-                or (
-                    match.status == "unknown"
-                    and match.starts_at is None
-                    and bool(match.reported_date)
-                )
+            if not sources:
+                return False
+            if sources[0].source_type != "sports_schedule":
+                if topic.source_item_id is None:
+                    return True
+                item = self.get_source_item(topic.source_item_id)
+                return item is not None and item.source_id == topic.content_source_id
+            when = publication_at or topic.target_publish_at
+            return when is not None and self.match_reference_is_current(
+                {
+                    "source_id": topic.content_source_id,
+                    "source_item_id": topic.source_item_id,
+                    "content_hash": (topic.brief_json or {}).get("match_content_hash"),
+                },
+                topic.website_id,
+                topic.medium_id,
+                when,
             )
         return False
 
@@ -855,15 +959,21 @@ class SQLAlchemyEditorialRepository:
         self.db.refresh(profile)
         return profile
 
-    def create_publication_job(self, data: dict[str, Any]) -> ArticlePublicationJob:
+    def create_publication_job(
+        self, data: dict[str, Any], *, commit: bool = True
+    ) -> ArticlePublicationJob:
         row = ArticlePublicationJob(**data)
         self.db.add(row)
-        self.db.commit()
-        self.db.refresh(row)
+        self._save_publication_row(row, commit=commit)
         return row
 
-    def get_publication_job(self, job_id: int) -> ArticlePublicationJob | None:
-        return self.db.get(ArticlePublicationJob, job_id)
+    def get_publication_job(
+        self, job_id: int, *, for_update: bool = False
+    ) -> ArticlePublicationJob | None:
+        return self.db.get(
+            ArticlePublicationJob, job_id, with_for_update=for_update,
+            populate_existing=for_update,
+        )
 
     def get_publication_job_by_idempotency_key(
         self, idempotency_key: str
@@ -941,23 +1051,40 @@ class SQLAlchemyEditorialRepository:
         return list(self.db.execute(statement).scalars().all())
 
     def list_due_publication_jobs(
-        self, *, limit: int = 10, platform: str | None = None
+        self, *, limit: int = 10, platform: str | None = None,
+        website_blog_id: int | None = None, stale_before: datetime | None = None,
     ) -> list[ArticlePublicationJob]:
         now = utc_now_naive()
+        due = (
+            (ArticlePublicationJob.status == "queued")
+            & (ArticlePublicationJob.available_at <= now)
+        )
+        website_blog = ArticlePublicationJob.result_json["website_blog"].as_boolean()
         statement = (
             select(ArticlePublicationJob)
             .join(
                 ArticlePublishingProfile,
                 ArticlePublishingProfile.id == ArticlePublicationJob.profile_id,
             )
-            .where(
-                ArticlePublicationJob.status == "queued",
-                ArticlePublicationJob.available_at <= now,
-                ArticlePublishingProfile.enabled.is_(True),
-            )
             .order_by(ArticlePublicationJob.available_at.asc(), ArticlePublicationJob.id.asc())
             .limit(limit)
         )
+        if website_blog_id is None:
+            statement = statement.where(
+                due, ArticlePublishingProfile.enabled.is_(True),
+                or_(website_blog.is_(None), website_blog.is_(False)),
+            )
+        else:
+            if stale_before is not None:
+                due = or_(
+                    due,
+                    (ArticlePublicationJob.status == "processing")
+                    & (ArticlePublicationJob.started_at < stale_before),
+                )
+            statement = statement.where(
+                due, ArticlePublishingProfile.website_id == website_blog_id,
+                website_blog.is_(True),
+            )
         if platform:
             statement = statement.where(ArticlePublishingProfile.platform == platform)
         return list(self.db.execute(statement).scalars().all())
@@ -966,20 +1093,71 @@ class SQLAlchemyEditorialRepository:
         return self.db.get(EditorialTopic, topic_id)
 
     def update_publication_job(
-        self, job: ArticlePublicationJob, data: dict[str, Any]
+        self, job: ArticlePublicationJob, data: dict[str, Any], *, commit: bool = True
     ) -> ArticlePublicationJob:
         for key, value in data.items():
             setattr(job, key, value)
-        self.db.commit()
-        self.db.refresh(job)
+        self._save_publication_row(job, commit=commit)
         return job
 
-    def create_publication_record(self, data: dict[str, Any]) -> ArticlePublicationRecord:
+    def create_publication_record(
+        self, data: dict[str, Any], *, commit: bool = True
+    ) -> ArticlePublicationRecord:
         row = ArticlePublicationRecord(**data)
         self.db.add(row)
-        self.db.commit()
-        self.db.refresh(row)
+        self._save_publication_row(row, commit=commit)
         return row
+
+    def get_publication_record(self, record_id: int) -> ArticlePublicationRecord | None:
+        return self.db.get(ArticlePublicationRecord, record_id)
+
+    def get_publication_record_by_idempotency_key(
+        self, idempotency_key: str
+    ) -> ArticlePublicationRecord | None:
+        return self.db.scalar(
+            select(ArticlePublicationRecord).where(
+                ArticlePublicationRecord.idempotency_key == idempotency_key
+            )
+        )
+
+    def update_publication_record(
+        self,
+        record: ArticlePublicationRecord,
+        data: dict[str, Any],
+        *,
+        commit: bool = True,
+    ) -> ArticlePublicationRecord:
+        for key, value in data.items():
+            setattr(record, key, value)
+        self._save_publication_row(record, commit=commit)
+        return record
+
+    def list_scheduled_publication_records(
+        self, *, platform: str, due_before: datetime, limit: int = 100
+    ) -> list[ArticlePublicationRecord]:
+        statement = (
+            select(ArticlePublicationRecord)
+            .where(
+                ArticlePublicationRecord.platform == platform,
+                ArticlePublicationRecord.status == "scheduled",
+                ArticlePublicationRecord.scheduled_at <= due_before,
+            )
+            .order_by(ArticlePublicationRecord.scheduled_at.asc())
+            .limit(limit)
+        )
+        return list(self.db.execute(statement).scalars().all())
+
+    def _save_publication_row(
+        self, row: ArticlePublicationJob | ArticlePublicationRecord, *, commit: bool
+    ) -> None:
+        if commit:
+            self.db.commit()
+            self.db.refresh(row)
+        else:
+            self.db.flush()
+
+    def rollback_publication(self) -> None:
+        self.db.rollback()
 
     def list_publication_records(self, article_id: int) -> list[ArticlePublicationRecord]:
         statement = (

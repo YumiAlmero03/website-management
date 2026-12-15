@@ -177,6 +177,23 @@ class TelegraphMediumStatus(BaseModel):
     last_verified_at: datetime | None = None
 
 
+class WordPressComMediumStatus(BaseModel):
+    configured: bool = False
+    connected: bool = False
+    profile_id: int | None = None
+    client_id: str | None = None
+    has_client_secret: bool = False
+    timezone: str = "Asia/Manila"
+    site_id: str | None = None
+    site_url: str | None = None
+    connection_status: str = "not_connected"
+    granted_scopes: list[str] = Field(default_factory=list)
+    default_categories: list[int] = Field(default_factory=list)
+    default_tags: list[int] = Field(default_factory=list)
+    last_verified_at: datetime | None = None
+    last_successful_publication: datetime | None = None
+
+
 class MediumResponse(AccountPostingLimits):
     id: int
     account_name: str
@@ -198,6 +215,7 @@ class MediumResponse(AccountPostingLimits):
     social_profiles: list[LegacyProfileLink]
     editorial_profiles: list[LegacyProfileLink]
     telegraph: TelegraphMediumStatus | None = None
+    wordpress_com: WordPressComMediumStatus | None = None
     published_count: int = 0
     created_at: datetime
     updated_at: datetime
@@ -284,7 +302,7 @@ class ManualTaskResponse(BaseModel):
     website_id: int
     post_type: PostType
     scheduled_at: datetime
-    status: Literal["pending", "completed", "cancelled"]
+    status: Literal["pending", "completed", "cancelled", "awaiting_source_update"]
     caption: str
     target_url: str | None
     media_urls: list[str]

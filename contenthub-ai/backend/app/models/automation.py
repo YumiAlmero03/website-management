@@ -12,6 +12,7 @@ from sqlalchemy import (
     Index,
     Integer,
     String,
+    Text,
     UniqueConstraint,
 )
 from sqlalchemy.orm import Mapped, mapped_column
@@ -53,6 +54,7 @@ class AutomationRule(TimestampMixin, Base):
     interval_minutes: Mapped[int] = mapped_column(Integer, nullable=False, default=60)
     priority: Mapped[int] = mapped_column(Integer, nullable=False, default=50)
     max_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=3)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True, default="")
     next_run_at: Mapped[datetime | None] = mapped_column(DateTime)
 
 
@@ -96,6 +98,7 @@ class AutomationJob(TimestampMixin, Base):
     lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime)
     dry_run: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     trigger: Mapped[str] = mapped_column(String(16), nullable=False)
+    parameters: Mapped[dict[str, Any] | None] = mapped_column(JSON)
     result: Mapped[dict[str, Any] | None] = mapped_column(JSON)
     error: Mapped[str | None] = mapped_column(String(1024))
     error_code: Mapped[str | None] = mapped_column(String(64))

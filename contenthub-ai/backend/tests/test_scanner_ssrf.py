@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import gzip
+from time import monotonic
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -11,13 +14,14 @@ from app.services.scanner.exceptions import (
     BrowserUnavailableError,
     DiscoveryError,
     ResponseTooLargeError,
+    ScannerError,
     SSRFBlockedError,
 )
 from app.services.scanner.html import HtmlDiscoveryAdapter
 from app.services.scanner.llms import LlmsTxtDiscoveryAdapter
 from app.services.scanner.robots import RobotsPolicyChecker
 from app.services.scanner.rss import RssDiscoveryAdapter
-from app.services.scanner.security import SafeHttpFetcher, validate_outbound_url
+from app.services.scanner.security import FetchedResponse, SafeHttpFetcher, validate_outbound_url
 from app.services.scanner.sitemap import SitemapDiscoveryAdapter, safe_decompress_gzip
 from app.services.scanner.url_normalizer import (
     matches_url_patterns,
@@ -319,3 +323,138 @@ def test_llms_txt_wordpress_api_html_robots_and_disabled_playwright(
     assert browser.is_available() is False
     with pytest.raises(BrowserUnavailableError):
         browser.render_html("https://example.com/")
+
+
+def test_browser_routes_public_assets_without_following_blocked_requests(
+    test_settings: Settings,
+) -> None:
+    requested_paths: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        requested_paths.append(path)
+        if path == "/robots.txt":
+            return httpx.Response(200, text="User-agent: *\nDisallow: /blocked.js")
+        if path == "/app.js":
+            return httpx.Response(200, content=b"document.title = 'Article';")
+        if path == "/asset.js":
+            return httpx.Response(302, headers={"Location": "/blocked.js"})
+        if path == "/private.js":
+            return httpx.Response(302, headers={"Location": "http://127.0.0.1/service"})
+        return httpx.Response(404)
+
+    fetcher = SafeHttpFetcher(
+        settings=test_settings,
+        resolver=public_dns_resolver,
+        transport=httpx.MockTransport(respond),
+    )
+    robots = RobotsPolicyChecker(fetcher=fetcher, user_agent=test_settings.scanner_user_agent)
+    url = "https://example.com/article"
+    response = FetchedResponse(
+        url=url,
+        final_url=url,
+        status_code=200,
+        headers={"content-encoding": "gzip", "content-type": "text/html"},
+        content=b"<body><div id='root'></div></body>",
+    )
+    browser = PlaywrightFallbackAdapter(settings=test_settings, fetcher=fetcher)
+    handle = browser._route_handler(url, response, fetcher, robots, monotonic() + 20)
+
+    def route(path: str, resource_type: str, method: str = "GET") -> Mock:
+        mock = Mock(
+            request=SimpleNamespace(
+                url=f"https://example.com{path}", resource_type=resource_type, method=method
+            )
+        )
+        handle(mock)
+        return mock
+
+    route("/article", "document").fulfill.assert_called_once_with(
+        status=200, headers={"content-type": "text/html"}, body=response.content
+    )
+    route("/app.js", "script").fulfill.assert_called_once()
+    route("/another-article", "document").abort.assert_called_once()
+    route("/submit", "fetch", "POST").abort.assert_called_once()
+    route("/asset.js", "script").abort.assert_called_once()
+    route("/private.js", "script").abort.assert_called_once()
+    assert requested_paths == ["/robots.txt", "/app.js", "/asset.js", "/private.js"]
+
+
+def test_browser_resource_robots_bounds_timeout_and_caches_failed_origins(
+    test_settings: Settings,
+) -> None:
+    fetch_calls: list[tuple[str, float | None, int | None]] = []
+
+    class RecordingFetcher(SafeHttpFetcher):
+        def fetch(self, url: str, **kwargs):  # type: ignore[override]
+            fetch_calls.append(
+                (url, kwargs.get("timeout_seconds"), kwargs.get("max_retries"))
+            )
+            if url == "https://analytics.example/robots.txt":
+                raise ScannerError("Read timed out")
+            if url == "https://example.com/robots.txt":
+                return FetchedResponse(url, url, 200, {"content-type": "text/plain"}, b"")
+            if url == "https://example.com/app.js":
+                return FetchedResponse(
+                    url,
+                    url,
+                    200,
+                    {"content-type": "application/javascript"},
+                    b"document.title='OK';",
+                )
+            return FetchedResponse(url, url, 404, {}, b"")
+
+    fetcher = RecordingFetcher(settings=test_settings, resolver=public_dns_resolver)
+    robots = RobotsPolicyChecker(
+        fetcher=fetcher,
+        user_agent=test_settings.scanner_user_agent,
+        strict_errors=True,
+        timeout_seconds=2.0,
+        max_retries=0,
+        cache_errors=True,
+    )
+    url = "https://example.com/article"
+    response = FetchedResponse(
+        url=url,
+        final_url=url,
+        status_code=200,
+        headers={"content-type": "text/html"},
+        content=b"<body><div id='root'></div></body>",
+    )
+    browser = PlaywrightFallbackAdapter(settings=test_settings, fetcher=fetcher)
+    handle = browser._route_handler(url, response, fetcher, robots, monotonic() + 20)
+
+    def dispatch(target_url: str, resource_type: str) -> Mock:
+        mock = Mock(
+            request=SimpleNamespace(url=target_url, resource_type=resource_type, method="GET")
+        )
+        handle(mock)
+        return mock
+
+    dispatch("https://example.com/article", "document").fulfill.assert_called_once()
+    dispatch("https://analytics.example/beacon.js", "script").abort.assert_called_once()
+    dispatch("https://analytics.example/second.js", "script").abort.assert_called_once()
+    dispatch("https://example.com/app.js", "script").fulfill.assert_called_once()
+
+    analytics_robots_calls = [
+        call for call in fetch_calls if call[0] == "https://analytics.example/robots.txt"
+    ]
+    assert len(analytics_robots_calls) == 1
+    assert analytics_robots_calls[0][1] is not None and analytics_robots_calls[0][1] <= 2.0
+    assert analytics_robots_calls[0][2] == 0
+
+    # Exporting and seeding preserves both allowed and failed origin caches with zero extra fetches.
+    fetch_calls.clear()
+    seeded_robots = RobotsPolicyChecker(
+        fetcher=fetcher,
+        user_agent=test_settings.scanner_user_agent,
+        strict_errors=True,
+        timeout_seconds=2.0,
+        max_retries=0,
+        cache_errors=True,
+    )
+    seeded_robots.seed_cache(*robots.export_cache())
+    assert seeded_robots.is_allowed("https://example.com/other.js") is True
+    with pytest.raises(ScannerError):
+        seeded_robots.is_allowed("https://analytics.example/third.js")
+    assert fetch_calls == []

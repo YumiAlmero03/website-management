@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Iterator
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -29,6 +30,7 @@ class ExtractedItem:
     extracted_text: str
     published_at: datetime | None
     retrieval_method: str
+    structured_data: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -269,9 +271,12 @@ def _schema_status(value: Any) -> SportsStatus:
     key = value.rsplit("/", 1)[-1] if isinstance(value, str) else ""
     statuses: dict[str, SportsStatus] = {
         "EventScheduled": "scheduled",
-        "EventRescheduled": "scheduled",
+        "EventRescheduled": "rescheduled",
         "EventPostponed": "postponed",
         "EventCancelled": "cancelled",
+        "EventCanceled": "cancelled",
+        "EventCompleted": "completed",
+        "EventInProgress": "live",
     }
     return statuses.get(key, "unknown")
 
@@ -287,13 +292,13 @@ def _schema_event(event: dict[str, Any], base: str) -> ExtractedMatch | None:
     ):
         return None
     url = _clean_url(event.get("url"), base, fallback=False)
-    original_id = _original_id(event.get("identifier") or event.get("@id") or url)
+    original_id = _original_id(event.get("identifier") or event.get("@id"))
     date = event.get("startDate")
     starts_at = _aware_datetime(date)
     if not original_id:
         if not date:
             return None
-        original_id = f"event:{digest(league, away_team.casefold(), home_team.casefold(), date)}"
+        original_id = match_fallback_id(league, away_team, home_team, starts_at or date)
     timezone = starts_at.tzname() if starts_at else None
     return ExtractedMatch(
         url or base,
@@ -308,6 +313,12 @@ def _schema_event(event: dict[str, Any], base: str) -> ExtractedMatch | None:
         _schema_name(event.get("location"), 255) or None,
         reported_date=_plain(date, 100) or None,
     )
+
+
+def match_fallback_id(league: str, team_a: str, team_b: str, start: datetime | str) -> str:
+    teams = sorted(" ".join(team.casefold().split()) for team in (team_a, team_b))
+    instant = start.astimezone(UTC).isoformat() if isinstance(start, datetime) else start
+    return f"event:{digest(league.casefold(), teams, instant)}"
 
 
 def _pba_matches(soup: BeautifulSoup, base: str) -> Iterator[ExtractedMatch]:
@@ -362,19 +373,33 @@ def _pba_matches(soup: BeautifulSoup, base: str) -> Iterator[ExtractedMatch]:
             )
 
 
-def extract_sports(response: FetchedResponse) -> list[ExtractedMatch]:
-    soup = BeautifulSoup(response.text, "html.parser")
-    events = []
+def structured_payloads(response: FetchedResponse, soup: BeautifulSoup) -> Iterator[Any]:
+    """Read public JSON documents and structured data, never executable script bodies."""
+    if response.text.lstrip().startswith(("[", "{")):
+        with suppress(ValueError, RecursionError):
+            yield json.loads(response.text)
+        return
     for script in soup.select('script[type="application/ld+json"]')[:40]:
         try:
-            payload = json.loads(script.string or "")
-            for event in _event_nodes(payload):
-                if match := _schema_event(event, response.final_url):
-                    events.append(match)
-                    if len(events) >= MAX_SPORTS_ITEMS:
-                        return events
+            yield json.loads(script.string or "")
         except (ValueError, RecursionError):
             continue
+
+
+def structured_matches(payloads: list[Any], url: str) -> list[ExtractedMatch]:
+    events = []
+    for payload in payloads:
+        for event in _event_nodes(payload):
+            if match := _schema_event(event, url):
+                events.append(match)
+                if len(events) >= MAX_SPORTS_ITEMS:
+                    return events
+    return events
+
+
+def extract_sports(response: FetchedResponse) -> list[ExtractedMatch]:
+    soup = BeautifulSoup(response.text, "html.parser")
+    events = structured_matches(list(structured_payloads(response, soup)), response.final_url)
     if events:
         return events
     parsed = urlsplit(response.final_url)

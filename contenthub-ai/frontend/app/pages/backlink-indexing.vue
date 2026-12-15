@@ -4,6 +4,7 @@ import {
   ExternalLink,
   FolderKanban,
   Info,
+  Pencil,
   Play,
   RefreshCw,
   RotateCcw,
@@ -28,6 +29,8 @@ import {
   VERIFICATION_STATUS_LABELS,
   backlinkStatusColor,
   buildBacklinkIndexingQuery,
+  formatBacklinkPlatform,
+  formatBacklinkTier,
 } from '~/utils/backlinkIndexing'
 import { extractErrorMessage, formatDateTime } from '~/utils/format'
 
@@ -72,6 +75,8 @@ const selectedIndexNowStatus = ref<string>('')
 const detailModalOpen = ref(false)
 const loadingDetail = ref(false)
 const detail = ref<BacklinkIndexingDetailResponse | null>(null)
+const editModalOpen = ref(false)
+const editingBacklink = ref<BacklinkIndexingItem | null>(null)
 const requestNote = ref('')
 const recordingGoogleRequest = ref(false)
 const submittingSitemap = ref(false)
@@ -276,6 +281,15 @@ async function retryJob() {
       color: 'error',
     })
   }
+}
+
+function openEditUrlModal(item: BacklinkIndexingItem) {
+  editingBacklink.value = item
+  editModalOpen.value = true
+}
+
+function handleBacklinkUpdated() {
+  void loadBacklinks(meta.value.page, false)
 }
 
 async function openDetail(item: BacklinkIndexingItem) {
@@ -557,6 +571,7 @@ onUnmounted(() => {
         class="h-8 rounded-md border border-slate-200 bg-white px-2.5 dark:border-slate-700 dark:bg-slate-950"
       >
         <option value="">All Tiers</option>
+        <option value="unclassified">Unclassified</option>
         <option value="tier_1">Tier 1</option>
         <option value="tier_2">Tier 2</option>
         <option value="tier_3">Tier 3</option>
@@ -660,7 +675,7 @@ onUnmounted(() => {
                 </p>
               </td>
               <td class="px-3 py-2.5 align-top whitespace-nowrap">
-                {{ item.platform_key }}
+                {{ formatBacklinkPlatform(item.platform_key) }}
               </td>
               <td class="px-3 py-2.5 align-top">
                 {{ item.medium_account_name || '—' }}
@@ -675,7 +690,16 @@ onUnmounted(() => {
               </td>
               <td class="px-3 py-2.5 align-top whitespace-nowrap">
                 <UBadge color="neutral" variant="soft" size="xs">
-                  {{ item.backlink_tier.replace('_', ' ').toUpperCase() }}
+                  {{ formatBacklinkTier(item.backlink_tier) }}
+                </UBadge>
+                <UBadge
+                  v-if="item.duplicate_review_required"
+                  color="warning"
+                  variant="subtle"
+                  size="xs"
+                  class="mt-1 block w-fit"
+                >
+                  Duplicate review
                 </UBadge>
               </td>
               <td class="px-3 py-2.5 align-top whitespace-nowrap text-[11px] text-slate-500">
@@ -728,6 +752,16 @@ onUnmounted(() => {
                       <FolderKanban class="h-3.5 w-3.5" />
                     </UButton>
                   </NuxtLink>
+                  <UButton
+                    v-if="item.can_edit_url"
+                    size="xs"
+                    color="neutral"
+                    variant="outline"
+                    @click="openEditUrlModal(item)"
+                  >
+                    <Pencil class="mr-1 h-3 w-3" />
+                    Edit URL
+                  </UButton>
                   <UButton size="xs" color="neutral" variant="outline" @click="openDetail(item)">
                     Details
                   </UButton>
@@ -751,6 +785,12 @@ onUnmounted(() => {
         </div>
       </div>
     </section>
+
+    <AddBacklinkModal
+      v-model:open="editModalOpen"
+      :editing-backlink="editingBacklink"
+      @saved="handleBacklinkUpdated"
+    />
 
     <UModal v-model:open="confirmTwoindexOpen" title="Submit backlinks via 2index">
       <template #body>

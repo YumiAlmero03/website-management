@@ -1,4 +1,5 @@
 from app.models.activity_log import ActivityLog
+from app.models.admin_task import AdminTask
 from app.models.ai_generation_job import AiGenerationJob
 from app.models.ai_generation_log import AiGenerationLog
 from app.models.ai_provider import AiProvider
@@ -14,6 +15,12 @@ from app.models.backlink_indexing import (
 )
 from app.models.banned_word import BannedWord
 from app.models.base import Base
+from app.models.blog_generation import (
+    WebsiteBlogCategory,
+    WebsiteBlogGenerationSettings,
+    WebsiteBlogSlot,
+    WebsiteBlogWeek,
+)
 from app.models.content_approval import ContentApproval, ContentApprovalHistory
 from app.models.content_keyword import ContentKeyword, ContentKeywordRevision
 from app.models.content_revision import ContentRevision
@@ -75,6 +82,7 @@ from app.models.website_knowledge_profile import (
 from app.models.website_scan_item import WebsiteScanItem
 from app.models.website_scan_log import WebsiteScanLog
 from app.models.website_url_rule import WebsiteUrlRule
+from app.models.wordpress_oauth_state import WordPressOAuthState
 
 __all__ = [
     "Medium",
@@ -89,6 +97,7 @@ __all__ = [
     "SportsScheduleItem",
     "ActivityLog",
     "AdminSession",
+    "AdminTask",
     "AiGenerationJob",
     "AiGenerationLog",
     "AiProvider",
@@ -102,6 +111,10 @@ __all__ = [
     "BacklinkIndexingResult",
     "BacklinkRecord",
     "BannedWord",
+    "WebsiteBlogCategory",
+    "WebsiteBlogGenerationSettings",
+    "WebsiteBlogSlot",
+    "WebsiteBlogWeek",
     "IndexingHostVerification",
     "IndexingProviderConfiguration",
     "IndexingSubmissionHistory",
@@ -150,4 +163,5 @@ __all__ = [
     "WebsiteScanItem",
     "WebsiteScanLog",
     "WebsiteUrlRule",
+    "WordPressOAuthState",
 ]

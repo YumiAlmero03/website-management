@@ -612,3 +612,126 @@ def test_website_indexed_count_includes_every_content_type(
     assert {row["content_type"] for row in indexed.json()["items"]} == {
         "homepage", "page", "blog_index",
     }
+
+
+def test_persisted_homepage_discovery_source_succeeds_without_unsupported_method_error(
+    test_settings: Settings,
+    memory_repos: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Persisted `source_type='homepage'` sources created by WebsiteService must scan cleanly."""
+    site = memory_repos["websites"].create(
+        {
+            "category_id": 1,
+            "name": "Homepage Source Site",
+            "brand_name": "Homepage Source Brand",
+            "domain": "example.com",
+            "website_type": "custom_php",
+            "discovery_method": "auto",
+            "scan_interval_minutes": 360,
+        }
+    )
+    # Mirror WebsiteService._sync_configured_sources() creating the default homepage source.
+    homepage_source = memory_repos["sources"].upsert_source(
+        website_id=site.id,
+        source_type="homepage",
+        endpoint_url="https://example.com/",
+        is_enabled=True,
+    )
+
+    homepage_html = (
+        "<!doctype html><html><head><title>Example Home</title></head>"
+        "<body><header><nav><a href='/about'>About Us</a></nav></header>"
+        "<main><h1>Example Home</h1><p>Main homepage body content for scanning.</p>"
+        "<a href='/blog/getting-started'>Getting Started</a></main></body></html>"
+    )
+    about_html = (
+        "<!doctype html><html><head><title>About Us</title></head>"
+        "<body><main><h1>About Us</h1>"
+        "<p>About page body text for extraction.</p></main></body></html>"
+    )
+    post_html = (
+        "<!doctype html><html><head><title>Getting Started</title></head>"
+        "<body><article><h1>Getting Started</h1>"
+        "<p>Complete guide body text for homepage link discovery verification.</p>"
+        "</article></body></html>"
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "https://example.com/robots.txt":
+            return httpx.Response(200, text="User-agent: *\nAllow: /\n")
+        if url == "https://example.com/":
+            return httpx.Response(
+                200, text=homepage_html, headers={"Content-Type": "text/html"}
+            )
+        if url == "https://example.com/about":
+            return httpx.Response(
+                200, text=about_html, headers={"Content-Type": "text/html"}
+            )
+        if url == "https://example.com/blog/getting-started":
+            return httpx.Response(
+                200, text=post_html, headers={"Content-Type": "text/html"}
+            )
+        return httpx.Response(404)
+
+    monkeypatch.setattr(ScanExecutorService, "_guardian_status", lambda self: ("normal", False))
+    executor = ScanExecutorService(
+        settings=test_settings,
+        website_repo=memory_repos["websites"],
+        source_config_repo=memory_repos["sources"],
+        content_repo=memory_repos["contents"],
+        scan_log_repo=memory_repos["scans"],
+        media_repo=memory_repos["media"],
+        activity_repo=memory_repos["activities"],
+        health_service=HealthService(settings=test_settings),
+        settings_service=SettingsService(
+            settings=test_settings,
+            settings_repo=memory_repos["settings"],
+            activity_repo=memory_repos["activities"],
+        ),
+        fetcher=SafeHttpFetcher(
+            settings=test_settings,
+            resolver=public_dns_resolver,
+            transport=httpx.MockTransport(handler),
+        ),
+        dispatcher=lambda _sid: None,
+    )
+
+    scan = executor.enqueue_scan(site.id, trigger_type="manual", dispatch=False)
+    result = executor.execute_scan(scan.id)
+
+    assert result.status == "completed"
+    assert result.sources_failed == []
+    assert any(
+        entry.get("source_type") == "homepage"
+        and entry.get("endpoint") == "https://example.com/"
+        and entry.get("status") == 200
+        for entry in result.sources_completed
+    )
+    updated_source = memory_repos["sources"].get_source(homepage_source.id)
+    assert updated_source is not None
+    assert updated_source.source_type == "homepage"
+    assert updated_source.last_status_code == 200
+    assert updated_source.last_error is None
+    assert updated_source.last_success_at is not None
+    assert updated_source.last_urls_found == 2
+
+    discovered_urls = {
+        row.url for row in memory_repos["contents"].list_for_website(site.id)
+    }
+    assert {
+        "https://example.com/",
+        "https://example.com/about",
+        "https://example.com/blog/getting-started",
+    }.issubset(discovered_urls)
+
+    # Also verify single_source_only with discovery_method='homepage' uses HtmlDiscoveryAdapter.
+    memory_repos["websites"].update(
+        site.id, {"discovery_method": "homepage", "single_source_only": True}
+    )
+    scan_single = executor.enqueue_scan(site.id, trigger_type="manual", dispatch=False)
+    result_single = executor.execute_scan(scan_single.id)
+    assert result_single.status == "completed"
+    assert result_single.sources_failed == []
+

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from uuid import uuid4
@@ -360,6 +361,20 @@ def test_random_weekly_plan_picks_real_pba_schedule_and_pcgamer_rss_with_natural
             )
             assert len(pba_matches) == 1
             cs_service._upsert_match(pba_src.id, pba_matches[0], method="http_schedule", now=now)
+            db.flush()
+            editorial_repo = SQLAlchemyEditorialRepository(db)
+            assert not editorial_repo.available_source_items(
+                [pba_src.id], 0, now - timedelta(days=30), publication_at=now
+            )
+            # Confirm the year, time and status before planning any preview.
+            confirmed = replace(
+                pba_matches[0],
+                starts_at=(now + timedelta(days=21)).replace(tzinfo=UTC),
+                status="scheduled",
+                reported_date=None,
+                reported_time=None,
+            )
+            cs_service._upsert_match(pba_src.id, confirmed, method="manual", now=now)
 
             rss_items = extract_feed(
                 FetchedResponse(
@@ -437,11 +452,9 @@ def test_random_weekly_plan_picks_real_pba_schedule_and_pcgamer_rss_with_natural
             )
             db.commit()
 
-            editorial_repo = SQLAlchemyEditorialRepository(db)
             avail = editorial_repo.available_source_items(
-                source_ids, tg_med.id, now - timedelta(days=30)
+                source_ids, tg_med.id, now - timedelta(days=30), publication_at=now
             )
-            # BOTH the PBA schedule match (unknown/reported_date) and Arkham Horror RSS item appear!
             assert len(avail) == 2
             assert any("GINEBRA" in it.title and "TNT" in it.title for it in avail)
             assert any("Arkham Horror" in it.title for it in avail)
@@ -518,7 +531,9 @@ def test_random_weekly_plan_picks_real_pba_schedule_and_pcgamer_rss_with_natural
             # Verify natural offline fallback when LocalAI returns []
             monkeypatch.setattr(LocalAiProvider, "generate_random_topics", lambda *_a, **_kw: [])
             offline_cands = ed_service._gather_random_candidates(
-                site.id, None, fb_med, 2, {}, week_tag="2026-W51"
+                site.id, None, SimpleNamespace(
+                    id=0, category="social", ai_instructions=None, notes=None,
+                ), 2, {}, week_tag="2026-W51", publication_at=base_mon,
             )
             assert len(offline_cands) == 2
             pba_cand = next(c for c in offline_cands if c["content_source_id"] == pba_src.id)

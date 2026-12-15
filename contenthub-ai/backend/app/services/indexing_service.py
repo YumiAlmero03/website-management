@@ -1450,6 +1450,31 @@ class IndexingService:
         )
         return unique
 
+    def queue_published_blog_inspection(self, website_id: int, content_id: int) -> None:
+        website = self.db.get(Website, website_id, with_for_update=True)
+        content = self.db.get(WebsiteContent, content_id)
+        if (
+            not self._has_verified_credentials(website) or content is None
+            or content.website_id != website_id or content.is_excluded
+            or content.google_index_status in {"indexed", "queued", "pending"}
+            or not self._property_authorizes(website, content.url)
+            or self._active_indexing_job(website_id) is not None
+            or self._remaining_daily_inspection_budget() <= 0
+        ):
+            self.db.rollback()
+            return
+        job = self._create_indexing_job(
+            website_id, [content], job_uuid=f"fullscan-blog-{uuid.uuid4().hex[:16]}",
+            mark_queued=False,
+        )
+        try:
+            self._dispatch_job(job.id)
+        except OSError:
+            job.status = "failed"
+            job.error_message = "The indexing inspection worker could not start."
+            self.db.commit()
+            raise
+
     def inspect_after_full_scan(
         self,
         website_id: int,

@@ -3,11 +3,25 @@ from __future__ import annotations
 from unittest.mock import Mock
 
 import httpx
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 from app.config import Settings
 from app.core.dependencies import get_backlink_indexing_service
+from app.core.exceptions import ConflictError, ValidationAppError
+from app.schemas.backlink_indexing import (
+    BacklinkBankCreateRequest,
+    BacklinkUrlUpdateRequest,
+    MediumBacklinkAvailabilityResponse,
+    MediumBacklinkCreateRequest,
+)
+from app.services.backlink_indexing.backlink_bank_sync import (
+    DUPLICATE_MANUAL_PLATFORM_MESSAGE,
+    infer_platform_key_from_host,
+    validate_manual_backlink_url,
+)
 from app.services.backlink_indexing.gsc_provider import (
     GoogleInspectionOutcome,
     GoogleSearchConsoleCoordinator,
@@ -349,3 +363,220 @@ def test_backlink_indexing_endpoints_require_auth_and_csrf(
         ).status_code
         == 403
     )
+    assert anon.post(
+        "/api/v1/mediums/1/backlinks",
+        json={"website_id": 1, "url": "https://forum.example.org/post-1"},
+    ).status_code == 401
+    assert authed.post(
+        "/api/v1/mediums/1/backlinks",
+        json={"website_id": 1, "url": "https://forum.example.org/post-1"},
+    ).status_code == 403
+    assert authed.post(
+        "/api/v1/websites/1/backlink-bank",
+        json={"url": "https://forum.example.org/post-1"},
+    ).status_code == 403
+    assert anon.get("/api/v1/mediums/1/backlink-availability").status_code == 401
+    assert anon.patch(
+        "/api/v1/backlink-indexing/1",
+        json={"url": "https://linktr.ee/brand-updated"},
+    ).status_code == 401
+    assert authed.patch(
+        "/api/v1/backlink-indexing/1",
+        json={"url": "https://linktr.ee/brand-updated"},
+    ).status_code == 403
+
+
+def test_simplified_manual_backlink_validation_schemas_and_platform_inference() -> None:
+    # Simplified payloads require only URL (and website_id on medium endpoint) and default tier=None
+    site_req = BacklinkBankCreateRequest(url="https://blog.example.org/review#top")
+    assert site_req.referring_url == "https://blog.example.org/review#top"
+    assert site_req.backlink_tier is None
+    assert site_req.destination_url is None
+    assert site_req.anchor_text is None
+    assert site_req.platform_key is None
+
+    med_req = MediumBacklinkCreateRequest(website_id=7, url="https://www.quora.com/answer-1")
+    assert med_req.website_id == 7
+    assert med_req.referring_url == "https://www.quora.com/answer-1"
+
+    with pytest.raises(ValidationError):
+        BacklinkBankCreateRequest()
+    with pytest.raises(ValidationError):
+        MediumBacklinkCreateRequest(website_id=7)
+
+    # URL normalization and public host checks
+    norm, host = validate_manual_backlink_url("  HTTPS://Blog.Example.ORG/post-1#section  ")
+    assert norm == "https://blog.example.org/post-1"
+    assert host == "blog.example.org"
+
+    for bad_url in (
+        "",
+        "ftp://example.com/file",
+        "javascript:alert(1)",
+        "https://localhost/admin",
+        "http://127.0.0.1/internal",
+        "http://192.168.1.50/post",
+        "http://169.254.169.254/latest/meta-data",
+        "https://intranet/post",
+        "https://user:pass@example.com/post",
+        "https://example.com/has space",
+    ):
+        with pytest.raises(ValidationAppError):
+            validate_manual_backlink_url(bad_url)
+
+    assert infer_platform_key_from_host("www.quora.com") == "quora"
+    assert infer_platform_key_from_host("linktr.ee") == "linktree"
+    assert infer_platform_key_from_host("magly.co") == "magly"
+    assert infer_platform_key_from_host("telegra.ph") == "telegraph"
+    assert infer_platform_key_from_host("mybrand.wordpress.com") == "wordpress_com"
+    assert infer_platform_key_from_host("independent-directory.example.org") == "unclassified"
+
+    edit_req = BacklinkUrlUpdateRequest(url="https://linktr.ee/new-handle")
+    assert edit_req.referring_url == "https://linktr.ee/new-handle"
+    with pytest.raises(ValidationError):
+        BacklinkUrlUpdateRequest()
+
+
+def test_technical_inspector_discovers_root_site_and_parent_tier_links_without_destination_url(
+    test_settings: Settings,
+) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("/robots.txt"):
+            return httpx.Response(200, text="User-agent: *\nAllow: /\n")
+        if url == "https://partner-blog.example.org/tier1-article":
+            return httpx.Response(
+                200,
+                text=(
+                    "<html><body><article>"
+                    '<a href="https://www.mybrand.com/guides/seo" rel="ugc">SEO Playbook</a>'
+                    "</article></body></html>"
+                ),
+                headers={"content-type": "text/html"},
+            )
+        if url == "https://bookmark.example.net/tier2-mention":
+            return httpx.Response(
+                200,
+                text=(
+                    "<html><body><p>Read more at "
+                    '<a href="https://partner-blog.example.org/tier1-article">Partner Review</a>'
+                    "</p></body></html>"
+                ),
+                headers={"content-type": "text/html"},
+            )
+        if url == "https://unrelated.example.net/no-link":
+            return httpx.Response(
+                200,
+                text='<html><body><a href="https://other-site.example.com/">Other</a></body></html>',
+                headers={"content-type": "text/html"},
+            )
+        return httpx.Response(404)
+
+    fetcher = SafeHttpFetcher(
+        settings=test_settings,
+        resolver=lambda _host, _port: ["93.184.216.34"],
+        transport=httpx.MockTransport(respond),
+    )
+    try:
+        # 1. Direct link to target website domain verifies & infers Tier 1
+        t1 = inspect_backlink_url(
+            url="https://partner-blog.example.org/tier1-article",
+            destination_url=None,
+            settings=test_settings,
+            fetcher=fetcher,
+            root_website_domain="mybrand.com",
+        )
+        assert t1.backlink_verification_status == "verified"
+        assert t1.backlink_found is True
+        assert t1.found_destination_url == "https://www.mybrand.com/guides/seo"
+        assert t1.found_anchor_text == "SEO Playbook"
+        assert t1.found_link_rel == "ugc"
+        assert t1.inferred_backlink_tier == "tier_1"
+        assert t1.matched_parent_backlink_id is None
+
+        # 2. Link to existing Tier 1 backlink verifies & infers Tier 2 + parent link
+        t2 = inspect_backlink_url(
+            url="https://bookmark.example.net/tier2-mention",
+            destination_url=None,
+            settings=test_settings,
+            fetcher=fetcher,
+            root_website_domain="mybrand.com",
+            known_backlink_targets={
+                "https://partner-blog.example.org/tier1-article": (101, "tier_1")
+            },
+        )
+        assert t2.backlink_verification_status == "verified"
+        assert t2.backlink_found is True
+        assert t2.found_destination_url == "https://partner-blog.example.org/tier1-article"
+        assert t2.found_anchor_text == "Partner Review"
+        assert t2.matched_parent_backlink_id == 101
+        assert t2.inferred_backlink_tier == "tier_2"
+
+        # 3. Page without link to root domain or known backlinks stays unclassified & not_found
+        missing = inspect_backlink_url(
+            url="https://unrelated.example.net/no-link",
+            destination_url=None,
+            settings=test_settings,
+            fetcher=fetcher,
+            root_website_domain="mybrand.com",
+            known_backlink_targets={
+                "https://partner-blog.example.org/tier1-article": (101, "tier_1")
+            },
+        )
+        assert missing.backlink_verification_status == "not_found"
+        assert missing.backlink_found is False
+        assert missing.inferred_backlink_tier is None
+        assert missing.matched_parent_backlink_id is None
+    finally:
+        fetcher.close()
+
+
+def test_medium_backlink_endpoint_passes_path_medium_id_and_surfaces_duplicate_conflict(
+    app: FastAPI,
+    auth_client: tuple[TestClient, str],
+) -> None:
+    mock_service = Mock()
+    mock_service.create_medium_backlink.side_effect = ConflictError(
+        DUPLICATE_MANUAL_PLATFORM_MESSAGE
+    )
+    mock_service.get_medium_backlink_availability.return_value = (
+        MediumBacklinkAvailabilityResponse(
+            medium_id=42,
+            platform_id=13,
+            platform_key="linktree",
+            platform_name="Linktree",
+            category="manual",
+            registered_website_ids=[9],
+            existing_backlinks=[],
+        )
+    )
+    app.dependency_overrides[get_backlink_indexing_service] = lambda: mock_service
+
+    client, csrf = auth_client
+    avail = client.get("/api/v1/mediums/42/backlink-availability")
+    assert avail.status_code == 200
+    assert avail.json()["registered_website_ids"] == [9]
+    assert avail.json()["platform_key"] == "linktree"
+
+    resp = client.post(
+        "/api/v1/mediums/42/backlinks",
+        headers={"X-CSRF-Token": csrf},
+        json={"website_id": 9, "url": "https://linktr.ee/brand-1"},
+    )
+    assert resp.status_code == 409
+    assert resp.json()["detail"] == DUPLICATE_MANUAL_PLATFORM_MESSAGE
+    args = mock_service.create_medium_backlink.call_args.args
+    assert args[0] == 42
+    assert args[1].website_id == 9
+    assert args[1].referring_url == "https://linktr.ee/brand-1"
+
+    mock_service.update_backlink_url.side_effect = ConflictError(
+        DUPLICATE_MANUAL_PLATFORM_MESSAGE
+    )
+    patch_resp = client.patch(
+        "/api/v1/backlink-indexing/55",
+        headers={"X-CSRF-Token": csrf},
+        json={"url": "https://linktr.ee/brand-2"},
+    )
+    assert patch_resp.status_code == 409
+    assert patch_resp.json()["detail"] == DUPLICATE_MANUAL_PLATFORM_MESSAGE

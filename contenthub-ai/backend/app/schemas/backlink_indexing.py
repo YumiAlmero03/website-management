@@ -3,13 +3,13 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from app.schemas.common import PaginationMeta
 
 MAX_TWOINDEX_PROJECT_ID = (1 << 53) - 1
 BacklinkRunMode = Literal["standard", "twoindex"]
-BacklinkTier = Literal["tier_1", "tier_2", "tier_3"]
+BacklinkTier = Literal["unclassified", "tier_1", "tier_2", "tier_3"]
 GoogleIndexStatus = Literal[
     "not_checked",
     "checking",
@@ -77,6 +77,9 @@ class BacklinkIndexingItem(BaseModel):
     parent_backlink_id: int | None = None
     medium_id: int | None = None
     medium_account_name: str | None = None
+    manual_platform_id: int | None = None
+    duplicate_review_required: bool = False
+    can_edit_url: bool = False
     platform_key: str
     referring_url: str
     referring_host: str
@@ -214,14 +217,70 @@ class SubmitSitemapResponse(BaseModel):
 
 
 class BacklinkBankCreateRequest(BaseModel):
-    referring_url: str = Field(min_length=8, max_length=2048)
+    referring_url: str | None = Field(default=None, min_length=8, max_length=2048)
+    url: str | None = Field(default=None, min_length=8, max_length=2048)
     destination_url: str | None = Field(default=None, max_length=2048)
     target_content_id: int | None = Field(default=None, gt=0)
     anchor_text: str | None = Field(default=None, max_length=255)
-    backlink_tier: BacklinkTier = "tier_1"
+    backlink_tier: BacklinkTier | None = None
     medium_id: int | None = Field(default=None, gt=0)
     parent_backlink_id: int | None = Field(default=None, gt=0)
     platform_key: str | None = Field(default=None, max_length=64)
+
+    @model_validator(mode="after")
+    def _resolve_url(self) -> BacklinkBankCreateRequest:
+        resolved = (self.referring_url or self.url or "").strip()
+        if not resolved:
+            raise ValueError("Published backlink URL is required.")
+        self.referring_url = resolved
+        self.url = resolved
+        return self
+
+
+class MediumBacklinkCreateRequest(BaseModel):
+    website_id: int = Field(gt=0)
+    url: str | None = Field(default=None, min_length=8, max_length=2048)
+    referring_url: str | None = Field(default=None, min_length=8, max_length=2048)
+
+    @model_validator(mode="after")
+    def _resolve_url(self) -> MediumBacklinkCreateRequest:
+        resolved = (self.referring_url or self.url or "").strip()
+        if not resolved:
+            raise ValueError("Published backlink URL is required.")
+        self.referring_url = resolved
+        self.url = resolved
+        return self
+
+
+class BacklinkUrlUpdateRequest(BaseModel):
+    url: str | None = Field(default=None, min_length=8, max_length=2048)
+    referring_url: str | None = Field(default=None, min_length=8, max_length=2048)
+
+    @model_validator(mode="after")
+    def _resolve_url(self) -> BacklinkUrlUpdateRequest:
+        resolved = (self.referring_url or self.url or "").strip()
+        if not resolved:
+            raise ValueError("Published backlink URL is required.")
+        self.referring_url = resolved
+        self.url = resolved
+        return self
+
+
+class ExistingManualPlatformBacklink(BaseModel):
+    backlink_id: int
+    website_id: int
+    referring_url: str
+    duplicate_review_required: bool = False
+
+
+class MediumBacklinkAvailabilityResponse(BaseModel):
+    medium_id: int
+    platform_id: int
+    platform_key: str
+    platform_name: str
+    category: str
+    registered_website_ids: list[int] = Field(default_factory=list)
+    existing_backlinks: list[ExistingManualPlatformBacklink] = Field(default_factory=list)
 
 
 class BacklinkBankListResponse(BaseModel):

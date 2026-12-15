@@ -1602,7 +1602,7 @@ onMounted(async () => {
             <div class="flex flex-wrap gap-1">
               <!-- Approval Workflow -->
               <UButton
-                v-if="!['approved', 'generation_failed', 'needs_review'].includes(post.status)"
+                v-if="!['approved', 'generation_failed', 'needs_review', 'awaiting_source_update'].includes(post.status)"
                 color="success"
                 variant="subtle"
                 size="xs"

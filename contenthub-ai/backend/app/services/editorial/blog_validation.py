@@ -8,8 +8,12 @@ from typing import Any
 
 from app.core.logging import get_logger
 from app.services.editorial.blog_links import (
+    BLOG_TYPE,
     MAX_BLOG_INTERNAL_LINKS,
     MIN_BLOG_INTERNAL_LINKS,
+    PAGE_TYPES,
+    WEBSITE_BLOG_INTERNAL_LINKS,
+    WEBSITE_BLOG_LINKS_PER_TYPE,
     BlogLink,
     anchor_identity,
     descriptive_anchor,
@@ -99,6 +103,7 @@ def validate_blog_article(
     verified_reference_urls: Sequence[str] | None = None,
     legacy_internal_links: bool = False,
     minimum_word_count: int = 0,
+    website_blog: bool = False,
 ) -> list[str]:
     issues = validate_blog_titles(
         seo_title=seo_title, blog_title=blog_title, primary_keyword=primary_keyword
@@ -107,6 +112,16 @@ def validate_blog_article(
         issues.append("The article generation provider returned an incomplete response.")
     if not markdown.strip():
         return [*issues, "The Markdown article is empty."]
+
+    if website_blog:
+        first_line, _, body = markdown.lstrip().partition("\n")
+        heading = _HEADING.fullmatch(first_line)
+        if not heading or heading.group(1) != "#":
+            issues.append("Start the article with exactly one H1.")
+        else:
+            if heading.group(2).strip() != blog_title.strip():
+                issues.append("The H1 must match the blog title.")
+            markdown = body
 
     intro, *sections = _sections(markdown)
     intro_paragraphs, intro_list_items = _paragraphs(intro)
@@ -171,6 +186,7 @@ def validate_blog_article(
             approved_links,
             verified_reference_urls,
             legacy_internal_links=legacy_internal_links,
+            website_blog=website_blog,
         )
     )
     if _PLACEHOLDER.search(markdown):
@@ -285,6 +301,7 @@ def _link_issues(
     verified_reference_urls: Sequence[str] | None,
     *,
     legacy_internal_links: bool,
+    website_blog: bool,
 ) -> list[str]:
     issues = []
     approved: dict[str, tuple[str, str]] = {}
@@ -334,9 +351,19 @@ def _link_issues(
         issues.append("Write each link as [descriptive anchor text](absolute URL) in Markdown.")
     minimum = 3 if legacy_internal_links else MIN_BLOG_INTERNAL_LINKS
     maximum = 5 if legacy_internal_links else MAX_BLOG_INTERNAL_LINKS
+    if website_blog:
+        minimum = maximum = WEBSITE_BLOG_INTERNAL_LINKS
+        pages = sum(kind in PAGE_TYPES for kind in kinds)
+        posts = kinds.count(BLOG_TYPE)
+        if pages != WEBSITE_BLOG_LINKS_PER_TYPE or posts != WEBSITE_BLOG_LINKS_PER_TYPE:
+            issues.append(
+                "Include 2 regular or game page links and 2 blog post links. "
+                f"Found {pages} pages and {posts} posts."
+            )
     if not (minimum <= len(internal) <= maximum) or len(set(internal)) != len(internal):
+        required = str(minimum) if minimum == maximum else f"{minimum} to {maximum}"
         issues.append(
-            f"Use {minimum} to {maximum} distinct internal "
+            f"Use {required} distinct internal "
             f"Markdown links. Found {len(internal)} links across {len(set(internal))} URLs."
         )
     if (

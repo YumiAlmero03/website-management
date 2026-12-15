@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from pathlib import Path
+from threading import Barrier
 from types import SimpleNamespace
 from typing import Any
 from urllib.parse import unquote
@@ -19,7 +21,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, delete, select
+from sqlalchemy import create_engine, delete, select, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import BACKEND_ROOT
@@ -28,6 +30,7 @@ from app.core.dependencies import (
     get_db_health_checker,
     get_db_session,
 )
+from app.core.exceptions import ConflictError, ValidationAppError
 from app.core.security import encrypt_secret
 from app.database import DatabaseDiagnostic
 from app.main import create_app
@@ -60,13 +63,16 @@ from app.models.website import Website
 from app.models.website_content import WebsiteContent
 from app.schemas.backlink_indexing import (
     BacklinkBankCreateRequest,
+    BacklinkUrlUpdateRequest,
     GeneralIndexingSettingsPayload,
     GoogleConfigCreate,
     IndexNowConfigCreate,
+    MediumBacklinkCreateRequest,
     RunBacklinkIndexingRequest,
 )
 from app.services.automation_handlers import HANDLER_CATALOG, HandlerRegistry
 from app.services.backlink_indexing.backlink_bank_sync import (
+    DUPLICATE_MANUAL_PLATFORM_MESSAGE,
     sync_backlink_bank_from_publications,
 )
 from app.services.backlink_indexing.service import BacklinkIndexingManagerService
@@ -1124,5 +1130,652 @@ def test_integrations_workflow_summary_filters_rate_limit_guardian_and_automatio
                 medium_ids=medium_ids,
                 user_ids=user_ids,
                 setting_keys=setting_keys,
+            )
+    engine.dispose()
+
+
+@pytest.mark.mysql
+def test_simplified_manual_backlink_registration_mediums_bank_dedupe_and_indexing() -> None:
+    """End-to-end MySQL test for simplified Manual Medium & Website Backlink Bank registration."""
+    settings, sessions, engine = _setup_mysql_session_factory()
+    suffix = uuid4().hex[:8]
+    website_ids: list[int] = []
+    medium_ids: list[int] = []
+    job_ids: list[int] = []
+    provider_ids: list[int] = []
+
+    site_domain = f"brand-{suffix}.example.test"
+    other_domain = f"second-{suffix}.example.test"
+    manual_url = f"https://www.quora.com/answer-{suffix}"
+    bank_tier2_url = f"https://directory-{suffix}.example.org/listing-1"
+    unlinked_url = f"https://random-forum-{suffix}.example.net/post-9"
+
+    def tech_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("/robots.txt"):
+            return httpx.Response(200, text="User-agent: *\nAllow: /\n")
+        if url == manual_url:
+            return httpx.Response(
+                200,
+                text=(
+                    f'<html><body><a href="https://{site_domain}/guides/start" rel="nofollow">'
+                    "Start Guide</a></body></html>"
+                ),
+                headers={"content-type": "text/html"},
+            )
+        if url == bank_tier2_url:
+            return httpx.Response(
+                200,
+                text=(
+                    f'<html><body><a href="{manual_url}">Quora Answer</a></body></html>'
+                ),
+                headers={"content-type": "text/html"},
+            )
+        if url == unlinked_url:
+            return httpx.Response(
+                200,
+                text="<html><body><p>No backlink present here.</p></body></html>",
+                headers={"content-type": "text/html"},
+            )
+        return httpx.Response(404)
+
+    with sessions() as db:
+        try:
+            site = Website(
+                name=f"Brand Site {suffix}",
+                domain=site_domain,
+                brand_name="BrandOne",
+                website_type="wordpress",
+            )
+            other_site = Website(
+                name=f"Second Site {suffix}",
+                domain=other_domain,
+                brand_name="BrandTwo",
+                website_type="wordpress",
+            )
+            db.add_all([site, other_site])
+            db.flush()
+            website_ids.extend([site.id, other_site.id])
+
+            mp_manual = _get_or_create_medium_platform(db, "manual", "quora", "Quora")
+            mp_editorial = _get_or_create_medium_platform(db, "editorial", "wordpress", "WordPress")
+
+            manual_medium = Medium(
+                platform_id=mp_manual.id, account_name=f"Quora Manual {suffix}"
+            )
+            archived_manual = Medium(
+                platform_id=mp_manual.id,
+                account_name=f"Archived Manual {suffix}",
+                is_archived=True,
+                is_active=False,
+            )
+            editorial_medium = Medium(
+                platform_id=mp_editorial.id, account_name=f"WP Editorial {suffix}"
+            )
+            db.add_all([manual_medium, archived_manual, editorial_medium])
+            db.flush()
+            medium_ids.extend([manual_medium.id, archived_manual.id, editorial_medium.id])
+            db.commit()
+
+            fetcher = SafeHttpFetcher(
+                settings=settings,
+                resolver=_public_dns,
+                transport=httpx.MockTransport(tech_handler),
+            )
+            svc = BacklinkIndexingManagerService(
+                db=db,
+                settings=settings,
+                fetcher=fetcher,
+                health_service=SimpleNamespace(
+                    get_system_resources=lambda: SimpleNamespace(guardian_status="normal"),
+                ),
+            )
+
+            # 1. Manual medium registration automatically binds medium_id + platform_key and leaves
+            # unknown metadata unclassified & Not Checked
+            med_item = svc.create_medium_backlink(
+                manual_medium.id,
+                MediumBacklinkCreateRequest(website_id=site.id, url=manual_url),
+            )
+            assert med_item.root_website_id == site.id
+            assert med_item.medium_id == manual_medium.id
+            assert med_item.medium_account_name == manual_medium.account_name
+            assert med_item.platform_key == "quora"
+            assert med_item.backlink_tier == "unclassified"
+            assert med_item.destination_url is None
+            assert med_item.anchor_text is None
+            assert med_item.published_at is None
+            assert med_item.backlink_verification_status == "not_checked"
+            assert med_item.google_index_status == "not_checked"
+
+            # Non-manual medium & archived manual medium are rejected cleanly
+            with pytest.raises(ValidationAppError):
+                svc.create_medium_backlink(
+                    editorial_medium.id,
+                    MediumBacklinkCreateRequest(website_id=site.id, url=bank_tier2_url),
+                )
+            with pytest.raises(ConflictError):
+                svc.create_medium_backlink(
+                    archived_manual.id,
+                    MediumBacklinkCreateRequest(website_id=site.id, url=bank_tier2_url),
+                )
+
+            # 2. Simplified Website Backlink Bank registration requires only URL
+            bank_item = svc.create_website_backlink(
+                site.id,
+                BacklinkBankCreateRequest(url=bank_tier2_url),
+            )
+            assert bank_item.root_website_id == site.id
+            assert bank_item.medium_id is None
+            assert bank_item.platform_key == "unclassified"
+            assert bank_item.backlink_tier == "unclassified"
+            assert bank_item.backlink_verification_status == "not_checked"
+            assert bank_item.google_index_status == "not_checked"
+
+            unlinked_item = svc.create_website_backlink(
+                site.id,
+                BacklinkBankCreateRequest(url=unlinked_url),
+            )
+            assert unlinked_item.backlink_tier == "unclassified"
+
+            # 3. Duplicate prevention for same (website, URL) across both entry points
+            with pytest.raises(ConflictError) as exc_same_platform:
+                svc.create_medium_backlink(
+                    manual_medium.id,
+                    MediumBacklinkCreateRequest(website_id=site.id, url=manual_url),
+                )
+            assert str(exc_same_platform.value) == DUPLICATE_MANUAL_PLATFORM_MESSAGE
+            with pytest.raises(ConflictError):
+                svc.create_website_backlink(
+                    site.id, BacklinkBankCreateRequest(url=f"{bank_tier2_url}#duplicate")
+                )
+
+            # Same URL for a DIFFERENT website is permitted
+            other_site_item = svc.create_medium_backlink(
+                manual_medium.id,
+                MediumBacklinkCreateRequest(website_id=other_site.id, url=manual_url),
+            )
+            assert other_site_item.root_website_id == other_site.id
+            assert other_site_item.medium_id == manual_medium.id
+
+            # 4. Newly registered records immediately appear in Backlink Bank and Backlink Indexing
+            bank_list = svc.list_website_backlink_bank(site.id)
+            assert {item.referring_url for item in bank_list.items} == {
+                manual_url,
+                bank_tier2_url,
+                unlinked_url,
+            }
+            indexing_list = svc.list_backlinks(
+                website_id=site.id, backlink_tier="unclassified", sync_first=False
+            )
+            assert indexing_list.meta.total_items == 3
+
+            # 5. Run Indexing automatically picks up newly registered URLs, verifies links,
+            # auto-populates discovered metadata, and leaves unverified URLs unclassified
+            job1 = svc.start_run(
+                RunBacklinkIndexingRequest(website_id=site.id),
+                execute_inline=True,
+            )
+            job_ids.append(job1.id)
+            assert job1.status == "completed"
+            assert job1.processed_count == 3
+
+            after1 = {
+                item.referring_url: item
+                for item in svc.list_backlinks(website_id=site.id, sync_first=False).items
+            }
+            # Quora answer links directly to brand site -> verified + Tier 1 + destination/anchor
+            assert after1[manual_url].backlink_verification_status == "verified"
+            assert after1[manual_url].destination_url == f"https://{site_domain}/guides/start"
+            assert after1[manual_url].anchor_text == "Start Guide"
+            assert after1[manual_url].link_rel == "nofollow"
+            assert after1[manual_url].backlink_tier == "tier_1"
+            assert after1[manual_url].google_index_status == "not_verifiable"
+            assert after1[manual_url].indexnow_status == "unsupported"
+
+            # Directory links to the Quora backlink -> verified + parent linked
+            assert after1[bank_tier2_url].backlink_verification_status == "verified"
+            assert after1[bank_tier2_url].parent_backlink_id == med_item.id
+            assert after1[bank_tier2_url].destination_url == manual_url
+
+            # Unlinked forum post -> not_found and remains unclassified (no false Tier 1!)
+            assert after1[unlinked_url].backlink_verification_status == "not_found"
+            assert after1[unlinked_url].backlink_tier == "unclassified"
+            assert after1[unlinked_url].google_index_status == "not_verifiable"
+            fetcher.close()
+        finally:
+            _cleanup_fixtures(
+                db,
+                website_ids=website_ids,
+                provider_ids=provider_ids,
+                job_ids=job_ids,
+                medium_ids=medium_ids,
+            )
+    engine.dispose()
+
+
+@pytest.mark.mysql
+def test_manual_platform_uniqueness_concurrency_edit_reset_and_historical_duplicates() -> None:
+    """Verify unique (website, Manual platform), concurrency, URL edit reset, and scope."""
+    settings, sessions, engine = _setup_mysql_session_factory()
+    suffix = uuid4().hex[:8]
+    website_ids: list[int] = []
+    medium_ids: list[int] = []
+    job_ids: list[int] = []
+    provider_ids: list[int] = []
+    created_platform_ids: list[int] = []
+
+    web1_domain = f"web1-{suffix}.example.test"
+    web2_domain = f"web2-{suffix}.example.test"
+    lt_url_1 = f"https://linktr.ee/brand-one-{suffix}"
+    lt_url_2 = f"https://linktr.ee/brand-two-{suffix}"
+    lt_url_3 = f"https://linktr.ee/brand-three-{suffix}"
+    lt_url_updated = f"https://linktr.ee/brand-one-v2-{suffix}"
+    magly_url_a = f"https://magly.co/p/{suffix}-a"
+    magly_url_b = f"https://magly.co/p/{suffix}-b"
+    email_url_1 = f"https://newsletter-{suffix}.example.org/issue-1"
+    email_url_2 = f"https://newsletter-{suffix}.example.org/issue-2"
+    custom_key = f"beacons_{suffix}"
+    custom_url_1 = f"https://beacons{suffix}.ai/brand-one"
+    custom_url_2 = f"https://beacons{suffix}.ai/brand-one-alt"
+
+    def tech_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("/robots.txt"):
+            return httpx.Response(200, text="User-agent: *\nAllow: /\n")
+        if url in {lt_url_1, lt_url_updated}:
+            return httpx.Response(
+                200,
+                text=(
+                    f'<html><body><a href="https://{web1_domain}/" rel="noopener">'
+                    "Web 1 Home</a></body></html>"
+                ),
+                headers={"content-type": "text/html"},
+            )
+        return httpx.Response(200, text="<html><body><p>OK</p></body></html>")
+
+    with sessions() as db:
+        try:
+            web1 = Website(
+                name=f"Web One {suffix}",
+                domain=web1_domain,
+                brand_name="WebOne",
+                website_type="wordpress",
+            )
+            web2 = Website(
+                name=f"Web Two {suffix}",
+                domain=web2_domain,
+                brand_name="WebTwo",
+                website_type="wordpress",
+            )
+            db.add_all([web1, web2])
+            db.flush()
+            website_ids.extend([web1.id, web2.id])
+
+            mp_lt = _get_or_create_medium_platform(db, "manual", "linktree", "Linktree")
+            mp_magly = _get_or_create_medium_platform(db, "manual", "magly", "Magly")
+            mp_email = _get_or_create_medium_platform(db, "manual", "email", "Email")
+            mp_custom = MediumPlatform(
+                category="manual", key=custom_key, name=f"Beacons {suffix}", is_active=True
+            )
+            db.add(mp_custom)
+            db.flush()
+            created_platform_ids.append(mp_custom.id)
+
+            mp_wp = _get_or_create_medium_platform(db, "editorial", "wordpress", "WordPress")
+            mp_fb = _get_or_create_medium_platform(db, "social", "facebook", "Facebook")
+
+            lt_acc_1 = Medium(platform_id=mp_lt.id, account_name=f"Linktree A {suffix}")
+            lt_acc_2 = Medium(platform_id=mp_lt.id, account_name=f"Linktree B {suffix}")
+            magly_acc_1 = Medium(platform_id=mp_magly.id, account_name=f"Magly A {suffix}")
+            magly_acc_2 = Medium(platform_id=mp_magly.id, account_name=f"Magly B {suffix}")
+            email_acc_1 = Medium(platform_id=mp_email.id, account_name=f"Email A {suffix}")
+            email_acc_2 = Medium(platform_id=mp_email.id, account_name=f"Email B {suffix}")
+            custom_acc = Medium(
+                platform_id=mp_custom.id,
+                account_name=f"Custom Beacons {suffix}",
+                profile_url=f"https://beacons{suffix}.ai/hub",
+            )
+            wp_med = Medium(platform_id=mp_wp.id, account_name=f"WP Editorial {suffix}")
+            fb_med = Medium(platform_id=mp_fb.id, account_name=f"FB Social {suffix}")
+            db.add_all(
+                [
+                    lt_acc_1,
+                    lt_acc_2,
+                    magly_acc_1,
+                    magly_acc_2,
+                    email_acc_1,
+                    email_acc_2,
+                    custom_acc,
+                    wp_med,
+                    fb_med,
+                ]
+            )
+            db.flush()
+            medium_ids.extend(
+                [
+                    lt_acc_1.id,
+                    lt_acc_2.id,
+                    magly_acc_1.id,
+                    magly_acc_2.id,
+                    email_acc_1.id,
+                    email_acc_2.id,
+                    custom_acc.id,
+                    wp_med.id,
+                    fb_med.id,
+                ]
+            )
+            db.commit()
+
+            fetcher = SafeHttpFetcher(
+                settings=settings,
+                resolver=_public_dns,
+                transport=httpx.MockTransport(tech_handler),
+            )
+            svc = BacklinkIndexingManagerService(
+                db=db,
+                settings=settings,
+                fetcher=fetcher,
+                health_service=SimpleNamespace(
+                    get_system_resources=lambda: SimpleNamespace(guardian_status="normal"),
+                ),
+            )
+
+            # 1. Register Linktree backlink on Web 1 via Account A
+            created_lt = svc.create_medium_backlink(
+                lt_acc_1.id,
+                MediumBacklinkCreateRequest(website_id=web1.id, url=lt_url_1),
+            )
+            assert created_lt.manual_platform_id == mp_lt.id
+            assert created_lt.can_edit_url is True
+            assert created_lt.duplicate_review_required is False
+
+            # Availability for Linktree Account B marks Web 1 as already registered
+            avail = svc.get_medium_backlink_availability(lt_acc_2.id)
+            assert avail.platform_id == mp_lt.id
+            assert web1.id in avail.registered_website_ids
+            assert web2.id not in avail.registered_website_ids
+
+            # Different Linktree account & different URL for Web 1 must be rejected
+            with pytest.raises(ConflictError) as exc_acc2:
+                svc.create_medium_backlink(
+                    lt_acc_2.id,
+                    MediumBacklinkCreateRequest(website_id=web1.id, url=lt_url_2),
+                )
+            assert str(exc_acc2.value) == DUPLICATE_MANUAL_PLATFORM_MESSAGE
+
+            # Website Backlink Bank submission with Linktree URL for Web 1 must also be rejected
+            with pytest.raises(ConflictError) as exc_bank_lt:
+                svc.create_website_backlink(
+                    web1.id, BacklinkBankCreateRequest(url=lt_url_3)
+                )
+            assert str(exc_bank_lt.value) == DUPLICATE_MANUAL_PLATFORM_MESSAGE
+
+            # Different website (Web 2) CAN register a Linktree backlink
+            web2_lt = svc.create_medium_backlink(
+                lt_acc_2.id,
+                MediumBacklinkCreateRequest(website_id=web2.id, url=lt_url_2),
+            )
+            assert web2_lt.root_website_id == web2.id
+            assert web2_lt.manual_platform_id == mp_lt.id
+
+            # Email & Custom Manual platforms enforce the exact same restriction
+            svc.create_medium_backlink(
+                email_acc_1.id,
+                MediumBacklinkCreateRequest(website_id=web1.id, url=email_url_1),
+            )
+            with pytest.raises(ConflictError) as exc_email:
+                svc.create_medium_backlink(
+                    email_acc_2.id,
+                    MediumBacklinkCreateRequest(website_id=web1.id, url=email_url_2),
+                )
+            assert str(exc_email.value) == DUPLICATE_MANUAL_PLATFORM_MESSAGE
+
+            svc.create_medium_backlink(
+                custom_acc.id,
+                MediumBacklinkCreateRequest(website_id=web1.id, url=custom_url_1),
+            )
+            with pytest.raises(ConflictError) as exc_custom_bank:
+                svc.create_website_backlink(
+                    web1.id, BacklinkBankCreateRequest(url=custom_url_2)
+                )
+            assert str(exc_custom_bank.value) == DUPLICATE_MANUAL_PLATFORM_MESSAGE
+
+            # 2. Concurrent Magly registrations for Web 2 across two separate sessions:
+            # exactly one succeeds, one raises DUPLICATE_MANUAL_PLATFORM_MESSAGE.
+            barrier = Barrier(2)
+
+            def _submit_concurrent(med_id: int, url: str) -> str:
+                with sessions() as worker_db:
+                    worker_svc = BacklinkIndexingManagerService(
+                        db=worker_db,
+                        settings=settings,
+                        health_service=SimpleNamespace(
+                            get_system_resources=lambda: SimpleNamespace(
+                                guardian_status="normal"
+                            ),
+                        ),
+                    )
+                    barrier.wait()
+                    try:
+                        worker_svc.create_medium_backlink(
+                            med_id,
+                            MediumBacklinkCreateRequest(website_id=web2.id, url=url),
+                        )
+                        return "created"
+                    except ConflictError as exc:
+                        assert str(exc) == DUPLICATE_MANUAL_PLATFORM_MESSAGE
+                        return "conflict"
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                outcomes = list(
+                    pool.map(
+                        lambda pair: _submit_concurrent(pair[0], pair[1]),
+                        [(magly_acc_1.id, magly_url_a), (magly_acc_2.id, magly_url_b)],
+                    )
+                )
+            assert sorted(outcomes) == ["conflict", "created"]
+
+            # 3. Scope check: Editorial & Social mediums STILL allow multiple backlinks per site
+            wp_1 = svc.create_website_backlink(
+                web1.id,
+                BacklinkBankCreateRequest(
+                    url=f"https://editorial-{suffix}.example.org/post-1",
+                    medium_id=wp_med.id,
+                ),
+            )
+            wp_2 = svc.create_website_backlink(
+                web1.id,
+                BacklinkBankCreateRequest(
+                    url=f"https://editorial-{suffix}.example.org/post-2",
+                    medium_id=wp_med.id,
+                ),
+            )
+            fb_1 = svc.create_website_backlink(
+                web1.id,
+                BacklinkBankCreateRequest(
+                    url=f"https://www.facebook.com/page-{suffix}/posts/101",
+                    medium_id=fb_med.id,
+                ),
+            )
+            fb_2 = svc.create_website_backlink(
+                web1.id,
+                BacklinkBankCreateRequest(
+                    url=f"https://www.facebook.com/page-{suffix}/posts/102",
+                    medium_id=fb_med.id,
+                ),
+            )
+            assert all(x.manual_platform_id is None for x in (wp_1, wp_2, fb_1, fb_2))
+
+            # 4. Run Indexing on Web 1 Linktree -> edit URL in place -> verify status reset,
+            # preserved history, no duplicate record, and re-eligibility in Backlink Indexing
+            run1 = svc.start_run(
+                RunBacklinkIndexingRequest(website_id=web1.id, medium_id=lt_acc_1.id),
+                execute_inline=True,
+            )
+            job_ids.append(run1.id)
+            assert run1.processed_count == 1
+            before_edit = svc.get_backlink_detail(created_lt.id)
+            assert before_edit.item.backlink_verification_status == "verified"
+            assert before_edit.item.http_status == 200
+            assert before_edit.item.google_index_status == "not_verifiable"
+            assert before_edit.item.last_checked_at is not None
+            history_count_before = len(before_edit.history)
+            assert history_count_before >= 1
+
+            updated = svc.update_backlink_url(
+                created_lt.id, BacklinkUrlUpdateRequest(url=lt_url_updated)
+            )
+            assert updated.id == created_lt.id
+            assert updated.referring_url == lt_url_updated
+            assert updated.backlink_verification_status == "not_checked"
+            assert updated.google_index_status == "not_checked"
+            assert updated.google_request_status == "not_requested"
+            assert updated.indexnow_status == "not_configured"
+            assert updated.http_status is None
+            assert updated.last_checked_at is None
+
+            # Confirm still only 1 Linktree row for Web 1 & full history preserved + appended
+            lt_rows = list(
+                db.scalars(
+                    select(BacklinkRecord).where(
+                        BacklinkRecord.root_website_id == web1.id,
+                        BacklinkRecord.manual_platform_id == mp_lt.id,
+                    )
+                )
+            )
+            assert len(lt_rows) == 1
+            assert len(lt_rows[0].publication_history_json) == 2
+            assert lt_rows[0].publication_history_json[-1]["previous_url"] == lt_url_1
+            assert lt_rows[0].publication_history_json[-1]["url"] == lt_url_updated
+
+            after_edit_detail = svc.get_backlink_detail(created_lt.id)
+            assert len(after_edit_detail.history) == history_count_before + 1
+            assert any(h.action == "url_updated" for h in after_edit_detail.history)
+
+            # Updated URL is automatically re-selected by Run Indexing
+            run2 = svc.start_run(
+                RunBacklinkIndexingRequest(website_id=web1.id, medium_id=lt_acc_1.id),
+                execute_inline=True,
+            )
+            job_ids.append(run2.id)
+            assert run2.processed_count == 1
+            rechecked = svc.get_backlink_detail(created_lt.id).item
+            assert rechecked.referring_url == lt_url_updated
+            assert rechecked.backlink_verification_status == "verified"
+            fetcher.close()
+        finally:
+            _cleanup_fixtures(
+                db,
+                website_ids=website_ids,
+                provider_ids=provider_ids,
+                job_ids=job_ids,
+                medium_ids=medium_ids,
+            )
+            if created_platform_ids:
+                db.execute(
+                    delete(MediumPlatform).where(MediumPlatform.id.in_(created_platform_ids))
+                )
+                db.commit()
+
+    # 5. Historical duplicate migration safety: downgrade to 0029, seed two historical Linktree
+    # rows for the same website, upgrade to 0030 -> both retained & flagged for review!
+    _, test_url = _get_isolated_test_url()
+    alembic_cfg = AlembicConfig(str(Path(BACKEND_ROOT) / "alembic.ini"))
+    alembic_cfg.set_main_option("script_location", str(Path(BACKEND_ROOT) / "migrations"))
+    alembic_cfg.set_main_option("sqlalchemy.url", test_url)
+    mig_site_ids: list[int] = []
+    mig_med_ids: list[int] = []
+    try:
+        alembic_command.downgrade(alembic_cfg, "20261214_0029")
+        with sessions() as db:
+            mig_site = Website(
+                name=f"Hist Site {suffix}",
+                domain=f"hist-{suffix}.example.test",
+                brand_name="HistBrand",
+                website_type="wordpress",
+            )
+            db.add(mig_site)
+            db.flush()
+            mig_site_ids.append(mig_site.id)
+            mp_lt = _get_or_create_medium_platform(db, "manual", "linktree", "Linktree")
+            med_a = Medium(platform_id=mp_lt.id, account_name=f"Hist LT A {suffix}")
+            med_b = Medium(platform_id=mp_lt.id, account_name=f"Hist LT B {suffix}")
+            db.add_all([med_a, med_b])
+            db.flush()
+            mig_med_ids.extend([med_a.id, med_b.id])
+
+            for med, url in (
+                (med_a, f"https://linktr.ee/hist-a-{suffix}"),
+                (med_b, f"https://linktr.ee/hist-b-{suffix}"),
+            ):
+                db.execute(
+                    text(
+                        """
+                        INSERT INTO backlink_records (
+                            root_website_id, backlink_tier, medium_id, referring_url,
+                            referring_url_hash, referring_host, platform_key,
+                            medium_account_name, source_kind, publication_history_json,
+                            backlink_verification_status, google_index_status,
+                            google_request_status, indexnow_status, created_at, updated_at
+                        ) VALUES (
+                            :site_id, 'tier_1', :med_id, :url,
+                            :url_hash, 'linktr.ee', 'linktree',
+                            :acc_name, 'manual', '[]',
+                            'not_checked', 'not_checked',
+                            'not_requested', 'not_configured', NOW(), NOW()
+                        )
+                        """
+                    ),
+                    {
+                        "site_id": mig_site.id,
+                        "med_id": med.id,
+                        "url": url,
+                        "url_hash": hashlib.sha256(url.encode()).hexdigest(),
+                        "acc_name": med.account_name,
+                    },
+                )
+            db.commit()
+
+        alembic_command.upgrade(alembic_cfg, "head")
+
+        with sessions() as db:
+            hist_rows = list(
+                db.scalars(
+                    select(BacklinkRecord)
+                    .where(BacklinkRecord.root_website_id == mig_site_ids[0])
+                    .order_by(BacklinkRecord.id.asc())
+                )
+            )
+            assert len(hist_rows) == 2
+            assert all(r.manual_platform_id is not None for r in hist_rows)
+            assert all(r.duplicate_review_required is True for r in hist_rows)
+            assert hist_rows[0].manual_platform_slot == hist_rows[0].manual_platform_id
+            assert hist_rows[1].manual_platform_slot is None
+
+            # Further duplicate registration is still blocked cleanly
+            hist_svc = BacklinkIndexingManagerService(
+                db=db,
+                settings=settings,
+                health_service=HealthService(settings=settings),
+            )
+            with pytest.raises(ConflictError) as exc_hist:
+                hist_svc.create_medium_backlink(
+                    mig_med_ids[0],
+                    MediumBacklinkCreateRequest(
+                        website_id=mig_site_ids[0],
+                        url=f"https://linktr.ee/hist-c-{suffix}",
+                    ),
+                )
+            assert str(exc_hist.value) == DUPLICATE_MANUAL_PLATFORM_MESSAGE
+    finally:
+        alembic_command.upgrade(alembic_cfg, "head")
+        with sessions() as db:
+            _cleanup_fixtures(
+                db,
+                website_ids=mig_site_ids,
+                provider_ids=[],
+                job_ids=[],
+                medium_ids=mig_med_ids,
             )
     engine.dispose()

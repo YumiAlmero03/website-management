@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import (
     JSON,
@@ -22,7 +22,10 @@ from sqlalchemy import (
 from sqlalchemy.dialects import mysql
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from app.models.base import MYSQL_TABLE_ARGS, Base, TimestampMixin
+from app.models.base import MYSQL_TABLE_ARGS, Base, TimestampMixin, ensure_utc
+
+if TYPE_CHECKING:
+    from app.models.blog_generation import WebsiteBlogSlot
 
 ARTICLE_LONG_TEXT = Text().with_variant(mysql.LONGTEXT(), "mysql")
 
@@ -32,6 +35,18 @@ def is_blog_planner_topic(topic: Any) -> bool:
         getattr(topic, field, None)
         for field in ("medium_id", "post_type", "content_source_id", "source_item_id")
     )
+
+
+def is_website_blog_topic(topic: Any) -> bool:
+    return (getattr(topic, "brief_json", None) or {}).get("website_blog") is True
+
+
+def is_medium_topic(topic: Any) -> bool:
+    return getattr(topic, "medium_id", None) is not None
+
+
+def topic_article_scope(topic: Any) -> str:
+    return "medium" if is_medium_topic(topic) else "website"
 
 
 class WebsiteEditorialSettings(TimestampMixin, Base):
@@ -241,6 +256,10 @@ class EditorialTopic(TimestampMixin, Base):
         nullable=True,
     )
 
+    @property
+    def article_scope(self) -> str:
+        return "medium" if self.medium_id is not None else "website"
+
 
 class EditorialArticle(TimestampMixin, Base):
     __tablename__ = "editorial_articles"
@@ -262,6 +281,10 @@ class EditorialArticle(TimestampMixin, Base):
         nullable=False,
     )
     topic: Mapped[EditorialTopic] = relationship(lazy="selectin")
+    website_blog_slot: Mapped[WebsiteBlogSlot | None] = relationship(
+        "WebsiteBlogSlot", foreign_keys="WebsiteBlogSlot.article_id",
+        lazy="selectin", viewonly=True,
+    )
     featured_media_id: Mapped[int | None] = mapped_column(
         BigInteger,
         ForeignKey("media_assets.id", name="fk_editorial_articles_media", ondelete="SET NULL"),
@@ -289,8 +312,35 @@ class EditorialArticle(TimestampMixin, Base):
     )
 
     @property
+    def medium_id(self) -> int | None:
+        return getattr(self.topic, "medium_id", None) if self.topic is not None else None
+
+    @property
+    def article_scope(self) -> str:
+        return "medium" if self.medium_id is not None else "website"
+
+    @property
     def blog_planner(self) -> bool:
         return self.topic is not None and is_blog_planner_topic(self.topic)
+
+    @property
+    def website_blog(self) -> dict[str, Any] | None:
+        slot = self.website_blog_slot if is_website_blog_topic(self.topic) else None
+        if slot is None:
+            return None
+        status = self.status
+        if slot.active_keyword_hash is None:
+            status = "cancelled"
+        elif slot.approved_revision_id and self.status == "approved":
+            status = "ready_for_manual_posting"
+        return {
+            "slot_id": slot.id,
+            "planned_at": ensure_utc(slot.planned_at),
+            "scheduled_at": ensure_utc(slot.scheduled_at),
+            "actual_published_at": ensure_utc(slot.actual_published_at),
+            "status": status,
+            "error_message": slot.error_message,
+        }
 
     @property
     def generation_issues(self) -> list[str]:
@@ -533,4 +583,11 @@ class ArticlePublicationRecord(TimestampMixin, Base):
         Boolean, nullable=False, default=False, server_default=text("0")
     )
     published_at: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)
+    wordpress_site_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    publication_type: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    scheduled_at: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)
+    retry_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    error_message: Mapped[str | None] = mapped_column(String(500), nullable=True)
     response_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)

@@ -344,3 +344,28 @@ All routes below use `/api/v1`, require an administrator session, and require `X
 | `/indexing-integrations/google` | `POST` add Search Console property config (`website_reuse`, `service_account`, `oauth`); `PATCH /{id}`, `DELETE /{id}` |
 | `/indexing-integrations/google/{config_id}/upload-service-account` | `POST` multipart JSON upload (Fernet-encrypted, masked in responses) |
 | `/indexing-integrations/google/{config_id}/test` | `POST` test credentials and load accessible Search Console properties |
+
+## Weekly website blog generation
+
+All routes use `/api/v1/blog-generation`. Reads require administrator
+authentication. Writes also require the session CSRF token.
+
+| Method and path | Purpose |
+| --- | --- |
+| `GET /{website_id}/settings` | Saved website blog settings or defaults in Asia/Manila |
+| `PUT /{website_id}/settings` | Save posting targets, weekly timing, language, writing guidance, and an optional verified publishing profile |
+| `GET /{website_id}/weeks/{monday}` | Monday–Sunday plan, counters, per-article workflow status, public links, and indexing status |
+| `POST /{website_id}/weeks/{monday}/generate` | Queue the week in Automation and return the job ID and status with HTTP 202 |
+| `POST /{website_id}/weeks/{monday}/approve-all` | Approve eligible drafts individually and return approved and skipped counts |
+| `POST /{website_id}/articles/{article_id}/approve` | Pin an approved revision and use its future planned time or a supplied `scheduled_at` |
+| `POST /{website_id}/articles/{article_id}/reschedule` | Reserve a new future `scheduled_at` without changing the approved revision |
+| `POST /{website_id}/articles/{article_id}/reject` | Remove the unpublished draft and release its reservations |
+| `POST /{website_id}/articles/{article_id}/cancel` | Cancel pending publication and release its reservations |
+| `GET /{website_id}/articles/{article_id}/export` | Download approved Markdown for manual posting |
+
+Supply a Monday as `YYYY-MM-DD`. Send publication timestamps with an explicit
+UTC offset. Existing Editorial routes retain article editing, generation,
+validation, revision history, and manual publication confirmation. Managed
+article responses include a `website_blog` object. The generic immediate
+publishing endpoint blocks managed articles so publication goes through the
+approved schedule. [Blog Generation](BLOG_GENERATION.md)

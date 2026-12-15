@@ -68,6 +68,42 @@ Assuming Git, Nginx, MySQL, Python 3.12, Node 22.12+, and PM2 are already instal
 
 ---
 
+## WordPress.com Publishing
+
+1. Register a Web OAuth application in the [WordPress.com Developer Portal](https://developer.wordpress.com/apps/). Copy the app's **Client ID** and **Client Secret**, and register the exact redirect URI shown in **Mediums → Editorial → WordPress.com**:
+   `https://YOUR_CONTENTHUB_DOMAIN/api/v1/editorial/wordpress-com/callback`.
+   Because credentials are stored **per medium** (just like Telegraph), you can connect multiple WordPress.com accounts/OAuth apps independently.
+2. Set `APP_URL` in the protected backend `.env` (`chmod 600`) to the public HTTPS ContentHub origin used by that callback. Keep `APP_ENCRYPTION_KEY` stable and backed up outside the database; each medium's Client Secret and OAuth access token are encrypted with Fernet.
+3. On aaPanel, run the non-destructive Alembic migration, rebuild the frontend if updated, and restart Supervisor/PM2:
+   ```bash
+   cd /www/wwwroot/YOUR_APP/contenthub-ai/backend
+   source .venv/bin/activate
+   alembic upgrade head
+   ```
+   Ensure Nginx proxies `/api/` to FastAPI (`127.0.0.1:8100`) and `/` to Nuxt (`127.0.0.1:3100`) with `X-Forwarded-Proto` preserved.
+4. In **Mediums → Editorial**, add or edit a **WordPress.com** account, enter the WordPress.com website URL in **Profile link**, enter that account's **Client ID**, **Client Secret**, and **Default Timezone** (`Asia/Manila`), and copy the **OAuth Redirect URL** into the WordPress.com Developer Portal. Configure backlink/random posting limits, notes, and custom instructions, save the medium, and click **Connect**. ContentHub requests site-specific OAuth (`blog=<site_url>`) with minimal scopes (`posts`, `sites`, `media`, `taxonomy`) and never asks for WordPress account passwords. After redirecting back, use **Test Connection**, **Reconnect**, **Edit** (default categories/tags & upcoming scheduled posts), or **Disconnect** from the medium card or editor.
+5. In **Editorial Planner / Blog Planner** and **Articles**, generate and save the article locally with Gemini, review/edit, and explicitly **Approve** it (unapproved articles are never published automatically). WordPress.com schedules are submitted immediately using native `status="future"` and UTC `date_gmt` converted from `Asia/Manila`. The API background sync loop (`WORDPRESS_COM_SYNC_POLL_SECONDS`, default `60`, set `0` to disable) and `article_publish` automation worker synchronize remote publication status and confirm `Published` only after remote verification. If a network timeout or 5xx makes post creation ambiguous, use **Reconcile** in Publication History instead of blindly retrying.
+
+OAuth credentials are stored encrypted per medium in `article_publishing_profiles`, not in `.env` or global settings. Required deployment environment variables are the existing `APP_URL` and `APP_ENCRYPTION_KEY` (plus optional `WORDPRESS_COM_SYNC_POLL_SECONDS`, `PUBLISHING_MAX_ATTEMPTS`, `PUBLISHING_STALE_TIMEOUT_MINUTES`, and `PUBLISHING_REQUEST_TIMEOUT_SECONDS`). Do not rotate `APP_ENCRYPTION_KEY` without first re-encrypting stored secrets.
+
+### WordPress.com manual QA checklist
+
+- [ ] In **Mediums → Editorial**, create or edit a WordPress.com medium, copy the **OAuth Redirect URL**, save the per-medium **Client ID**, **Client Secret**, and **Default Timezone** (`Asia/Manila`), and confirm the Client Secret is masked on reload (and not shown in global Settings).
+- [ ] Click **Connect** on a WordPress.com editorial medium and verify WordPress.com prompts for site-specific scopes (`posts`, `sites`, `media`, `taxonomy`) without asking for a WordPress password in ContentHub.
+- [ ] Confirm denied authorization (`access_denied`), expired OAuth state, wrong-user callback, and replayed OAuth state are each rejected cleanly with an error toast on `/mediums`.
+- [ ] Verify the Mediums card and editor show account name, site URL, site ID, granted scopes, default categories/tags, connection status, and last successful publication without exposing tokens or secrets.
+- [ ] Run **Test Connection**, **Reconnect** (confirming default categories/tags are preserved), and **Disconnect** (confirming stored token is removed).
+- [ ] Publish a test draft and an immediately published test article on a private WordPress.com test site; confirm remote post IDs, URLs, categories, tags, hyperlinks, and explicit warning that unsupported SEO metadata (SEO title / focus keyphrase) was not updated remotely.
+- [ ] Schedule an approved test article from `Asia/Manila` in **Articles** (or pre-filled from **Blog Planner / Weekly Planner**); verify WordPress.com reports `status="future"` with the exact UTC `date_gmt`, and confirm ContentHub marks it `Published` only after remote confirmation.
+- [ ] Reschedule and cancel a remotely scheduled test post; confirm remote status, local publication history, article status, and posting reservation are updated, and posting limits are enforced.
+- [ ] Upload a test featured image and verify it attaches via `featured_media`, and confirm oversized or invalid file types fail with a sanitized error.
+- [ ] Attempt publication with an unapproved article and confirm rejection; retry a failed job and confirm AI article content is not regenerated.
+- [ ] Simulate a revoked token (401), missing permissions (403), missing site (404), rate limit (429 with `Retry-After`), timeout, and 5xx on creation; confirm transient backoff, profile error status on 401, and **Reconcile** resolves ambiguous results without creating duplicates.
+
+Automated tests mock WordPress.com requests and must never publish real articles. Use a private test site for this manual checklist.
+
+---
+
 ## Local Mac Development (One-Command Runner)
 
 1. **Ensure `.env` is configured:** Copy `.env.example` to `.env` (`chmod 600 .env`) pointing to an empty or migrated local MySQL dev database.
@@ -110,7 +146,9 @@ Assuming Git, Nginx, MySQL, Python 3.12, Node 22.12+, and PM2 are already instal
 Open **Automation** to configure independent website rules, preview a dry run,
 inspect job history, or pause the engine. The Dashboard daily activity section
 uses saved application records. Individual rules start disabled, and deferred
-integrations show their dependency status.
+integrations show their dependency status. Add a plain-language note to each
+rule to remember what it does or explain it to someone new; notes are saved with
+that website's automation schedule.
 
 - [Automation operation and data flow](docs/AUTOMATION_ENGINE.md)
 - [aaPanel Cron and Supervisor setup](docs/AAPANEL_SCHEDULER_SETUP.md)

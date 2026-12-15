@@ -23,32 +23,80 @@ class RobotsPolicyChecker:
         user_agent: str,
         respect_robots: bool = True,
         strict_errors: bool = False,
+        timeout_seconds: float | None = None,
+        max_retries: int = 1,
+        cache_errors: bool = False,
     ) -> None:
         self.fetcher = fetcher
         self.user_agent = user_agent
         self.respect_robots = respect_robots
         self.strict_errors = strict_errors
+        self.timeout_seconds = timeout_seconds
+        self.max_retries = max_retries
+        self.cache_errors = cache_errors
         self._cache: dict[str, tuple[RobotFileParser | None, list[str]]] = {}
+        self._failed_origins: dict[str, ScannerError] = {}
 
-    def _load(self, origin: str) -> tuple[RobotFileParser | None, list[str]]:
+    def export_cache(
+        self, *, max_entries: int = 64
+    ) -> tuple[dict[str, tuple[RobotFileParser | None, list[str]]], dict[str, ScannerError]]:
+        return (
+            dict(list(self._cache.items())[:max_entries]),
+            dict(list(self._failed_origins.items())[:max_entries]),
+        )
+
+    def seed_cache(
+        self,
+        cache: dict[str, tuple[RobotFileParser | None, list[str]]],
+        failed_origins: dict[str, ScannerError],
+    ) -> None:
+        self._cache.update(cache)
+        self._failed_origins.update(failed_origins)
+
+    def _load(
+        self, origin: str, *, timeout_seconds: float | None = None
+    ) -> tuple[RobotFileParser | None, list[str]]:
+        if origin in self._failed_origins:
+            raise self._failed_origins[origin]
         if origin in self._cache:
             return self._cache[origin]
 
         robots_url = f"{origin}/robots.txt"
         sitemaps: list[str] = []
+        effective_timeout = self.timeout_seconds if timeout_seconds is None else timeout_seconds
         try:
-            response = self.fetcher.fetch(robots_url, accept="text/plain,*/*", max_retries=1)
-        except ScannerError:
+            if effective_timeout is not None:
+                response = self.fetcher.fetch(
+                    robots_url,
+                    accept="text/plain,*/*",
+                    timeout_seconds=effective_timeout,
+                    max_retries=self.max_retries,
+                )
+            else:
+                response = self.fetcher.fetch(
+                    robots_url,
+                    accept="text/plain,*/*",
+                    max_retries=self.max_retries,
+                )
+        except ScannerError as exc:
             if self.strict_errors:
+                if self.cache_errors:
+                    self._failed_origins[origin] = exc
                 raise
             self._cache[origin] = (None, [])
             return None, []
 
         if self.strict_errors:
             if response.status_code == 429:
-                raise RobotsRateLimitedError(response.headers.get("retry-after"))
+                rate_err = RobotsRateLimitedError(response.headers.get("retry-after"))
+                if self.cache_errors:
+                    self._failed_origins[origin] = rate_err
+                raise rate_err
             if response.status_code in {401, 403}:
-                raise RobotsDisallowedError("The provider restricted access to robots.txt.")
+                denied_err = RobotsDisallowedError("The provider restricted access to robots.txt.")
+                if self.cache_errors:
+                    self._failed_origins[origin] = denied_err
+                raise denied_err
 
         if response.status_code != 200:
             self._cache[origin] = (None, [])
@@ -68,14 +116,14 @@ class RobotsPolicyChecker:
         self._cache[origin] = (parser, sitemaps)
         return parser, sitemaps
 
-    def is_allowed(self, url: str) -> bool:
+    def is_allowed(self, url: str, *, timeout_seconds: float | None = None) -> bool:
         if not self.respect_robots:
             return True
         parsed = urlparse(url)
         if not parsed.scheme or not parsed.netloc:
             return False
         origin = f"{parsed.scheme}://{parsed.netloc}"
-        parser, _ = self._load(origin)
+        parser, _ = self._load(origin, timeout_seconds=timeout_seconds)
         if parser is None:
             return True
         return bool(parser.can_fetch(self.user_agent, url))

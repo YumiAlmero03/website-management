@@ -97,6 +97,20 @@ function submit() {
           </label>
         </div>
 
+        <label class="block space-y-1 text-sm">
+          <span class="font-medium">Notes</span>
+          <UTextarea
+            v-model="input.notes"
+            :rows="3"
+            maxlength="2000"
+            placeholder="Example: Checks my website for new pages."
+            class="w-full"
+          />
+          <span class="block text-xs text-muted">
+            Describe what this automation does or leave yourself a reminder. Use simple words, like explaining it to a 10-year-old.
+          </span>
+        </label>
+
         <fieldset v-if="input.frequency === 'specific_days'" class="space-y-2">
           <legend class="text-sm font-medium">Days to run</legend>
           <div class="flex flex-wrap gap-3">

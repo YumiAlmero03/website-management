@@ -14,6 +14,7 @@ class SettingItemResponse(BaseModel):
     value_type: str
     value: Any
     is_secret: bool = False
+    read_only: bool = False
     has_value: bool = False
     default_value: Any = None
     updated_at: datetime | None = None

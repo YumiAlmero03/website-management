@@ -28,8 +28,8 @@ yake==0.4.8
 rapidfuzz==3.13.0
 Pillow==11.2.1
 
-# Optional Phase 2 Browser Fallback (install separately only when SCANNER_ENABLE_PLAYWRIGHT=true):
-# playwright==1.52.0
+# The Docker image installs Playwright separately. For a manual setup, install:
+# playwright==1.66.0
 
 # Phase 3 — Gemini AI Engine
 google-genai==3.6.1

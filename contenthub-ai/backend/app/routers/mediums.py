@@ -8,9 +8,15 @@ from sqlalchemy.orm import Session
 
 from app.core.dependencies import (
     get_article_publishing_service,
+    get_backlink_indexing_service,
     get_db_session,
     require_admin,
     require_csrf,
+)
+from app.schemas.backlink_indexing import (
+    BacklinkIndexingItem,
+    MediumBacklinkAvailabilityResponse,
+    MediumBacklinkCreateRequest,
 )
 from app.schemas.medium import (
     ManualTaskComplete,
@@ -39,6 +45,7 @@ from app.schemas.medium import (
     TelegraphMediumConfig,
 )
 from app.services.auth_service import AuthenticatedSession
+from app.services.backlink_indexing.service import BacklinkIndexingManagerService
 from app.services.editorial.article_publishing_service import ArticlePublishingService
 from app.services.mediums import MediumService
 
@@ -51,6 +58,7 @@ def get_medium_service(db: Annotated[Session, Depends(get_db_session)]) -> Mediu
 
 Service = Annotated[MediumService, Depends(get_medium_service)]
 PubService = Annotated[ArticlePublishingService, Depends(get_article_publishing_service)]
+BacklinkService = Annotated[BacklinkIndexingManagerService, Depends(get_backlink_indexing_service)]
 ReadAdmin = Annotated[AuthenticatedSession, Depends(require_admin)]
 WriteAdmin = Annotated[AuthenticatedSession, Depends(require_csrf)]
 TaskStatus = Literal["pending", "completed", "cancelled"]
@@ -400,3 +408,29 @@ def create_manual_task(
     service: Service,
 ) -> ManualTaskResponse:
     return service.create_manual_task(medium_id, data)
+
+
+@router.get(
+    "/{medium_id}/backlink-availability",
+    response_model=MediumBacklinkAvailabilityResponse,
+)
+def get_medium_backlink_availability(
+    medium_id: int,
+    _admin: ReadAdmin,
+    backlink_service: BacklinkService,
+) -> MediumBacklinkAvailabilityResponse:
+    return backlink_service.get_medium_backlink_availability(medium_id)
+
+
+@router.post(
+    "/{medium_id}/backlinks",
+    response_model=BacklinkIndexingItem,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_medium_backlink(
+    medium_id: int,
+    data: MediumBacklinkCreateRequest,
+    _admin: WriteAdmin,
+    backlink_service: BacklinkService,
+) -> BacklinkIndexingItem:
+    return backlink_service.create_medium_backlink(medium_id, data)

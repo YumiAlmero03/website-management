@@ -1,3 +1,5 @@
+import { DateTime } from 'luxon'
+
 export function formatDateTime(
   value: string | null | undefined,
   timezone = 'Asia/Manila',
@@ -24,6 +26,24 @@ export function formatDateTime(
   catch {
     return parsed.toISOString()
   }
+}
+
+export function manilaDateTimeToUtc(value: string): string | null {
+  const parsed = DateTime.fromFormat(value, "yyyy-MM-dd'T'HH:mm", {
+    zone: 'Asia/Manila',
+    setZone: true,
+  })
+  return parsed.isValid
+    ? parsed.toUTC().toISO({ suppressMilliseconds: true })
+    : null
+}
+
+export function utcToManilaDateTimeInput(value: string | null | undefined): string {
+  if (!value) return ''
+  const normalized = value.includes('T') ? value : value.replace(' ', 'T')
+  const withZone = /(?:Z|[+-]\d{2}:\d{2})$/i.test(normalized) ? normalized : `${normalized}Z`
+  const parsed = DateTime.fromISO(withZone, { zone: 'utc' }).setZone('Asia/Manila')
+  return parsed.isValid ? parsed.toFormat("yyyy-MM-dd'T'HH:mm") : ''
 }
 
 export function formatMegabytes(mb: number): string {
@@ -63,6 +83,7 @@ export function extractErrorMessage(error: unknown, fallback = 'An unexpected er
 }
 
 export function humanizeCategory(category: string): string {
+  if (category === 'wordpress_com') return 'WordPress.com'
   return category
     .split('_')
     .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
@@ -94,6 +115,7 @@ export const CONTENT_TYPE_OPTIONS = [
 
 export const WEBSITE_TECHNOLOGY_OPTIONS = [
   { label: 'WordPress', value: 'wordpress' },
+  { label: 'Google AI Studio', value: 'google_ai_studio' },
   { label: 'Nuxt', value: 'nuxt' },
   { label: 'Next.js', value: 'nextjs' },
   { label: 'Custom PHP', value: 'custom_php' },

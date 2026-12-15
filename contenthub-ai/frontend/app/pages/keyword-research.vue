@@ -2,6 +2,7 @@
 import { DateTime } from 'luxon'
 import { CalendarPlus, RefreshCw, Save, Sparkles } from 'lucide-vue-next'
 import { extractErrorMessage, formatDateTime } from '~/utils/format'
+import { articleRouteForScope } from '~/utils/articleScope'
 import { formatUtcForLocalInput, localInputToUtcIso } from '~/utils/ai'
 import { mediumPostTypes } from '~/utils/mediums'
 import type { ApprovedKeywordMapEntry, KeywordMapListResponse } from '~/types/api'
@@ -632,7 +633,10 @@ async function openArticleReview(topic: Topic) {
       method: 'POST',
     })
     if (id === websiteId.value) {
-      await router.push({ path: '/articles', query: { website_id: String(id), id: String(article.id) } })
+      await router.push({
+        path: articleRouteForScope(topic.medium_id ? 'medium' : 'website'),
+        query: { website_id: String(id), id: String(article.id) },
+      })
     }
   }
   catch (error) {
@@ -1348,7 +1352,7 @@ onMounted(async () => {
                 {{ topic.secondary_keywords_json.join(', ') }}
               </p>
               <ul
-                v-if="topic.status === 'needs_review' && topic.brief_json?.blog_generation_issues?.length"
+                v-if="['needs_review', 'awaiting_source_update'].includes(topic.status) && topic.brief_json?.blog_generation_issues?.length"
                 class="mt-2 list-disc space-y-1 pl-5 text-sm text-amber-800 dark:text-amber-300"
               >
                 <li v-for="(issue, index) in topic.brief_json.blog_generation_issues" :key="index">{{ issue }}</li>
@@ -1383,7 +1387,15 @@ onMounted(async () => {
               <span class="text-xs text-slate-500">
                 {{ topic.target_publish_at ? formatDateTime(topic.target_publish_at) : 'Unscheduled' }}
               </span>
+              <UButton
+                v-if="topic.status === 'awaiting_source_update'"
+                size="xs"
+                color="warning"
+                variant="soft"
+                to="/content-sources"
+              >Awaiting Source Update</UButton>
               <USelect
+                v-else
                 :model-value="topic.status"
                 :items="topicStatusOptions(topic.status)"
                 :disabled="busy"
@@ -1391,6 +1403,14 @@ onMounted(async () => {
                 class="w-40"
                 @update:model-value="updateTopicStatus(topic, $event)"
               />
+              <UButton
+                v-if="topic.status === 'awaiting_source_update'"
+                size="xs"
+                color="neutral"
+                variant="outline"
+                :disabled="busy"
+                @click="updateTopicStatus(topic, 'planned')"
+              >Recheck match</UButton>
               <UButton size="xs" color="neutral" variant="outline" :disabled="busy" @click="editTopic(topic)">
                 Edit topic
               </UButton>

@@ -270,6 +270,7 @@ export interface SettingItem {
   value_type: 'string' | 'integer' | 'number' | 'boolean' | 'enum' | 'timezone' | 'secret' | string
   value: unknown
   is_secret: boolean
+  read_only: boolean
   has_value: boolean
   default_value: unknown
   updated_at: string | null
@@ -332,6 +333,7 @@ export interface Website {
   tone: string | null
   target_keywords: string[]
   keyword_bank: string[]
+  planned_keyword_bank?: string[]
   restricted_keywords: string[]
   default_hashtags: string[]
   default_cta: string | null
@@ -376,6 +378,39 @@ export interface Website {
   content_counts: ContentBreakdownCounts
   created_at: string
   updated_at: string
+}
+
+export interface PlannedKeywordsResponse {
+  planned_keywords: string[]
+  current_keyword_count: number
+}
+
+export interface PlannedKeywordsMutationResponse {
+  planned_keywords: string[]
+  added: string[]
+  existing_in_keyword_bank: string[]
+  already_planned: string[]
+  current_keyword_count: number
+}
+
+export interface KeywordUsageMatch {
+  source: 'keyword_bank' | 'website_content' | 'editorial_article' | 'editorial_topic' | 'blog_slot'
+  label: string
+  id: number | null
+  title: string | null
+  url: string | null
+  status: string | null
+  matched_keyword: string
+}
+
+export interface KeywordUsageCheckResponse {
+  keyword: string
+  normalized_keyword: string
+  website_id: number
+  already_used: boolean
+  in_planned_bank: boolean
+  match_count: number
+  matches: KeywordUsageMatch[]
 }
 
 export interface WebsiteListResponse {
@@ -1598,7 +1633,7 @@ export interface PublishingStatisticsResponse extends Phase4Metrics {
 // Phase 6.2 — Backlink Indexing Manager & Centralized Indexing Integrations
 // ---------------------------------------------------------------------------
 
-export type BacklinkTier = 'tier_1' | 'tier_2' | 'tier_3'
+export type BacklinkTier = 'unclassified' | 'tier_1' | 'tier_2' | 'tier_3'
 
 export interface BacklinkIndexingSummary {
   total_published_backlinks: number
@@ -1619,6 +1654,9 @@ export interface BacklinkIndexingItem {
   parent_backlink_id: number | null
   medium_id: number | null
   medium_account_name: string | null
+  manual_platform_id: number | null
+  duplicate_review_required: boolean
+  can_edit_url: boolean
   platform_key: string
   referring_url: string
   referring_host: string
@@ -1737,6 +1775,23 @@ export interface BacklinkIndexingDetailResponse {
 export interface BacklinkBankListResponse {
   items: BacklinkIndexingItem[]
   meta: PaginationMeta
+}
+
+export interface ExistingManualPlatformBacklink {
+  backlink_id: number
+  website_id: number
+  referring_url: string
+  duplicate_review_required: boolean
+}
+
+export interface MediumBacklinkAvailabilityResponse {
+  medium_id: number
+  platform_id: number
+  platform_key: string
+  platform_name: string
+  category: string
+  registered_website_ids: number[]
+  existing_backlinks: ExistingManualPlatformBacklink[]
 }
 
 export interface IndexNowConfig {

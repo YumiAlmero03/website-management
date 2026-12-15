@@ -128,3 +128,21 @@ Gemini or LocalAI calls are made):
 All execution handlers (except `backlink_detect` DB sync) enforce the Settings
 toggle `indexing.auto_processing_enabled`, respect Resource Guardian overload
 deferrals, and honour daily quota limits. See [Backlink Indexing Manager](BACKLINK_INDEXING.md).
+
+## Weekly website blogs
+
+The `website_blog_prepare` handler reserves eligible keyword and time slots
+and hands each draft to the existing article generation service. Manual
+preparation specifies the selected Monday. Scheduled preparation reads the
+website's Manila weekday and time. It starts disabled. The website settings
+own both Blog Generation rules. The Automation workspace shows their state and
+history.
+
+The `website_blog_publish` handler only claims due approved website blog jobs
+for its website. A connected same-site publishing profile enables its
+five-minute due check. Manual-posting websites can export approved drafts.
+Each managed publishing job pins an article revision. The worker rechecks
+approval, due time, publication capacity, and sourcing before using the
+existing CMS adapter. The publication ledger retains the confirmed URL,
+failure details, and ambiguous outcomes. No worker automatically approves a
+weekly article. [Blog Generation](BLOG_GENERATION.md)

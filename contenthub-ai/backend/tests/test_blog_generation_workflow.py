@@ -410,3 +410,50 @@ def test_blog_planner_regeneration_replaces_existing_draft_and_resets_to_draft(s
     assert repo.article.meta_description == (
         "Freshly regenerated guide metadata for editorial review."
     )
+
+
+def test_website_blog_uses_single_request_for_a_complete_five_link_draft(strict_blog) -> None:
+    service, _ai_repo, repo, provider, select_links, _research = strict_blog
+    repo.topic.brief_json = {
+        "website_blog": True,
+        "article_language": "English",
+        "writing_instructions": "Use practical examples.",
+    }
+    markdown = "# Test topic\n\n" + MARKDOWN.replace(
+        "scenario catalog before",
+        "[scenario catalog](https://example.test/games/scenarios) before",
+    ).replace(
+        "A test keyword appears in the worked example.",
+        "A test keyword appears in the [worked example](https://example.test/blog/example).",
+    )
+    provider.response.update(body_markdown=markdown, internal_links=[link.url for link in LINKS])
+    select_links.return_value = LINKS
+    image_service = Mock()
+    service.image_generation_service = image_service
+
+    finished = service.execute_job(_enqueue(service).id)
+
+    assert finished.status == "completed", finished.error_message
+    assert finished.result_summary["gemini_requests"] == 1
+    assert provider.calls == 1
+    assert repo.article.body_markdown.startswith("# Test topic\n")
+    assert repo.article.body_html.count("<a href=") == 5
+    assert "<h1" not in repo.article.body_html
+    assert select_links.call_args.kwargs["website_blog"] is True
+    assert json.loads(
+        provider.generate_structured.call_args.kwargs["user_prompt"]
+    )["writing_instructions"] == "Use practical examples."
+    image_service.generate_for_website.assert_not_called()
+
+
+def test_website_blog_requires_five_approved_links_before_gemini(strict_blog) -> None:
+    service, _ai_repo, repo, provider, select_links, _research = strict_blog
+    repo.topic.brief_json = {"website_blog": True}
+    select_links.side_effect = BlogLinkReviewError("Select two relevant blog posts.")
+
+    finished = service.execute_job(_enqueue(service).id)
+
+    assert finished.status == "failed"
+    assert finished.result_summary["gemini_requests"] == 0
+    assert repo.article.status == "needs_review"
+    assert provider.calls == 0

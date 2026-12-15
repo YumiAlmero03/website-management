@@ -95,6 +95,197 @@ BACKLINK_COPIES_JSON_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
+EDITORIAL_BACKLINK_COPIES_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "topics": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "focus_keyphrase": {"type": "string"},
+                    "caption": {"type": "string"},
+                    "angle": {"type": "string"},
+                },
+                "required": ["title", "focus_keyphrase", "caption", "angle"],
+                "additionalProperties": False,
+            },
+        }
+    },
+    "required": ["topics"],
+    "additionalProperties": False,
+}
+
+# Curated brand-oriented Medium Blog keyphrase & title templates.
+# Each tuple: (theme_hint | None, keyphrase_template, title_template)
+MEDIUM_BRAND_KEYPHRASE_TEMPLATES: tuple[tuple[str | None, str, str], ...] = (
+    (
+        "app",
+        "{brand} application",
+        "Inside the {brand} Application: Features and What Users Should Know",
+    ),
+    (
+        "news",
+        "what is new to {brand}",
+        "What Is New to {brand}: Latest Updates and Platform Highlights",
+    ),
+    (
+        "overview",
+        "{brand} platform overview",
+        "{brand} Platform Overview: Key Features and Getting Started",
+    ),
+    (
+        "app",
+        "{brand} mobile app guide",
+        "{brand} Mobile App Guide: Setup, Navigation, and Everyday Use",
+    ),
+    (
+        "promo",
+        "{brand} promos and offers",
+        "{brand} Promos and Offers: Highlights Worth Checking Out",
+    ),
+    (
+        "payment",
+        "{brand} payment options",
+        "A Practical Look at {brand} Payment Options and Transactions",
+    ),
+    (
+        "support",
+        "{brand} support and help guide",
+        "{brand} Support and Help Guide: Getting Fast Assistance",
+    ),
+    (
+        "features",
+        "{brand} features and highlights",
+        "Exploring {brand} Features and Highlights for Everyday Users",
+    ),
+    (
+        "review",
+        "{brand} review and walkthrough",
+        "{brand} Review and Walkthrough: A Closer Look at the Experience",
+    ),
+    (
+        "start",
+        "getting started with {brand}",
+        "Getting Started with {brand}: Everything New Visitors Should Know",
+    ),
+)
+
+
+def _norm_phrase(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", (value or "").lower()).strip()
+
+
+def _detect_page_theme(content: Any) -> str | None:
+    haystack = " ".join(
+        str(part or "")
+        for part in (
+            getattr(content, "url", ""),
+            getattr(content, "canonical_url", ""),
+            getattr(content, "title", ""),
+        )
+    ).lower()
+    if any(tok in haystack for tok in ("/app", "mobile app", "download app", "application")):
+        return "app"
+    if any(tok in haystack for tok in ("promo", "bonus", "reward", "offer")):
+        return "promo"
+    if any(tok in haystack for tok in ("payment", "deposit", "withdraw", "cashier", "gcash")):
+        return "payment"
+    if any(tok in haystack for tok in ("support", "help", "contact", "faq")):
+        return "support"
+    return None
+
+
+def resolve_brand_label(site: Any) -> str:
+    for attr in ("name", "brand_name", "domain"):
+        raw = str(getattr(site, attr, "") or "").strip()
+        if raw:
+            return raw
+    return "Brand"
+
+
+def build_medium_brand_keyphrase_and_title(
+    site: Any,
+    content: Any | None = None,
+    *,
+    used_keyphrases: set[str] | None = None,
+    page_focus_keyphrase: str = "",
+    offset: int = 0,
+) -> tuple[str, str, list[str]]:
+    """Build a distinct brand-oriented keyphrase, editorial title, and secondary phrases
+    for Medium Blogs (e.g., '{website name} application', 'what is new to {website name}').
+    """
+    brand = resolve_brand_label(site)
+    used_norm = {_norm_phrase(p) for p in (used_keyphrases or set()) if _norm_phrase(p)}
+    page_kw_norm = _norm_phrase(page_focus_keyphrase)
+    theme = _detect_page_theme(content) if content is not None else None
+
+    ordered = list(MEDIUM_BRAND_KEYPHRASE_TEMPLATES)
+    if theme:
+        themed = [row for row in ordered if row[0] == theme]
+        rest = [row for row in ordered if row[0] != theme]
+        ordered = themed + rest
+
+    chosen_kp = ""
+    chosen_title = ""
+    chosen_norm = ""
+    all_rendered: list[tuple[str, str, str]] = [
+        (
+            kp_tpl.format(brand=brand),
+            title_tpl.format(brand=brand),
+            _norm_phrase(kp_tpl.format(brand=brand)),
+        )
+        for _, kp_tpl, title_tpl in ordered
+    ]
+
+    for kp, title, norm in all_rendered:
+        if norm and norm not in used_norm and norm != page_kw_norm:
+            chosen_kp, chosen_title, chosen_norm = kp, title, norm
+            break
+
+    if not chosen_kp:
+        # Rotate cleanly with offset if all base templates were exhausted
+        idx = offset % len(all_rendered)
+        base_kp, base_title, _ = all_rendered[idx]
+        suffix = offset + 1
+        chosen_kp = f"{base_kp} guide {suffix}"
+        chosen_title = f"{base_title} (Part {suffix})"
+        chosen_norm = _norm_phrase(chosen_kp)
+
+    secondary = [
+        kp
+        for kp, _, norm in all_rendered
+        if norm and norm != chosen_norm and norm != page_kw_norm and norm not in used_norm
+    ][:2]
+    return chosen_kp[:255], chosen_title[:500], secondary
+
+
+def resolve_medium_brand_keyphrase(
+    candidate_keyphrase: str | None,
+    *,
+    brand: str,
+    fallback_keyphrase: str,
+    page_focus_keyphrase: str = "",
+    used_keyphrases: set[str] | None = None,
+) -> str:
+    """Accept an AI-generated Medium Blog keyphrase only when it is brand-oriented and
+    distinct from the target website page's own focus keyphrase and already-used phrases.
+    """
+    cleaned = " ".join(str(candidate_keyphrase or "").split()).strip()
+    if not cleaned:
+        return fallback_keyphrase
+    cand_norm = _norm_phrase(cleaned)
+    page_norm = _norm_phrase(page_focus_keyphrase)
+    used_norm = {_norm_phrase(p) for p in (used_keyphrases or set()) if _norm_phrase(p)}
+    if not cand_norm or cand_norm == page_norm or cand_norm in used_norm:
+        return fallback_keyphrase
+    brand_tokens = [tok for tok in _norm_phrase(brand).split() if len(tok) >= 3]
+    if brand_tokens and not any(tok in cand_norm.split() for tok in brand_tokens):
+        return fallback_keyphrase
+    return cleaned[:255]
+
 _STOPWORDS = {
     "about", "after", "again", "against", "among", "another", "around", "because", "before",
     "being", "between", "could", "edition", "every", "first", "found", "fully", "getting",
@@ -532,11 +723,10 @@ def build_backlink_localai_prompts(
     batch: list[tuple[Any, Any, Any]],
     *,
     offset: int = 0,
+    suggested_keyphrases: list[str] | None = None,
 ) -> tuple[str, str]:
     """Create natural, human-sounding LocalAI prompts for backlink posts."""
-    brand = (
-        getattr(site, "brand_name", None) or getattr(site, "name", None) or site.domain
-    ).strip()
+    brand = resolve_brand_label(site)
     instructions = (
         getattr(medium, "ai_instructions", None) or getattr(medium, "notes", None) or ""
     ).strip()
@@ -554,12 +744,27 @@ def build_backlink_localai_prompts(
             ),
             220,
         )
-        target_lines.append(
-            f"{idx + 1}. [Style: {style_name}] focus_keyword='{mapping.focus_keyphrase}'\n"
-            f"   page_title='{(content.title or mapping.focus_keyphrase)[:140]}'\n"
-            + (f"   page_summary='{excerpt}'\n" if excerpt else "")
-            + f"   writing_direction: {style_guide}"
+        suggested_kp = (
+            suggested_keyphrases[idx]
+            if suggested_keyphrases and idx < len(suggested_keyphrases)
+            else ""
         )
+        if is_social:
+            line = (
+                f"{idx + 1}. [Style: {style_name}] focus_keyword='{mapping.focus_keyphrase}'\n"
+                f"   page_title='{(content.title or mapping.focus_keyphrase)[:140]}'\n"
+            )
+        else:
+            line = (
+                f"{idx + 1}. [Style: {style_name}] "
+                f"suggested_brand_keyphrase='{suggested_kp or f'{brand} application'}'\n"
+                f"   target_page_title='{(content.title or mapping.focus_keyphrase)[:140]}'\n"
+                f"   website_page_keyword_do_not_copy='{mapping.focus_keyphrase}'\n"
+            )
+        if excerpt:
+            line += f"   page_summary='{excerpt}'\n"
+        line += f"   writing_direction: {style_guide}"
+        target_lines.append(line)
 
     if is_social:
         voice = (
@@ -568,19 +773,29 @@ def build_backlink_localai_prompts(
             "Start with a relatable hook, weave in the brand naturally, and close with an engaging "
             "question or community CTA. Avoid robotic phrasing like 'Read our breakdown on...'."
         )
+        schema_hint = (
+            'Return ONLY valid JSON: {"topics": [{"title": "...", "caption": "...", '
+            '"angle": "..."}]} with one entry per numbered target in order.'
+        )
     else:
         voice = (
-            "Write a natural, reader-friendly article `title` and engaging 2-paragraph editorial "
-            "summary (`caption`) that introduces the topic naturally without sounding robotic."
+            "Write a natural, reader-friendly external medium article `title`, a brand-oriented "
+            "`focus_keyphrase`, and an engaging 2-paragraph editorial summary (`caption`). "
+            f"IMPORTANT: Do NOT reuse the website page's own keyword as `focus_keyphrase`. "
+            f"Instead use a distinct brand-oriented phrase centered on '{brand}' such as "
+            f"'{brand} application', 'what is new to {brand}', '{brand} platform overview', "
+            f"or '{brand} features and highlights'."
+        )
+        schema_hint = (
+            'Return ONLY valid JSON: {"topics": [{"title": "...", "focus_keyphrase": "...", '
+            '"caption": "...", "angle": "..."}]} with one entry per numbered target in order.'
         )
     sys_inst = (
         f"You are a human community copywriter. {voice} "
-        "Preserve each target's real topic accurately without inventing facts. "
-        'Return ONLY valid JSON: {"topics": [{"title": "...", "caption": "...", "angle": "..."}]} '
-        "with one entry per numbered target in order."
+        f"Preserve each target's real topic accurately without inventing facts. {schema_hint}"
     )
     user_prompt = (
-        f"Brand: {brand} ({site.domain}).\n"
+        f"Brand / Website Name: {brand} ({site.domain}).\n"
         f"Platform: {medium.platform_name} ({medium.category}, {medium.account_name}).\n"
         f"Account instructions: {instructions or 'Warm, natural, engaging community tone'}.\n"
         f"Write exactly {len(batch)} distinct post(s) in order:\n\n"

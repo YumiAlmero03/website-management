@@ -28,7 +28,7 @@ from app.models.backlink_indexing import (
     IndexingSubmissionHistory,
 )
 from app.models.base import ensure_utc, utc_now_naive
-from app.models.medium import Medium
+from app.models.medium import Medium, MediumPlatform
 from app.models.website import Website
 from app.repositories.activity_log_repo import SQLAlchemyActivityLogRepository
 from app.repositories.settings_repo import SQLAlchemySettingsRepository
@@ -43,6 +43,8 @@ from app.schemas.backlink_indexing import (
     BacklinkIndexingJobResponse,
     BacklinkIndexingListResponse,
     BacklinkIndexingSummary,
+    BacklinkUrlUpdateRequest,
+    ExistingManualPlatformBacklink,
     GeneralIndexingSettingsPayload,
     GoogleConfigCreate,
     GoogleConfigResponse,
@@ -53,6 +55,8 @@ from app.schemas.backlink_indexing import (
     IndexNowConfigCreate,
     IndexNowConfigResponse,
     IndexNowConfigUpdate,
+    MediumBacklinkAvailabilityResponse,
+    MediumBacklinkCreateRequest,
     RunBacklinkIndexingRequest,
     TwoIndexSettingsPayload,
     TwoIndexSettingsResponse,
@@ -64,6 +68,7 @@ from app.services.backlink_indexing.backlink_bank_sync import (
     create_or_update_manual_backlink,
     ensure_result_row,
     sync_backlink_bank_from_publications,
+    update_manual_backlink_url,
 )
 from app.services.backlink_indexing.gsc_provider import (
     GoogleSearchConsoleCoordinator,
@@ -84,6 +89,7 @@ from app.services.backlink_indexing.indexnow import (
 )
 from app.services.backlink_indexing.technical_inspector import (
     TechnicalInspectionResult,
+    _comparable_destination,
     inspect_backlink_url,
 )
 from app.services.backlink_indexing.twoindex import TwoIndexClient
@@ -716,6 +722,12 @@ class BacklinkIndexingManagerService:
             parent_backlink_id=rec.parent_backlink_id,
             medium_id=rec.medium_id,
             medium_account_name=rec.medium_account_name,
+            manual_platform_id=rec.manual_platform_id,
+            duplicate_review_required=bool(rec.duplicate_review_required),
+            can_edit_url=bool(
+                rec.manual_platform_id is not None
+                or rec.source_kind in {"manual", "medium_manual"}
+            ),
             platform_key=rec.platform_key,
             referring_url=rec.referring_url,
             referring_host=rec.referring_host,
@@ -898,8 +910,7 @@ class BacklinkIndexingManagerService:
             )
             .where(*table_filters)
             .order_by(
-                BacklinkRecord.published_at.is_(None).asc(),
-                BacklinkRecord.published_at.desc(),
+                func.coalesce(BacklinkRecord.published_at, BacklinkRecord.created_at).desc(),
                 BacklinkRecord.id.desc(),
             )
             .offset(offset)
@@ -931,6 +942,7 @@ class BacklinkIndexingManagerService:
                 for pk in platform_keys
             ],
             tiers=[
+                BacklinkIndexingFilterOption(value="unclassified", label="Unclassified"),
                 BacklinkIndexingFilterOption(value="tier_1", label="Tier 1"),
                 BacklinkIndexingFilterOption(value="tier_2", label="Tier 2"),
                 BacklinkIndexingFilterOption(value="tier_3", label="Tier 3"),
@@ -1017,7 +1029,7 @@ class BacklinkIndexingManagerService:
         rec = create_or_update_manual_backlink(
             self.db,
             website_id=website_id,
-            referring_url=payload.referring_url,
+            referring_url=payload.referring_url or "",
             destination_url=payload.destination_url,
             target_content_id=payload.target_content_id,
             anchor_text=payload.anchor_text,
@@ -1030,6 +1042,82 @@ class BacklinkIndexingManagerService:
         res = ensure_result_row(self.db, rec)
         return self._to_backlink_item(
             rec, res, {website_id: site.name if site else f"Website #{website_id}"}
+        )
+
+    def create_medium_backlink(
+        self, medium_id: int, payload: MediumBacklinkCreateRequest
+    ) -> BacklinkIndexingItem:
+        rec = create_or_update_manual_backlink(
+            self.db,
+            website_id=payload.website_id,
+            referring_url=payload.referring_url or "",
+            medium_id=medium_id,
+            require_manual_medium=True,
+        )
+        site = self.db.get(Website, payload.website_id)
+        res = ensure_result_row(self.db, rec)
+        return self._to_backlink_item(
+            rec,
+            res,
+            {payload.website_id: site.name if site else f"Website #{payload.website_id}"},
+        )
+
+    def get_medium_backlink_availability(
+        self, medium_id: int
+    ) -> MediumBacklinkAvailabilityResponse:
+        med = self.db.get(Medium, medium_id)
+        if med is None:
+            raise NotFoundError(f"Medium #{medium_id} not found.")
+        mplat = self.db.get(MediumPlatform, med.platform_id)
+        if mplat is None:
+            raise NotFoundError(f"Platform #{med.platform_id} not found.")
+        existing_backlinks: list[ExistingManualPlatformBacklink] = []
+        registered_website_ids: list[int] = []
+        if mplat.category == "manual":
+            rows = list(
+                self.db.scalars(
+                    select(BacklinkRecord)
+                    .where(BacklinkRecord.manual_platform_id == mplat.id)
+                    .order_by(BacklinkRecord.root_website_id.asc(), BacklinkRecord.id.asc())
+                )
+            )
+            seen_sites: set[int] = set()
+            for row in rows:
+                existing_backlinks.append(
+                    ExistingManualPlatformBacklink(
+                        backlink_id=row.id,
+                        website_id=row.root_website_id,
+                        referring_url=row.referring_url,
+                        duplicate_review_required=bool(row.duplicate_review_required),
+                    )
+                )
+                if row.root_website_id not in seen_sites:
+                    seen_sites.add(row.root_website_id)
+                    registered_website_ids.append(row.root_website_id)
+        return MediumBacklinkAvailabilityResponse(
+            medium_id=med.id,
+            platform_id=mplat.id,
+            platform_key=mplat.key,
+            platform_name=mplat.name,
+            category=mplat.category,
+            registered_website_ids=registered_website_ids,
+            existing_backlinks=existing_backlinks,
+        )
+
+    def update_backlink_url(
+        self, backlink_id: int, payload: BacklinkUrlUpdateRequest
+    ) -> BacklinkIndexingItem:
+        rec = update_manual_backlink_url(
+            self.db,
+            backlink_id=backlink_id,
+            referring_url=payload.referring_url or "",
+        )
+        site = self.db.get(Website, rec.root_website_id)
+        res = ensure_result_row(self.db, rec)
+        return self._to_backlink_item(
+            rec,
+            res,
+            {rec.root_website_id: site.name if site else f"Website #{rec.root_website_id}"},
         )
 
     def _active_in_flight_backlink_ids(self) -> tuple[set[int], set[str]]:
@@ -1519,6 +1607,46 @@ class BacklinkIndexingManagerService:
             rec for bid in pending_ids if (rec := self.db.get(BacklinkRecord, bid)) is not None
         ]
 
+        pending_website_ids = {rec.root_website_id for rec in pending_records}
+        website_domains: dict[int, str] = {}
+        site_backlink_rows: dict[int, list[tuple[int, str, str, str]]] = {}
+        if pending_website_ids:
+            website_domains = {
+                site.id: site.domain
+                for site in self.db.scalars(
+                    select(Website).where(Website.id.in_(pending_website_ids))
+                )
+                if site.domain
+            }
+            for row_id, site_id, ref_url, ref_hash, tier in self.db.execute(
+                select(
+                    BacklinkRecord.id,
+                    BacklinkRecord.root_website_id,
+                    BacklinkRecord.referring_url,
+                    BacklinkRecord.referring_url_hash,
+                    BacklinkRecord.backlink_tier,
+                ).where(BacklinkRecord.root_website_id.in_(pending_website_ids))
+            ).all():
+                site_backlink_rows.setdefault(site_id, []).append(
+                    (row_id, ref_url, ref_hash, tier)
+                )
+
+        def _known_targets_for(rec: BacklinkRecord) -> dict[str, tuple[int, str]]:
+            if rec.destination_url:
+                return {}
+            targets: dict[str, tuple[int, str]] = {}
+            for other_id, other_url, other_hash, other_tier in site_backlink_rows.get(
+                rec.root_website_id, ()
+            ):
+                if other_id == rec.id or other_hash == rec.referring_url_hash:
+                    continue
+                exact_u, base_u = _comparable_destination(other_url)
+                if exact_u and exact_u not in targets:
+                    targets[exact_u] = (other_id, other_tier)
+                if base_u and base_u not in targets:
+                    targets[base_u] = (other_id, other_tier)
+            return targets
+
         # Pre-run thread-safe HTTP technical inspections up to background_concurrency
         tech_by_id: dict[int, TechnicalInspectionResult] = {}
         workers = max(1, min(5, int(general.background_concurrency)))
@@ -1532,6 +1660,8 @@ class BacklinkIndexingManagerService:
                         settings=self.settings,
                         fetcher=SafeHttpFetcher(settings=self.settings),
                         platform_key=rec.platform_key,
+                        root_website_domain=website_domains.get(rec.root_website_id),
+                        known_backlink_targets=_known_targets_for(rec),
                     )
                     for rec in pending_records
                 }
@@ -1545,6 +1675,8 @@ class BacklinkIndexingManagerService:
                     settings=self.settings,
                     fetcher=self.fetcher,
                     platform_key=rec.platform_key,
+                    root_website_domain=website_domains.get(rec.root_website_id),
+                    known_backlink_targets=_known_targets_for(rec),
                 )
 
         remaining_google = self._remaining_daily_google_budget(general.requests_per_day)
@@ -1580,6 +1712,28 @@ class BacklinkIndexingManagerService:
             res.check_count += 1
             res.last_checked_at = now
             res.last_error = tech.error_message
+
+            # Populate missing metadata discovered during verification without overwriting existing
+            # explicit or historical tier/parent/destination records.
+            if tech.backlink_found is True:
+                if not rec.destination_url and tech.found_destination_url:
+                    rec.destination_url = tech.found_destination_url
+                if not rec.anchor_text and tech.found_anchor_text:
+                    rec.anchor_text = tech.found_anchor_text[:255]
+                if not rec.link_rel and tech.found_link_rel:
+                    rec.link_rel = tech.found_link_rel[:100]
+                if (
+                    rec.parent_backlink_id is None
+                    and tech.matched_parent_backlink_id is not None
+                    and tech.matched_parent_backlink_id != rec.id
+                ):
+                    rec.parent_backlink_id = tech.matched_parent_backlink_id
+                if rec.backlink_tier == "unclassified" and tech.inferred_backlink_tier in {
+                    "tier_1",
+                    "tier_2",
+                    "tier_3",
+                }:
+                    rec.backlink_tier = tech.inferred_backlink_tier
 
             if tech.backlink_verification_status == "verified":
                 job.verified_count += 1
@@ -1637,12 +1791,10 @@ class BacklinkIndexingManagerService:
                         )
                 elif host_key in any_inow_by_host:
                     res.indexnow_status = "key_verification_pending"
-                elif host_key in _THIRD_PARTY_UNSUPPORTED_HOSTS or not all_indexnow_configs:
-                    res.indexnow_status = (
-                        "unsupported"
-                        if host_key in _THIRD_PARTY_UNSUPPORTED_HOSTS or all_indexnow_configs
-                        else "not_configured"
-                    )
+                elif host_key in _THIRD_PARTY_UNSUPPORTED_HOSTS or all_indexnow_configs:
+                    res.indexnow_status = "unsupported"
+                else:
+                    res.indexnow_status = "not_configured"
 
             # Determine Google Search Console URL Inspection eligibility
             if not skip_google:

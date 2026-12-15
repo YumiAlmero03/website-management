@@ -7,6 +7,7 @@ import type {
   MediumPostType,
   TelegraphMediumConfig,
 } from '~/types/mediums'
+import type { WordPressComAppSettingsInput } from '~/types/wordpressCom'
 import { extractErrorMessage } from '~/utils/format'
 import {
   accountWeeklyTotal,
@@ -25,13 +26,18 @@ const props = defineProps<{
   medium: Medium | null
   category: MediumCategory
   platforms: MediumPlatform[]
+  websites: { id: number; name: string }[]
   saving: boolean
   error: string
   telegraphBusy?: boolean
 }>()
 const open = defineModel<boolean>('open', { required: true })
 const emit = defineEmits<{
-  save: [input: MediumInput, telegraph?: { config: TelegraphMediumConfig; createAccountIfMissing: boolean }]
+  save: [
+    input: MediumInput,
+    telegraph?: { config: TelegraphMediumConfig; createAccountIfMissing: boolean },
+    wordpressCom?: WordPressComAppSettingsInput,
+  ]
   platformCreated: [platform: MediumPlatform]
   telegraphAction: [action: 'create-account' | 'test', mediumId: number]
   close: []
@@ -56,6 +62,10 @@ const telegraphAuthorUrl = ref('')
 const telegraphAccessToken = ref('')
 const telegraphAutoCreateAccount = ref(true)
 const telegraphAutoPublish = ref(false)
+
+const wpClientId = ref('')
+const wpClientSecret = ref('')
+const wpTimezone = ref('Asia/Manila')
 
 const addingPlatform = ref(false)
 const newPlatformName = ref('')
@@ -86,6 +96,9 @@ const selectedPlatform = computed(() =>
 const isTelegraph = computed(() =>
   category.value === 'editorial' && selectedPlatform.value?.key === 'telegraph',
 )
+const isWordPressCom = computed(() =>
+  category.value === 'editorial' && selectedPlatform.value?.key === 'wordpress_com',
+)
 
 watch(() => [open.value, props.medium] as const, ([visible, medium]) => {
   if (!visible) return
@@ -106,6 +119,9 @@ watch(() => [open.value, props.medium] as const, ([visible, medium]) => {
   telegraphAccessToken.value = ''
   telegraphAutoCreateAccount.value = !medium?.telegraph?.has_credentials
   telegraphAutoPublish.value = medium?.telegraph?.auto_publish_enabled ?? false
+  wpClientId.value = medium?.wordpress_com?.client_id ?? ''
+  wpClientSecret.value = ''
+  wpTimezone.value = medium?.wordpress_com?.timezone ?? 'Asia/Manila'
   invalid.value = ''
   addingPlatform.value = false
   newPlatformName.value = ''
@@ -215,6 +231,13 @@ function submit() {
         createAccountIfMissing: shouldAutoCreate,
       }
     : undefined
+  const wordpressComPayload: WordPressComAppSettingsInput | undefined = isWordPressCom.value
+    ? {
+        client_id: wpClientId.value.trim(),
+        ...(wpClientSecret.value.trim() ? { client_secret: wpClientSecret.value.trim() } : {}),
+        timezone: wpTimezone.value.trim() || 'Asia/Manila',
+      }
+    : undefined
   try {
     emit('save', {
       account_name: accountName.value.trim(),
@@ -226,7 +249,7 @@ function submit() {
       is_active: enabled.value,
       assigned_website_ids: [],
       ...buildAccountPostingLimitPayload(limits, props.medium),
-    }, telegraphPayload)
+    }, telegraphPayload, wordpressComPayload)
   }
   catch (error) {
     if (!(error instanceof Error)) throw error
@@ -343,6 +366,15 @@ function submit() {
           </div>
           <p class="text-xs text-muted">Leave both blank to use the article’s default length.</p>
         </fieldset>
+
+        <WordPressComSettings
+          v-if="isWordPressCom"
+          v-model:client-id="wpClientId"
+          v-model:client-secret="wpClientSecret"
+          v-model:timezone="wpTimezone"
+          :medium="medium"
+          :websites="websites"
+        />
 
         <fieldset v-if="isTelegraph" class="space-y-3 rounded-lg border border-default bg-slate-50/50 p-3 dark:bg-slate-900/40">
           <div class="flex flex-wrap items-center justify-between gap-2">

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Any
 
 from sqlalchemy import (
     JSON,
@@ -33,6 +34,8 @@ class ContentSource(TimestampMixin, Base):
     source_url: Mapped[str | None] = mapped_column(String(2048))
     usage_modes: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
     instructions: Mapped[str | None] = mapped_column(Text)
+    record_fetch_instructions: Mapped[str | None] = mapped_column(Text)
+    last_refresh_counts: Mapped[dict[str, int] | None] = mapped_column(JSON)
     platform_instructions: Mapped[dict[str, str]] = mapped_column(
         JSON, default=dict, nullable=False
     )
@@ -115,6 +118,7 @@ class ContentSourceItem(TimestampMixin, Base):
     retrieved_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now_naive, nullable=False)
     retrieval_method: Mapped[str] = mapped_column(String(32), nullable=False)
     content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    structured_data: Mapped[dict[str, Any] | None] = mapped_column(JSON)
 
 
 class SportsScheduleItem(TimestampMixin, Base):

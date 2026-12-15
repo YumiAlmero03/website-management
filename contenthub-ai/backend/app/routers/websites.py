@@ -13,6 +13,9 @@ from app.core.dependencies import (
 )
 from app.schemas.common import MessageResponse
 from app.schemas.website import (
+    PlannedKeywordsAddRequest,
+    PlannedKeywordsMutationResponse,
+    PlannedKeywordsResponse,
     ScanLogListResponse,
     ScanLogResponse,
     ScanTriggerRequest,
@@ -86,6 +89,47 @@ def get_website_keyword_bank(
     website_service: Annotated[WebsiteService, Depends(get_website_service)],
 ) -> list[str]:
     return website_service.get_keyword_bank(website_id)
+
+
+@router.get("/{website_id}/planned-keywords", response_model=PlannedKeywordsResponse)
+def get_website_planned_keywords(
+    website_id: int,
+    _admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    website_service: Annotated[WebsiteService, Depends(get_website_service)],
+) -> PlannedKeywordsResponse:
+    return website_service.get_planned_keywords(website_id)
+
+
+@router.post("/{website_id}/planned-keywords", response_model=PlannedKeywordsMutationResponse)
+def add_website_planned_keywords(
+    website_id: int,
+    payload: PlannedKeywordsAddRequest,
+    request: Request,
+    admin: Annotated[AuthenticatedSession, Depends(require_csrf)],
+    website_service: Annotated[WebsiteService, Depends(get_website_service)],
+) -> PlannedKeywordsMutationResponse:
+    return website_service.add_planned_keywords(
+        website_id,
+        payload.keywords,
+        user_id=admin.user.id,
+        ip_address=extract_client_ip(request),
+    )
+
+
+@router.delete("/{website_id}/planned-keywords", response_model=PlannedKeywordsResponse)
+def remove_website_planned_keyword(
+    website_id: int,
+    request: Request,
+    admin: Annotated[AuthenticatedSession, Depends(require_csrf)],
+    website_service: Annotated[WebsiteService, Depends(get_website_service)],
+    keyword: str = Query(..., min_length=1, max_length=255),
+) -> PlannedKeywordsResponse:
+    return website_service.remove_planned_keyword(
+        website_id,
+        keyword,
+        user_id=admin.user.id,
+        ip_address=extract_client_ip(request),
+    )
 
 
 @router.patch("/{website_id}", response_model=WebsiteResponse)

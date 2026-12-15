@@ -22,7 +22,7 @@ from app.core.logging import get_logger
 from app.core.security import decrypt_secret
 from app.models.ai_generation_job import AiGenerationJob
 from app.models.base import ensure_utc, utc_now, utc_now_naive
-from app.models.editorial import is_blog_planner_topic
+from app.models.editorial import is_blog_planner_topic, is_website_blog_topic
 from app.models.platform import Platform
 from app.models.prompt_template import PromptTemplate
 from app.models.social_post import SocialPost
@@ -1035,6 +1035,10 @@ class AiGenerationService:
             article = self.editorial_repo.get_article(website_id, article_id, for_update=True)
             if article is None:
                 raise NotFoundError(f"Editorial article #{article_id} not found.")
+            if is_website_blog_topic(topic) and article.status not in {
+                "draft", "pending_review", "needs_review",
+            }:
+                raise ConflictError("Reopen the approved website blog before regenerating.")
             latest_job = self.ai_repo.get_latest_article_job(
                 website_id, article_id, for_update=True,
             )

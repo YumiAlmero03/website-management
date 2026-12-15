@@ -62,6 +62,7 @@ class Website(TimestampMixin, Base):
     tone: Mapped[str | None] = mapped_column(String(120), nullable=True)
     target_keywords: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
     keyword_bank: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
+    planned_keyword_bank: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
     restricted_keywords: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
     default_hashtags: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
     default_cta: Mapped[str | None] = mapped_column(String(255), nullable=True)

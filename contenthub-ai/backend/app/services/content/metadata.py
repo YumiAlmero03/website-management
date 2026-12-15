@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urljoin, urlparse
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Tag
 
 from app.services.scanner.url_normalizer import is_same_site, normalize_url
 
@@ -125,11 +125,29 @@ def _extract_jsonld_image(raw_image: Any) -> str | None:
     return None
 
 
+def parse_page_html(html_content: str) -> BeautifulSoup:
+    soup = BeautifulSoup(html_content, "html.parser")
+    for tag in soup.select("template, [hidden]"):
+        tag.decompose()
+    return soup
+
+
+def find_main_content(soup: BeautifulSoup) -> Tag | None:
+    main = soup.select_one('main, [role="main"], [itemprop="mainContentOfPage"]')
+    if main is not None:
+        return main
+    article_body = soup.select_one('[itemprop="articleBody"]')
+    if article_body is not None:
+        return article_body
+    articles = soup.select("article:not(nav *, header *, footer *, aside *)", limit=2)
+    return articles[0] if len(articles) == 1 else None
+
+
 def extract_html_metadata(
-    html_content: str, *, page_url: str, domain: str | None = None
+    html_content: str | BeautifulSoup, *, page_url: str, domain: str | None = None
 ) -> ExtractedMetadata:
     """Extract canonical URL, H1, OG/Twitter/JSON-LD metadata, nav/internal links, and images."""
-    soup = BeautifulSoup(html_content, "html.parser")
+    soup = parse_page_html(html_content) if isinstance(html_content, str) else html_content
     meta = ExtractedMetadata()
     resolved_domain = domain or (urlparse(page_url).hostname or "")
 
@@ -143,10 +161,13 @@ def extract_html_metadata(
     if canonical_link and canonical_link.get("href"):
         meta.canonical_url = urljoin(page_url, str(canonical_link["href"]).strip())
 
-    h1 = soup.find("h1")
+    content_scope = find_main_content(soup) or soup.body or soup
+    headings = content_scope.select(":is(h1, h2, h3):not(nav *, footer *, aside *)")
+    h1 = next((heading for heading in headings if heading.name == "h1"), None)
     meta.h1_text = h1.get_text(" ", strip=True)[:500] if h1 else None
-    doc_title = soup.title.string.strip() if soup.title and soup.title.string else None
-    meta.title = _meta_content(soup, prop="og:title") or meta.h1_text or doc_title
+    title_tag = (soup.head or soup.html or soup).find("title", recursive=False)
+    doc_title = " ".join(title_tag.get_text(" ", strip=True).split()) if title_tag else None
+    meta.title = doc_title or meta.h1_text or _meta_content(soup, prop="og:title")
     meta.og_type = _meta_content(soup, prop="og:type")
 
     meta.meta_description = (
@@ -294,8 +315,7 @@ def extract_html_metadata(
     if raw_image:
         meta.featured_image_url = urljoin(page_url, raw_image)
 
-    body_scope = soup.find("article") or soup.find("main") or soup.body or soup
-    for heading in body_scope.find_all(["h1", "h2", "h3"]):
+    for heading in headings:
         text = heading.get_text(" ", strip=True)
         if text and len(text) <= 240 and text not in meta.headings:
             meta.headings.append(text)

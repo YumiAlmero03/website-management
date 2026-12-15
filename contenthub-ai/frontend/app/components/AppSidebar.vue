@@ -118,6 +118,12 @@ function handleNavClick() {
           {{ item.label }}
         </span>
         <span
+          v-if="(!uiStore.sidebarCollapsed || uiStore.mobileSidebarOpen) && item.id === 'tasks' && uiStore.pendingTasksCount > 0"
+          class="rounded-full bg-rose-100 px-1.5 py-0.5 text-[10px] font-semibold text-rose-700 dark:bg-rose-900/50 dark:text-rose-300"
+        >
+          {{ uiStore.pendingTasksCount }}
+        </span>
+        <span
           v-if="(!uiStore.sidebarCollapsed || uiStore.mobileSidebarOpen) && item.id === 'content-approval' && uiStore.pendingApprovalsCount > 0"
           class="rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 dark:bg-amber-900/50 dark:text-amber-300"
         >

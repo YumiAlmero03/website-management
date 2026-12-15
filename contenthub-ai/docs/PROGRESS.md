@@ -3,7 +3,7 @@
 ## Current Phase
 - **Active Phase:** Phase 6.1 — Medium Management and Content Sources
 - **Status:** Phase 6.1 is locally verified. Production deployment and live provider checks remain pending. Phase 5 administrator QA remains deferred.
-- **Last Updated:** 2026-12-12
+- **Last Updated:** 2026-12-15
 - **Phase 3 Formal QA Audit:** **PASS** — see [docs/PHASE_3_VERIFICATION.md](./PHASE_3_VERIFICATION.md) (verified live Gemini `gemini-3.5-flash-lite`, live LocalAI `:8081` reasoning-model keyword refinement fix + offline fallback, isolated MySQL `8.0.45` E2E cache/draft/Resource Guardian flow, `86` backend tests + `22` Vitest tests + authenticated headless Chrome walkthrough).
 
 ## Completed Tasks
@@ -11,6 +11,14 @@
 - Nuxt 4 + TypeScript + Tailwind CSS v4 + Nuxt UI v4 + Pinia + Lucide Icons, FastAPI + SQLAlchemy 2 + PyMySQL + Alembic (`20261126_0001`), Argon2id auth, SHA-256 sessions, CSRF, login rate limit, Fernet encryption, redaction, `check-db` & `init-admin` CLI, Dashboard/Health/Logs/Settings pages.
 
 ### Phase 2 & Phase 2.1 — Website-Centric Monitoring, Discovery & Universal Content Library
+- **JavaScript page extraction (2026-12-14)** uses sandboxed Chromium for pages
+  that return an empty HTML shell. Full Scan refreshes discovery endpoints and
+  updates existing rows from the rendered title and main content. All 15
+  affected Jade URLs rendered successfully with 12 titles and 13 content
+  hashes. The site itself repeats the title across its blog archive and
+  returns the same empty listing on three archive pages. Ruff passed, pytest
+  reported 346 passed and 28 MySQL tests skipped, and Nuxt typecheck, build,
+  and all 60 frontend tests passed.
 - **Merged Brand into Website Management (`20261127_0003`):** Website-owned brand profile, custom `website_categories`, isolated per-source conditional ETag/Last-Modified discovery caching, two-phase resumable scanning, deterministic URL classification + manual overrides, and 7-tab Universal Content Library (`/content-library`).
 - **Website workspace performance and Keyword Bank:** The overview loads independently from tab data, scan polling requests history, and content totals use SQL aggregates. The content list reuses keyword matches per website. The Keyword Bank combines manual and content keywords with search and paginated pills. Bygame's local 25-item content benchmark fell from about 15 seconds to under one second.
 - **Scan History diagnostics (2026-12-12)** added View Logs for scan errors, failed discovery sources, and per-URL diagnostics. Discovery errors raised before URL extraction now preserve source details. Ruff, Nuxt typecheck, and the production build passed. Backend tests reported 328 passed and 28 live MySQL tests skipped. All 60 frontend tests passed. A browser check with fixtures covered the log panel and older scans with missing details. The rebuilt local Docker stack passed sign-in, API health, and scan diagnostics access checks.
@@ -188,6 +196,14 @@
   43 frontend tests, type checking, a production build, and authenticated
   Chrome passed.
 - On 2026-12-12, fixed a Medium editor crash caused by numeric posting-count input and stopped Enter in the count fields from submitting the form. Chrome verified that typing and pressing Enter keep the dialog open, the weekly total updates, and saving submits the new count. All 60 frontend tests, type checking, the production build, and the local Docker web smoke check passed.
+- On 2026-12-15, repaired the WordPress.com OAuth callback for site-scoped
+  grants. When the site index denies the grant, ContentHub checks access to
+  editable posts with a read-only request. The selected site's identity must
+  match the medium. If that request explicitly requires account-wide scope,
+  Mediums shows a separate consent option. Ruff, 22 WordPress integration and
+  publication tests, all 79 frontend tests, Nuxt typecheck, and the web build
+  passed. The rebuilt local API and web served the fix on port 3100. A fresh
+  WordPress.com consent is required to verify the connection with a live account.
 
 ### 2026-12-07 · Blog Planner internal links and single-pass generation
 
@@ -195,6 +211,25 @@
 - Website articles now use one structured Gemini request after preflight. Python validates the complete Markdown response. Incomplete responses and writing rule violations go to Needs Review, where the administrator can edit or confirm Fix with AI.
 - Added `20261207_0021` for generation selections, research provenance, and validation results. Applied it to the isolated MySQL test schema. Ruff, 244 non-MySQL backend tests, five selected MySQL regressions, 47 frontend tests, Nuxt type checking and build, and local smoke checks passed. See the [Blog Planner workflow](./BLOG_PLANNER.md) and [verification report](./PHASE_5_VERIFICATION.md#blog-planner-verification-december-7-2026).
 - On 2026-12-12, reduced new website article drafts to two or three internal links, with the homepage first and unique anchor text. Added optional article word ranges to Editorial Mediums in migration `20261212_0026`. Generation validates the rendered word count when a range is set. Chrome fixture checks covered manual link selection and entering, saving, and clearing a Medium range. Ruff, 341 backend tests, all 60 frontend tests, type checking, and the frontend build passed. The backend suite skipped 28 live MySQL tests. Applied the migration and checked frontend, API health, and Medium API authorization in local Docker.
+
+### 2026-12-15 · Weekly website blog generation
+
+- Added a Monday–Sunday Blog Generation workspace with per-website posting
+  targets, keyword and time reservations, five-link draft validation, and
+  approval of exact article revisions. The existing editor handles review and
+  revision, and Automation handles preparation and due CMS jobs. Automatic
+  weekly drafting is disabled by default.
+- Migration `20261214_0027` adds the settings, weeks, and reservation rows and
+  extends Automation job parameters. An isolated MySQL test verified keyword
+  scoping, cancellation, repeat planning, reapproval after edits, one
+  confirmed mocked CMS publication, and Content Library synchronization.
+- A browser smoke test with mocked API responses verified the weekly page,
+  settings, approval controls, and editor preview. The isolated FastAPI
+  smoke test verified authentication, CSRF, settings, and repeated queue
+  requests. Ruff passed, the backend suite reported 380 passed and 31 MySQL
+  tests skipped, and all 73 frontend tests, Nuxt typecheck, and the production
+  build passed. The separate MySQL run exercised the weekly blog and
+  Automation integration tests. [Blog Generation](BLOG_GENERATION.md)
 
 ### 2026-12-07 · Phase 6.2 Backlink Indexing Manager
 
@@ -239,4 +274,28 @@
 - Ruff, 327 non-MySQL tests, 60 frontend tests, type checking, the Nuxt
   build, and a local smoke test passed. The isolated migration check stopped
   at a duplicate `gsc_property_url` column in an older migration.
+
+### 2026-12-15 · Blog Generation category-based LocalAI keyword research
+
+- Added website-specific **Blog Categories** (`website_blog_categories`, migration
+  `20261215_0035`) under **Websites → Settings & Brand Profile → Blog Generation**,
+  supporting manual add/edit/remove/enable/disable plus automatic Website Scanner
+  category discovery (Python 7-signal extraction from navigation, blog categories,
+  archive pages, JSON-LD structured data, URL hierarchy, sitemaps, and page/game
+  classifications + LocalAI classification and normalization into suggested
+  categories pending admin approval). Rescanning preserves manual categories and
+  never reintroduces rejected or disabled categories.
+- Replaced Blog Generation keyword-reusing inventory with **category-based LocalAI
+  keyword research** (`BlogKeywordResearchService` + `WeeklyBlogService`): random
+  balanced category distribution with failover and bounded attempts, zero Gemini
+  calls during keyword research, strict per-website unused keyword enforcement
+  across all page/game/blog primary & secondary keywords, drafts, plans, reserved
+  and published slots (NFKC/casefold/whitespace normalization, stemming, RapidFuzz,
+  SEO title/H1/slug checks, and LocalAI semantic duplicate checks), transactional
+  `SELECT ... FOR UPDATE` re-validation before reservation, incomplete content
+  inventory warnings, and shortage reporting without reusing existing keywords.
+- Updated **Blog Generation** (`/blog-generation`) with a **Category** filter,
+  selected category column, incomplete inventory warning with scan link, detailed
+  shortage reasons, and per-article & week-level **Keyword Research Audit** modals.
+  See [Blog Generation](BLOG_GENERATION.md).
 

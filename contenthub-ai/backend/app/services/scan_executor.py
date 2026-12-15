@@ -44,8 +44,10 @@ from app.services.content.media import MediaAssetProcessor, MediaValidationError
 from app.services.content.revisions import create_revision_snapshot, has_content_changed
 from app.services.monitoring.health_service import HealthService
 from app.services.scanner.base import DiscoveredCandidate, EndpointFetchRecord
+from app.services.scanner.browser import PlaywrightFallbackAdapter
 from app.services.scanner.classifier import classify_url
-from app.services.scanner.exceptions import DiscoveryError, ScannerError
+from app.services.scanner.exceptions import BrowserUnavailableError, DiscoveryError, ScannerError
+from app.services.scanner.html import is_javascript_shell
 from app.services.scanner.manager import (
     AggregatedDiscoveryOutput,
     SourceEndpointState,
@@ -926,6 +928,7 @@ class ScanExecutorService:
             fetcher=self.fetcher,
             media_repo=self.media_repo,
         )
+        browser = PlaywrightFallbackAdapter(settings=self.settings, fetcher=self.fetcher)
 
         processed_this_run = 0
         batch_index = 0
@@ -969,6 +972,7 @@ class ScanExecutorService:
                     robots=robots,
                     extractor=extractor,
                     media_processor=media_processor,
+                    browser=browser,
                     new_content_ids=new_content_ids,
                 )
                 processed_this_run += 1
@@ -992,6 +996,7 @@ class ScanExecutorService:
         extractor: ContentExtractionEngine,
         media_processor: MediaAssetProcessor,
         new_content_ids: set[int],
+        browser: PlaywrightFallbackAdapter | None = None,
     ) -> None:
         now_naive = utc_now_naive()
         existing = (
@@ -1068,7 +1073,11 @@ class ScanExecutorService:
             response_status = 200
         else:
             try:
-                response = self.fetcher.fetch(item.url, stop_on_redirect=True)
+                response = self.fetcher.fetch(
+                    item.url,
+                    accept="text/html,application/xhtml+xml;q=0.9,*/*;q=0.5",
+                    stop_on_redirect=True,
+                )
                 response_status = response.status_code
             except ScannerError as exc:
                 self._record_item_failure_or_exclusion(
@@ -1114,9 +1123,46 @@ class ScanExecutorService:
                 )
                 return
 
+            html = response.text
+            if response.headers.get("cf-mitigated", "").lower() == "challenge":
+                self._record_item_failure_or_exclusion(
+                    site=site,
+                    item=item,
+                    existing=existing,
+                    item_status="failed",
+                    http_status=response_status,
+                    failure_reason="access_challenge",
+                    error_detail="Origin returned a browser verification challenge.",
+                    now_naive=now_naive,
+                )
+                return
+
+            if is_javascript_shell(html):
+                active_browser = browser or PlaywrightFallbackAdapter(
+                    settings=self.settings, fetcher=self.fetcher
+                )
+                try:
+                    html = active_browser.render_html(
+                        item.url, initial_response=response, robots=robots
+                    )
+                    if is_javascript_shell(html):
+                        raise BrowserUnavailableError("Rendered page still has no visible content.")
+                except ScannerError as exc:
+                    self._record_item_failure_or_exclusion(
+                        site=site,
+                        item=item,
+                        existing=existing,
+                        item_status="failed",
+                        http_status=response_status,
+                        failure_reason="browser_render_failed",
+                        error_detail=str(exc),
+                        now_naive=now_naive,
+                    )
+                    return
+
             try:
                 extracted = extractor.extract_from_html(
-                    response.text,
+                    html,
                     page_url=item.url,
                     domain=site.domain,
                     candidate=cand,
@@ -1520,6 +1566,48 @@ class ScanExecutorService:
                     metadata={"scan_id": scan_id, "website_id": site.id},
                     ip_address=None,
                 )
+        if scan_mode in {"full", "incremental", "resume"} and can_inspect:
+            db_session = getattr(self.content_repo, "db", None)
+            if db_session is not None:
+                try:
+                    from app.services.editorial.blog_category_service import BlogCategoryService
+
+                    cat_result = BlogCategoryService(
+                        db_session, self.settings
+                    ).discover_and_save_categories(site.id)
+                    if cat_result.discovered_count > 0:
+                        self.activity_repo.create(
+                            user_id=None,
+                            actor_type="scheduler",
+                            category="scans",
+                            action="scan.blog_categories_discovered",
+                            level="info",
+                            message=(
+                                f"Discovered {cat_result.discovered_count} suggested Blog "
+                                f"Categor{'y' if cat_result.discovered_count == 1 else 'ies'} "
+                                f"for '{site.name}' (pending approval)."
+                            ),
+                            metadata={
+                                "scan_id": scan_id,
+                                "website_id": site.id,
+                                "discovered_count": cat_result.discovered_count,
+                                "used_localai": cat_result.used_localai,
+                            },
+                            ip_address=None,
+                        )
+                except Exception as exc:  # pragma: no cover - defensive scan isolation guard
+                    self.activity_repo.create(
+                        user_id=None,
+                        actor_type="scheduler",
+                        category="scans",
+                        action="scan.blog_categories_skipped",
+                        level="warning",
+                        message=(
+                            f"Blog category discovery skipped for '{site.name}': {str(exc)[:300]}"
+                        ),
+                        metadata={"scan_id": scan_id, "website_id": site.id},
+                        ip_address=None,
+                    )
         return self._to_scan_response(updated_scan, site_name=site.name)
 
     def _finalize_failed(

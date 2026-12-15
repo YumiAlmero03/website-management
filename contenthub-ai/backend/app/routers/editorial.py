@@ -1,4 +1,4 @@
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Body, Depends, Query, Request, Response, status
 
@@ -36,6 +36,7 @@ from app.schemas.editorial import (
     EditorialTopicListResponse,
     EditorialTopicResponse,
     EditorialTopicUpdateRequest,
+    KeywordUsageCheckResponse,
     ManualArticlePublishRequest,
     SeoValidationResult,
     TelegraphAccountCreateRequest,
@@ -89,8 +90,9 @@ def list_article_publishing_profiles(
     website_id: int,
     _admin: Annotated[AuthenticatedSession, Depends(require_admin)],
     service: Annotated[ArticlePublishingService, Depends(get_article_publishing_service)],
+    scope: Literal["website", "medium"] | None = Query(default=None),
 ) -> list[ArticlePublishingProfileResponse]:
-    return service.list_profiles(website_id)
+    return service.list_profiles(website_id, scope=scope)
 
 
 @router.post(
@@ -267,11 +269,20 @@ def list_editorial_topics(
     _admin: Annotated[AuthenticatedSession, Depends(require_admin)],
     service: Annotated[EditorialService, Depends(get_editorial_service)],
     status: str | None = None,
+    scope: Literal["website", "medium"] | None = Query(default=None),
+    medium_id: int | None = Query(default=None, ge=1),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=100),
 ) -> EditorialTopicListResponse:
     return EditorialTopicListResponse(
-        **service.list_topics(website_id, status=status, page=page, page_size=page_size)
+        **service.list_topics(
+            website_id,
+            status=status,
+            scope=scope,
+            medium_id=medium_id,
+            page=page,
+            page_size=page_size,
+        )
     )
 
 
@@ -369,10 +380,41 @@ def list_editorial_articles(
     website_id: int,
     _admin: Annotated[AuthenticatedSession, Depends(require_admin)],
     service: Annotated[EditorialService, Depends(get_editorial_service)],
+    scope: Literal["website", "medium"] | None = Query(default=None),
+    medium_id: int | None = Query(default=None, ge=1),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=100),
 ) -> ArticleListResponse:
-    return ArticleListResponse(**service.list_articles(website_id, page=page, page_size=page_size))
+    return ArticleListResponse(
+        **service.list_articles(
+            website_id,
+            scope=scope,
+            medium_id=medium_id,
+            page=page,
+            page_size=page_size,
+        )
+    )
+
+
+@router.get("/websites/{website_id}/keyword-usage", response_model=KeywordUsageCheckResponse)
+def check_editorial_keyword_usage(
+    website_id: int,
+    _admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    service: Annotated[EditorialService, Depends(get_editorial_service)],
+    keyword: str = Query(..., min_length=1, max_length=255),
+    exclude_article_id: int | None = Query(default=None, ge=1),
+    exclude_topic_id: int | None = Query(default=None, ge=1),
+    scope: Literal["website", "medium"] | None = Query(default=None),
+) -> KeywordUsageCheckResponse:
+    return KeywordUsageCheckResponse(
+        **service.check_keyword_usage(
+            website_id,
+            keyword,
+            exclude_article_id=exclude_article_id,
+            exclude_topic_id=exclude_topic_id,
+            scope=scope,
+        )
+    )
 
 
 @router.post(
@@ -399,6 +441,21 @@ def get_editorial_article(
     service: Annotated[EditorialService, Depends(get_editorial_service)],
 ) -> ArticleResponse:
     return ArticleResponse.model_validate(service.get_article(website_id, article_id))
+
+
+@router.post(
+    "/websites/{website_id}/articles/{article_id}/reject",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_csrf)],
+)
+def reject_editorial_article(
+    website_id: int,
+    article_id: int,
+    admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    service: Annotated[EditorialService, Depends(get_editorial_service)],
+) -> Response:
+    service.reject_article(website_id, article_id, user_id=admin.user.id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.get(
@@ -549,6 +606,8 @@ def publish_editorial_article(
         article_id,
         profile_id,
         requested_status=data.requested_status,
+        available_at=data.scheduled_at,
+        featured_image_id=data.featured_image_id,
     )
 
 

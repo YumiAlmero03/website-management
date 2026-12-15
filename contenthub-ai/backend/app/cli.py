@@ -98,11 +98,23 @@ def _build_ai_generation_service(db: Session, settings: Settings) -> AiGeneratio
 def _build_article_publishing_service(db: Session, settings: Settings) -> ArticlePublishingService:
     from app.services.mediums import MediumService
 
+    def queue_blog_inspection(website_id: int, content_id: int) -> None:
+        fetcher = SafeHttpFetcher(settings=settings)
+        try:
+            IndexingService(
+                db=db, settings=settings, health_service=HealthService(settings=settings),
+                fetcher=fetcher,
+            ).queue_published_blog_inspection(website_id, content_id)
+        finally:
+            fetcher.close()
+
     return ArticlePublishingService(
         settings=settings,
         website_repo=SQLAlchemyWebsiteRepository(db),
         editorial_repo=SQLAlchemyEditorialRepository(db),
         medium_service=MediumService(db),
+        website_blog_ai=lambda: _build_ai_generation_service(db, settings),
+        inspect_published_blog=queue_blog_inspection,
     )
 
 
@@ -968,7 +980,135 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Submit immediately for all enabled verified websites regardless of scheduled minute.",
     )
+    tasks_parser = subparsers.add_parser(
+        "tasks",
+        help="List, add, update, or sync shared admin/assistant/system tasks in MySQL.",
+    )
+    tasks_sub = tasks_parser.add_subparsers(dest="tasks_action", required=True)
+    tasks_list = tasks_sub.add_parser("list", help="List tasks.")
+    tasks_list.add_argument("--no-sync", action="store_true", help="Skip live system sync.")
+    tasks_list.add_argument(
+        "--status", choices=["pending", "done"], default=None, help="Filter by status."
+    )
+    tasks_add = tasks_sub.add_parser("add", help="Add a task to the shared tasks table.")
+    tasks_add.add_argument("--title", required=True, help="Task title.")
+    tasks_add.add_argument("--description", default=None, help="Optional description.")
+    tasks_add.add_argument("--notes", default=None, help="Optional shared notes.")
+    tasks_add.add_argument(
+        "--priority", choices=["high", "normal", "low"], default="normal", help="Priority."
+    )
+    tasks_add.add_argument(
+        "--category",
+        choices=["editorial", "error", "publishing", "backlinks", "maintenance", "general"],
+        default="general",
+        help="Category.",
+    )
+    tasks_add.add_argument(
+        "--source", choices=["assistant", "manual"], default="assistant", help="Task source."
+    )
+    tasks_add.add_argument("--website-id", type=int, default=None, help="Optional website ID.")
+    tasks_add.add_argument("--action-url", default=None, help="Optional internal /route link.")
+    tasks_add.add_argument("--actor", default="assistant", help="Created-by label.")
+    tasks_upd = tasks_sub.add_parser("update", help="Update an existing task by ID.")
+    tasks_upd.add_argument("task_id", type=int, help="Task ID.")
+    tasks_upd.add_argument("--title", default=None, help="Updated title.")
+    tasks_upd.add_argument("--description", default=None, help="Updated description.")
+    tasks_upd.add_argument("--notes", default=None, help="Updated notes.")
+    tasks_upd.add_argument(
+        "--status", choices=["pending", "done"], default=None, help="Updated status."
+    )
+    tasks_upd.add_argument(
+        "--priority", choices=["high", "normal", "low"], default=None, help="Updated priority."
+    )
+    tasks_upd.add_argument(
+        "--category",
+        choices=["editorial", "error", "publishing", "backlinks", "maintenance", "general"],
+        default=None,
+        help="Updated category.",
+    )
+    tasks_upd.add_argument("--action-url", default=None, help="Updated internal /route link.")
+    tasks_upd.add_argument("--actor", default="assistant", help="Updated-by label.")
+    tasks_sub.add_parser("sync", help="Run live system checks and sync tasks.")
     return parser
+
+
+def run_tasks_command(args: argparse.Namespace) -> int:
+    from app.schemas.admin_task import AdminTaskCreateRequest, AdminTaskUpdateRequest
+    from app.services.admin_task_service import AdminTaskService
+
+    cfg = get_settings()
+    session_factory = get_session_factory()
+    with session_factory() as db:
+        service = AdminTaskService(db=db, timezone_name=cfg.app_timezone)
+        try:
+            if args.tasks_action == "sync":
+                res = service.sync_system_tasks()
+                print(
+                    f"Synced system tasks: created={res.created}, "
+                    f"updated={res.updated}, resolved={res.resolved}, pending={res.pending_count}"
+                )
+                return 0
+            if args.tasks_action == "list":
+                res = service.list_tasks(sync=not args.no_sync)
+                sections = (
+                    [("PENDING", res.pending)]
+                    if args.status == "pending"
+                    else [("DONE", res.done)]
+                    if args.status == "done"
+                    else [("PENDING", res.pending), ("DONE", res.done)]
+                )
+                for heading, items in sections:
+                    print(f"=== {heading} ({len(items)}) ===")
+                    for item in items:
+                        print(
+                            f"  #{item.id} [{item.priority}/{item.source}/{item.category}] "
+                            f"{item.title}"
+                        )
+                        if item.notes:
+                            print(f"     notes: {item.notes}")
+                return 0
+            if args.tasks_action == "add":
+                created = service.create_task(
+                    AdminTaskCreateRequest(
+                        title=args.title,
+                        description=args.description,
+                        notes=args.notes,
+                        priority=args.priority,
+                        category=args.category,
+                        source=args.source,
+                        website_id=args.website_id,
+                        action_url=args.action_url,
+                        created_by_label=args.actor,
+                    ),
+                    actor_label=args.actor,
+                )
+                print(f"Created task #{created.id}: {created.title}")
+                return 0
+            if args.tasks_action == "update":
+                patch: dict[str, Any] = {"updated_by_label": args.actor}
+                for key in (
+                    "title",
+                    "description",
+                    "notes",
+                    "status",
+                    "priority",
+                    "category",
+                    "action_url",
+                ):
+                    val = getattr(args, key, None)
+                    if val is not None:
+                        patch[key] = val
+                updated = service.update_task(
+                    args.task_id,
+                    AdminTaskUpdateRequest(**patch),
+                    actor_label=args.actor,
+                )
+                print(f"Updated task #{updated.id} [{updated.status}]: {updated.title}")
+                return 0
+        except AppError as exc:
+            print(f"Error: {exc.detail}", file=sys.stderr)
+            return 1
+    return 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1049,6 +1189,8 @@ def main(argv: list[str] | None = None) -> int:
                 force=bool(args.force),
             ),
         )
+    if args.command == "tasks":
+        return run_tasks_command(args)
 
     parser.print_help()
     return 1

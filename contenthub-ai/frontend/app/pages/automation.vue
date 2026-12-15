@@ -80,7 +80,12 @@ function displayDate(value: string | null, zone = timezone) {
 
 function canRun(rule: AutomationRule) {
   const publishing = rule.kind === 'social_publish' || rule.kind === 'article_publish'
+    || rule.kind === 'website_blog_publish'
   return !!settings.value?.managed && !settings.value.paused && rule.readiness.ready && (!publishing || rule.enabled)
+}
+
+function isManagedBlogRule(rule: AutomationRule) {
+  return rule.kind === 'website_blog_prepare' || rule.kind === 'website_blog_publish'
 }
 
 async function loadSettings() {
@@ -219,6 +224,7 @@ async function toggleEmergencyPause() {
 }
 
 function editRule(rule: AutomationRule) {
+  if (isManagedBlogRule(rule)) return
   selectedRule.value = rule
   scheduleError.value = ''
   scheduleOpen.value = true
@@ -226,7 +232,7 @@ function editRule(rule: AutomationRule) {
 
 async function saveSchedule(input: AutomationRuleInput) {
   const rule = selectedRule.value
-  if (!rule || busy.value) return
+  if (!rule || busy.value || isManagedBlogRule(rule)) return
   command.value = 'schedule'
   scheduleError.value = ''
   try {
@@ -244,7 +250,7 @@ async function saveSchedule(input: AutomationRuleInput) {
 }
 
 async function toggleRule(rule: AutomationRule) {
-  if (busy.value || (!rule.enabled && !rule.readiness.ready)) return
+  if (busy.value || isManagedBlogRule(rule) || (!rule.enabled && !rule.readiness.ready)) return
   command.value = `toggle:${rule.kind}`
   try {
     await api.saveRule(rule.website_id, rule.kind, { ...getRuleInput(rule), enabled: !rule.enabled })
@@ -489,6 +495,9 @@ onUnmounted(() => {
               <th scope="row" class="min-w-40 px-4 py-3 font-medium">
                 {{ rule.label }}
                 <span class="mt-1 block text-xs font-normal text-muted">{{ websiteName(rule.website_id) }}</span>
+                <p v-if="rule.notes" class="mt-2 max-w-64 whitespace-pre-wrap break-words text-xs font-normal text-muted">
+                  {{ rule.notes }}
+                </p>
               </th>
               <td class="min-w-40 px-4 py-3">
                 <div>{{ describeSchedule(rule) }}</div>
@@ -519,18 +528,28 @@ onUnmounted(() => {
               </td>
               <td class="min-w-56 px-4 py-3">
                 <div class="flex flex-wrap gap-1.5">
-                  <UButton size="xs" color="neutral" variant="outline" :disabled="busy" @click="editRule(rule)">Edit schedule</UButton>
-                  <UButton
-                    size="xs"
-                    :color="rule.enabled ? 'neutral' : 'primary'"
-                    variant="outline"
-                    :disabled="busy || (!rule.enabled && !rule.readiness.ready)"
-                    :loading="command === `toggle:${rule.kind}`"
-                    @click="toggleRule(rule)"
+                  <UButton v-if="isManagedBlogRule(rule)"
+                    size="xs" color="neutral" variant="outline"
+                    :to="{ path: `/websites/${rule.website_id}`, query: { tab: 'settings' } }"
+                  >Website settings</UButton>
+                  <template v-else>
+                    <UButton size="xs" color="neutral" variant="outline" :disabled="busy" @click="editRule(rule)">Edit schedule & notes</UButton>
+                    <UButton
+                      size="xs"
+                      :color="rule.enabled ? 'neutral' : 'primary'"
+                      variant="outline"
+                      :disabled="busy || (!rule.enabled && !rule.readiness.ready)"
+                      :loading="command === `toggle:${rule.kind}`"
+                      @click="toggleRule(rule)"
+                    >
+                      {{ rule.enabled ? 'Disable' : 'Enable' }}
+                    </UButton>
+                  </template>
+                  <UButton v-if="rule.kind !== 'website_blog_publish'"
+                    size="xs" color="primary" variant="soft" :disabled="busy || !canRun(rule)" @click="runRule(rule, false)"
                   >
-                    {{ rule.enabled ? 'Disable' : 'Enable' }}
+                    Run Now
                   </UButton>
-                  <UButton size="xs" color="primary" variant="soft" :disabled="busy || !canRun(rule)" @click="runRule(rule, false)">Run Now</UButton>
                   <UButton size="xs" color="neutral" variant="ghost" :disabled="busy || !canDryRun" @click="runRule(rule, true)">Dry Run</UButton>
                 </div>
               </td>

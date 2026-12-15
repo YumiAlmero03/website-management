@@ -7,6 +7,7 @@ from collections import Counter
 from contextlib import suppress
 from datetime import UTC, date, datetime, timedelta
 from datetime import time as dtime
+from itertools import islice
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, urlencode, urlparse, urlsplit
 from zoneinfo import ZoneInfo
@@ -30,6 +31,7 @@ from app.models.editorial import (
     EditorialPlan,
     EditorialTopic,
     is_blog_planner_topic,
+    is_website_blog_topic,
 )
 from app.models.medium import Medium, MediumManualTask, MediumPlatform, MediumReservation
 from app.models.platform import Platform
@@ -65,16 +67,22 @@ from app.services.ai.banned_word_policy import (
 from app.services.ai.exceptions import AiProviderNotConfiguredError
 from app.services.ai.localai import LocalAiProvider, LocalAiTopicSuggestion
 from app.services.content_approval_service import KeywordReuseService
+from app.services.editorial.blog_article import render_blog_body
 from app.services.editorial.blog_generation import BlogGenerationWorkflow
 from app.services.editorial.random_post_copy import (
     BACKLINK_COPIES_JSON_SCHEMA,
+    EDITORIAL_BACKLINK_COPIES_JSON_SCHEMA,
     RANDOM_TOPICS_JSON_SCHEMA,
     build_backlink_localai_prompts,
+    build_medium_brand_keyphrase_and_title,
     build_random_localai_prompts,
     interleave_source_items,
     natural_backlink_social_fallback,
     natural_item_fallback,
+    resolve_brand_label,
+    resolve_medium_brand_keyphrase,
 )
+from app.services.match_eligibility import MATCH_REVIEW_MESSAGE, match_reference
 from app.services.medium_scheduling import cadence_slots, cadence_window, publication_slot
 from app.services.scanner.exceptions import ScannerError, SSRFBlockedError
 from app.services.scanner.security import SafeHttpFetcher
@@ -86,6 +94,8 @@ if TYPE_CHECKING:
     from app.services.mediums import MediumService
 
 logger = get_logger("editorial.service")
+
+MAX_EDITORIAL_BACKLINKS_PER_WEBSITE_MEDIUM = 3
 
 EDITORIAL_DEFAULT_SETTINGS: dict[str, Any] = {
     "primary_language": "en",
@@ -616,9 +626,25 @@ class EditorialService:
                 }
             )
 
+        consumed_planned_keys: set[str] = set()
+        for phrase in getattr(website, "planned_keyword_bank", None) or []:
+            if len(candidates) >= article_count:
+                break
+            phrase = str(phrase).strip()
+            before_len = len(candidates)
+            add_candidate(
+                phrase,
+                priority="high",
+                evidence={"source": "website_planned_keyword_bank"},
+            )
+            if len(candidates) > before_len:
+                consumed_planned_keys.add(normalize_keyword(phrase))
+
         opportunities = self.editorial_repo.list_opportunities(website_id, limit=500)
         opportunities.sort(key=lambda item: (-float(item.score), item.keyword.casefold()))
         for row in opportunities:
+            if len(candidates) >= article_count:
+                break
             if row.status not in {"suggested", "accepted", "saved"}:
                 continue
             add_candidate(
@@ -721,6 +747,18 @@ class EditorialService:
             },
             candidates,
         )
+        if consumed_planned_keys:
+            existing_planned = list(getattr(website, "planned_keyword_bank", None) or [])
+            remaining_planned = [
+                item
+                for item in existing_planned
+                if normalize_keyword(str(item)) not in consumed_planned_keys
+            ]
+            if len(remaining_planned) != len(existing_planned):
+                if hasattr(self.website_repo, "update"):
+                    self.website_repo.update(website, {"planned_keyword_bank": remaining_planned})
+                else:
+                    website.planned_keyword_bank = remaining_planned
         return {"plan": plan, "topics": created_topics}
 
     def _mediums(self) -> MediumService:
@@ -1212,6 +1250,89 @@ class EditorialService:
 
         return used
 
+    def _editorial_medium_backlink_count(self, website_id: int, medium_id: int) -> int:
+        """Count existing non-archived/non-rejected backlinks for a website on an editorial medium.
+
+        Combines active/planned/scheduled/published editorial backlink topics and any extra
+        Backlink Bank records linked to the same `(website_id, medium_id)` without double-counting.
+        """
+        db = self._session()
+        if not isinstance(db, Session):
+            count = 0
+            for topic in self.editorial_repo.list_topics(website_id, limit=1000):
+                if getattr(topic, "medium_id", None) != medium_id:
+                    continue
+                if getattr(topic, "status", None) in {"archived", "rejected"}:
+                    continue
+                is_bl = getattr(topic, "post_type", None) == "backlink_post" or bool(
+                    getattr(topic, "target_content_id", None)
+                    or getattr(topic, "target_url", None)
+                )
+                if is_bl:
+                    count += 1
+            return count
+
+        topic_rows = db.execute(
+            select(EditorialTopic.id, EditorialTopic.reservation_id).where(
+                EditorialTopic.website_id == website_id,
+                EditorialTopic.medium_id == medium_id,
+                EditorialTopic.status.notin_(("archived", "rejected")),
+                or_(
+                    EditorialTopic.post_type == "backlink_post",
+                    EditorialTopic.target_content_id.is_not(None),
+                    EditorialTopic.target_url.is_not(None),
+                ),
+            )
+        ).all()
+        topic_ids = {int(tid) for tid, _ in topic_rows}
+        reservation_ids = {int(rid) for _, rid in topic_rows if rid is not None}
+
+        article_pub_ids: set[int] = set()
+        if topic_ids:
+            article_pub_ids = {
+                int(pid)
+                for pid in db.scalars(
+                    select(ArticlePublicationRecord.id)
+                    .join(
+                        EditorialArticle,
+                        EditorialArticle.id == ArticlePublicationRecord.article_id,
+                    )
+                    .where(EditorialArticle.topic_id.in_(topic_ids))
+                ).all()
+            }
+
+        extra_bank_records = 0
+        bank_rows = db.execute(
+            select(
+                BacklinkRecord.id,
+                BacklinkRecord.medium_reservation_id,
+                BacklinkRecord.article_publication_record_id,
+            ).where(
+                BacklinkRecord.root_website_id == website_id,
+                BacklinkRecord.medium_id == medium_id,
+            )
+        ).all()
+        for _rec_id, rec_res_id, rec_art_pub_id in bank_rows:
+            if rec_res_id is not None and int(rec_res_id) in reservation_ids:
+                continue
+            if rec_art_pub_id is not None and int(rec_art_pub_id) in article_pub_ids:
+                continue
+            extra_bank_records += 1
+
+        return len(topic_ids) + extra_bank_records
+
+    def _used_editorial_medium_keyphrases(self, website_id: int, medium_id: int) -> set[str]:
+        used_phrases: set[str] = set()
+        for topic in self.editorial_repo.list_topics(website_id, limit=1000):
+            if getattr(topic, "medium_id", None) != medium_id:
+                continue
+            if getattr(topic, "status", None) in {"archived", "rejected"}:
+                continue
+            kp = str(getattr(topic, "focus_keyphrase", "") or "").strip()
+            if kp:
+                used_phrases.add(normalize_keyword(kp))
+        return used_phrases
+
     @staticmethod
     def _is_homepage_content(content: Any) -> bool:
         if (getattr(content, "content_type", None) or "").strip().lower() == "homepage":
@@ -1364,6 +1485,7 @@ class EditorialService:
         if needed <= 0 or not self._localai_providers():
             return [], None
         seeds = [
+            *(getattr(site, "planned_keyword_bank", None) or []),
             *(getattr(site, "target_keywords", None) or []),
             *(getattr(site, "keyword_bank", None) or []),
             *(settings.get("content_categories") or []),
@@ -1397,24 +1519,39 @@ class EditorialService:
         site: Any,
         medium: MediumResponse,
         targets: list[tuple[Any, Any, Any]],
+        *,
+        suggested_keyphrases: list[str] | None = None,
     ) -> dict[int, LocalAiTopicSuggestion]:
         if not targets or not self._localai_providers():
             return {}
+        is_editorial = getattr(medium, "category", "editorial") == "editorial"
+        schema = (
+            EDITORIAL_BACKLINK_COPIES_JSON_SCHEMA if is_editorial else BACKLINK_COPIES_JSON_SCHEMA
+        )
         results: dict[int, LocalAiTopicSuggestion] = {}
         chunk_size = 3
         for start_idx in range(0, min(len(targets), 9), chunk_size):
             if not self._localai_providers():
                 break
             chunk = targets[start_idx : start_idx + chunk_size]
+            chunk_kps = (
+                suggested_keyphrases[start_idx : start_idx + chunk_size]
+                if suggested_keyphrases
+                else None
+            )
             sys_inst, user_prompt = build_backlink_localai_prompts(
-                site, medium, chunk, offset=start_idx
+                site,
+                medium,
+                chunk,
+                offset=start_idx,
+                suggested_keyphrases=chunk_kps,
             )
             items, _ = self._call_localai_topics(
                 system_instruction=sys_inst,
                 user_prompt=user_prompt,
                 max_output_tokens=1500,
                 temperature=0.65,
-                json_schema=BACKLINK_COPIES_JSON_SCHEMA,
+                json_schema=schema,
             )
             for offset_idx, item in enumerate(items[: len(chunk)]):
                 if item.title or item.caption:
@@ -1578,39 +1715,52 @@ class EditorialService:
         seed_offset: int = 0,
         exclude_item_ids: set[int] | None = None,
         site_ids: list[int] | None = None,
+        publication_at: datetime | None = None,
+        used_item_ids: set[int] | None = None,
+        assigned_sources: list[Any] | None = None,
     ) -> list[dict[str, Any]]:
-        sources = self.editorial_repo.medium_sources(website_id, medium.id)
+        sources = (
+            assigned_sources if assigned_sources is not None
+            else self.editorial_repo.medium_sources(website_id, medium.id)
+        )
+        if publication_at is None:
+            sources = [s for s in sources if s.source_type != "sports_schedule"]
         if not sources:
             return []
         sources_by_id = {source.id: source for source in sources}
+        sports = [s for s in sources if s.source_type == "sports_schedule"]
         raw_items = self.editorial_repo.available_source_items(
             list(sources_by_id),
             medium.id,
             utc_now_naive() - timedelta(days=30),
+            **({"publication_at": publication_at} if sports else {}),
         )
+        if used_item_ids:
+            raw_items = [item for item in raw_items if item.id not in used_item_ids]
         preferred_used = exclude_item_ids or set()
         fresh_items = [item for item in raw_items if item.id not in preferred_used]
         reusable_items = [item for item in raw_items if item.id in preferred_used]
-        items = interleave_source_items(fresh_items, sources_by_id, seed_offset=seed_offset)
-        if len(items) < count and reusable_items:
-            items.extend(
-                interleave_source_items(
-                    reusable_items,
-                    sources_by_id,
-                    seed_offset=seed_offset + len(items),
+        # The scheduled query already orders fixtures by kickoff across all leagues.
+        if sports:
+            items = fresh_items + reusable_items
+        else:
+            items = interleave_source_items(fresh_items, sources_by_id, seed_offset=seed_offset)
+            if len(items) < count and reusable_items:
+                items.extend(
+                    interleave_source_items(
+                        reusable_items,
+                        sources_by_id,
+                        seed_offset=seed_offset + len(items),
+                    )
                 )
-            )
         check_site_ids = site_ids if site_ids is not None else [website_id]
         get_by_hash = getattr(self.editorial_repo, "get_topic_by_hash", None)
         if medium.category == "editorial" and callable(get_by_hash):
-            items = [
-                it
-                for it in items
-                if not any(
-                    get_by_hash(sid, self._medium_topic_key(medium.id, "random_post", str(it.id)))
-                    for sid in check_site_ids
-                )
-            ]
+            def unused(item: Any) -> bool:
+                key = self._medium_topic_key(medium.id, "random_post", str(item.id))
+                return not any(get_by_hash(sid, key) for sid in check_site_ids)
+
+            items = list(islice(filter(unused, items), count))
         candidates: list[dict[str, Any]] = []
         source_items = items[:count]
         source_ai_ideas = (
@@ -1625,7 +1775,7 @@ class EditorialService:
             if source_items
             else []
         )
-        for idx, item in enumerate(items[: max(count + 4, len(source_items))]):
+        for idx, item in enumerate(items[:count]):
             raw_ai = source_ai_ideas[idx] if idx < len(source_ai_ideas) else None
             ai_match = raw_ai if raw_ai and (raw_ai.get("title") or raw_ai.get("caption")) else None
             src = sources_by_id[item.source_id]
@@ -1638,6 +1788,9 @@ class EditorialService:
             )
             chosen_angle = ai_match["angle"] if ai_match else fallback["angle"]
             gen_source = "localai" if ai_match else fallback["source"]
+            match_details = {}
+            if src.source_type == "sports_schedule":
+                match_details = {"match_content_hash": item.content_hash}
             candidates.append(
                 {
                     "title": chosen_title,
@@ -1649,6 +1802,7 @@ class EditorialService:
                     "source_item_id": item.id,
                     "topic_hash": self._medium_topic_key(medium.id, "random_post", str(item.id)),
                     "brief_json": {
+                        **match_details,
                         "evidence_url": item.source_url,
                         "source_item_title": item.title[:300],
                         "source_mode": "share_original"
@@ -1661,7 +1815,22 @@ class EditorialService:
                 }
             )
         shortfall = max(0, count - len(candidates))
-        if shortfall > 0:
+        if shortfall and sports and publication_at is not None:
+            src = sports[0]
+            candidates.append({
+                "title": "Awaiting Source Update",
+                "caption": "",
+                "focus_keyphrase": "",
+                "secondary_keywords_json": [],
+                "content_source_id": src.id,
+                "source_item_id": None,
+                "status": "awaiting_source_update",
+                "topic_hash": self._medium_topic_key(
+                    medium.id, "random_post", f"awaiting:{src.id}:{publication_at.isoformat()}"
+                ),
+                "brief_json": {"content_source_name": src.name},
+            })
+        elif shortfall > 0:
             selected_sources = [
                 sources[(seed_offset + idx) % len(sources)] for idx in range(shortfall)
             ]
@@ -1725,6 +1894,52 @@ class EditorialService:
                 )
         return candidates
 
+    @staticmethod
+    def _candidate_reference(candidate: dict[str, Any]) -> dict[str, Any] | None:
+        digest = (candidate.get("brief_json") or {}).get("match_content_hash")
+        if not digest and candidate.get("status") != "awaiting_source_update":
+            return None
+        return {
+            "source_item_id": candidate["source_item_id"],
+            "source_id": candidate["content_source_id"],
+            "content_hash": digest,
+        }
+
+    def _random_slot_queue(
+        self,
+        site: Any,
+        medium: MediumResponse,
+        scheduled: datetime,
+        *,
+        week_tag: str,
+        seed_offset: int,
+        count: int,
+        queues: dict[int, list[dict[str, Any]]],
+        used_ids: set[int],
+        previous_ids: set[int] | None = None,
+    ) -> list[dict[str, Any]]:
+        # Reuse batched general ideas. A match must be selected for the specific slot,
+        # before asking any model for a title or caption.
+        if site.id not in queues:
+            sources = self.editorial_repo.medium_sources(site.id, medium.id)
+            needs_slot = any(src.source_type == "sports_schedule" for src in sources)
+            candidates = self._gather_random_candidates(
+                site.id, site, medium, 1 if needs_slot else count, {},
+                week_tag=week_tag,
+                seed_offset=seed_offset + len(used_ids),
+                exclude_item_ids=previous_ids,
+                publication_at=scheduled,
+                used_item_ids=used_ids,
+                assigned_sources=sources,
+            )
+            if needs_slot:
+                return candidates
+            queues[site.id] = candidates
+        queue = queues[site.id]
+        while queue and queue[0].get("source_item_id") in used_ids:
+            queue.pop(0)
+        return queue
+
     def _build_backlink_candidates(
         self,
         website_id: int,
@@ -1756,27 +1971,76 @@ class EditorialService:
                 unused.append((content, mapping, approval, th))
                 if len(unused) >= limit:
                     break
+        is_editorial = getattr(medium, "category", "editorial") == "editorial"
+        brand_label = resolve_brand_label(site)
+        used_keyphrases = (
+            self._used_editorial_medium_keyphrases(website_id, medium.id)
+            if is_editorial
+            else set()
+        )
+        fallback_plans: list[tuple[str, str, list[str]]] = []
+        if is_editorial and unused:
+            sim_used = set(used_keyphrases)
+            for idx, (content, mapping, _approval, _th) in enumerate(unused):
+                kp, fb_title, sec_kws = build_medium_brand_keyphrase_and_title(
+                    site,
+                    content,
+                    used_keyphrases=sim_used,
+                    page_focus_keyphrase=mapping.focus_keyphrase,
+                    offset=len(sim_used) + idx,
+                )
+                sim_used.add(normalize_keyword(kp))
+                fallback_plans.append((kp, fb_title, sec_kws))
+
         ai_copies = (
             self._localai_backlink_copies(
-                site, medium, [(c, m, a) for c, m, a, _ in unused]
+                site,
+                medium,
+                [(c, m, a) for c, m, a, _ in unused],
+                suggested_keyphrases=(
+                    [kp for kp, _, _ in fallback_plans] if fallback_plans else None
+                ),
             )
             if unused
             else {}
         )
         candidates: list[dict[str, Any]] = []
+        assigned_keyphrases = set(used_keyphrases)
         for idx, (content, mapping, _approval, th) in enumerate(unused):
             ai_item = ai_copies.get(idx)
             fields = self._backlink_fields(website_id, content.id)
             if ai_item and ai_item.angle:
                 fields["brief_json"] = {**fields.get("brief_json", {}), "angle": ai_item.angle}
+            if is_editorial:
+                fb_kp, fb_title, fb_secondary = fallback_plans[idx]
+                chosen_kp = resolve_medium_brand_keyphrase(
+                    ai_item.focus_keyphrase if ai_item else None,
+                    brand=brand_label,
+                    fallback_keyphrase=fb_kp,
+                    page_focus_keyphrase=mapping.focus_keyphrase,
+                    used_keyphrases=assigned_keyphrases,
+                )
+                assigned_keyphrases.add(normalize_keyword(chosen_kp))
+                fields["brief_json"] = {
+                    **fields.get("brief_json", {}),
+                    "target_page_focus_keyphrase": mapping.focus_keyphrase,
+                    "medium_brand_keyphrase": chosen_kp,
+                }
+                fields["focus_keyphrase"] = chosen_kp
+                fields["secondary_keywords_json"] = fb_secondary
+                chosen_title = (
+                    ai_item.title if ai_item and ai_item.title else fb_title
+                )[:500]
+            else:
+                chosen_title = (
+                    ai_item.title
+                    if ai_item and ai_item.title
+                    else f"Guide to {mapping.focus_keyphrase}"
+                )[:500]
             candidates.append(
                 {
                     **fields,
-                    "title": (
-                        ai_item.title
-                        if ai_item and ai_item.title
-                        else f"Guide to {mapping.focus_keyphrase}"
-                    )[:500],
+                    "title": chosen_title,
                     "topic_hash": th,
                 }
             )
@@ -1819,32 +2083,45 @@ class EditorialService:
         zone = ZoneInfo("Asia/Manila")
         week_tag = start.replace(tzinfo=UTC).astimezone(zone).strftime("%Y-W%W")
         if post_type == "backlink_post":
-            candidates = self._build_backlink_candidates(website_id, site, medium)
-        else:
-            candidates = self._gather_random_candidates(
-                website_id,
-                site,
-                medium,
-                len(slots) + 2,
-                settings,
-                week_tag=week_tag,
-                seed_offset=len(existing),
+            existing_backlinks = self._editorial_medium_backlink_count(website_id, medium_id)
+            remaining_cap = max(
+                0, MAX_EDITORIAL_BACKLINKS_PER_WEBSITE_MEDIUM - existing_backlinks
             )
+            if remaining_cap <= 0:
+                raise ConflictError(
+                    f"This website already has {existing_backlinks} backlinks on "
+                    f"{medium.account_name}. Maximum "
+                    f"{MAX_EDITORIAL_BACKLINKS_PER_WEBSITE_MEDIUM} backlinks per website per "
+                    "editorial medium."
+                )
+            slots = slots[:remaining_cap]
+            candidates = self._build_backlink_candidates(
+                website_id, site, medium, limit=remaining_cap
+            )
+        else:
+            candidates = []
 
         begin = max(start, utc_now_naive())
         selected: list[dict[str, Any]] = []
-        unused = iter(
+        used_ids: set[int] = set()
+        queues: dict[int, list[dict[str, Any]]] = {}
+        queue = [
             item
             for item in candidates
             if not self.editorial_repo.get_topic_by_hash(website_id, item["topic_hash"])
-        )
-        candidate = next(unused, None)
+        ]
         for day, offset in slots:
-            if candidate is None:
-                break
             scheduled = self._slot_utc_for_day(day, settings, offset, begin, end, occupied)
             if scheduled is None:
                 continue
+            if post_type == "random_post":
+                queue = self._random_slot_queue(
+                    site, medium, scheduled, week_tag=week_tag, seed_offset=len(existing),
+                    count=len(slots), queues=queues, used_ids=used_ids,
+                )
+            if not queue:
+                break
+            candidate = queue[0]
             try:
                 reservation = mediums.reserve(
                     medium_id,
@@ -1878,12 +2155,14 @@ class EditorialService:
                     "target_publish_at": scheduled,
                     "target_platform": self._medium_platform(medium),
                     "estimated_word_count": settings["default_article_length"],
-                    "status": "planned",
+                    "status": candidate.get("status", "planned"),
                     "created_by": user_id,
                 }
             )
             occupied.add(scheduled)
-            candidate = next(unused, None)
+            queue.pop(0)
+            if candidate.get("source_item_id") is not None:
+                used_ids.add(candidate["source_item_id"])
         if not selected:
             raise ValidationAppError("No unused source material or medium slots are available.")
         plan, topics = self.editorial_repo.create_plan_with_topics(
@@ -1979,9 +2258,19 @@ class EditorialService:
         used_by_site_platform = used_by_site_platform if used_by_site_platform is not None else {}
         plat_key = self._normalize_platform_key(getattr(medium, "platform_key", None))
         per_site_queue: dict[int, list[dict[str, Any]]] = {}
-        shared_random_queue: list[dict[str, Any]] = []
+        remaining_by_site: dict[int, int] = {}
+        cap_reached_sites: list[str] = []
         if post_type == "backlink_post":
             for site in sites:
+                existing_count = self._editorial_medium_backlink_count(site.id, medium.id)
+                remaining_cap = max(
+                    0, MAX_EDITORIAL_BACKLINKS_PER_WEBSITE_MEDIUM - existing_count
+                )
+                remaining_by_site[site.id] = remaining_cap
+                if remaining_cap <= 0:
+                    per_site_queue[site.id] = []
+                    cap_reached_sites.append(resolve_brand_label(site))
+                    continue
                 used_map = used_by_site_platform.setdefault(
                     site.id, self._used_backlink_targets_by_platform(site.id)
                 )
@@ -1989,26 +2278,9 @@ class EditorialService:
                     site.id,
                     site,
                     medium,
+                    limit=remaining_cap,
                     used_by_platform=used_map,
                 )
-        else:
-            shared_random_queue = [
-                item
-                for item in self._gather_random_candidates(
-                    sites[0].id,
-                    None,
-                    medium,
-                    needed,
-                    settings_map[sites[0].id],
-                    week_tag=week_tag,
-                    seed_offset=len(existing) + len(cross_medium_used_ids),
-                    exclude_item_ids=cross_medium_used_ids,
-                    site_ids=[s.id for s in sites],
-                )
-                if not any(
-                    self.editorial_repo.get_topic_by_hash(s.id, item["topic_hash"]) for s in sites
-                )
-            ]
 
         allocated_site_ids = {
             alloc.website_id for alloc in (getattr(medium, "website_allocations", None) or [])
@@ -2024,19 +2296,21 @@ class EditorialService:
         for slot_index, (day_local, offset) in enumerate(slots):
             if post_type == "backlink_post" and not any(per_site_queue.values()):
                 break
-            if post_type == "random_post" and not shared_random_queue:
-                break
             for step in range(len(carrier_sites)):
                 site = (
                     carrier_sites[(slot_index + step) % len(carrier_sites)]
                     if post_type == "backlink_post"
                     else carrier_sites[step]
                 )
-                queue = (
-                    per_site_queue.get(site.id) or []
-                    if post_type == "backlink_post" else shared_random_queue
+                scheduled = self._slot_utc_for_day(
+                    day_local, settings_map[site.id], offset, begin, end, occupied
                 )
+                if scheduled is None:
+                    continue
                 if post_type == "backlink_post":
+                    queue = per_site_queue.get(site.id) or []
+                    if remaining_by_site.get(site.id, 0) <= 0:
+                        continue
                     used_map = used_by_site_platform.setdefault(site.id, {})
                     while queue and self._is_target_used_on_platform(
                         used_map,
@@ -2046,21 +2320,14 @@ class EditorialService:
                     ):
                         queue.pop(0)
                 else:
-                    while queue and queue[0].get("source_item_id") in medium_used_item_ids:
-                        queue.pop(0)
+                    queue = self._random_slot_queue(
+                        site, medium, scheduled, week_tag=week_tag,
+                        seed_offset=len(existing), count=needed, queues=per_site_queue,
+                        used_ids=medium_used_item_ids, previous_ids=cross_medium_used_ids,
+                    )
                 if not queue:
                     continue
                 candidate = queue[0]
-                scheduled = self._slot_utc_for_day(
-                    day_local,
-                    settings_map[site.id],
-                    offset,
-                    begin,
-                    end,
-                    occupied,
-                )
-                if scheduled is None:
-                    continue
                 try:
                     reservation = mediums.reserve(
                         medium.id,
@@ -2078,6 +2345,9 @@ class EditorialService:
                     continue
                 queue.pop(0)
                 if post_type == "backlink_post":
+                    remaining_by_site[site.id] = max(0, remaining_by_site.get(site.id, 1) - 1)
+                    if remaining_by_site[site.id] <= 0:
+                        queue.clear()
                     self._mark_target_used(
                         used_by_site_platform.setdefault(site.id, {}),
                         plat_key,
@@ -2105,7 +2375,7 @@ class EditorialService:
                         "target_publish_at": scheduled,
                         "target_platform": self._medium_platform(medium),
                         "estimated_word_count": settings_map[site.id]["default_article_length"],
-                        "status": "planned",
+                        "status": candidate.get("status", "planned"),
                         "created_by": user_id,
                     }
                 )
@@ -2130,9 +2400,17 @@ class EditorialService:
             )
         if not created_total:
             if post_type == "backlink_post" and not any(per_site_queue.values()):
-                skipped_reasons.append(
-                    f"{medium.account_name} backlink editorial skipped (no unused approved pages)."
-                )
+                if cap_reached_sites and len(cap_reached_sites) == len(sites):
+                    skipped_reasons.append(
+                        f"{medium.account_name} backlink editorial skipped (already reached "
+                        f"maximum of {MAX_EDITORIAL_BACKLINKS_PER_WEBSITE_MEDIUM} backlinks for "
+                        f"{', '.join(cap_reached_sites)})."
+                    )
+                else:
+                    skipped_reasons.append(
+                        f"{medium.account_name} backlink editorial skipped "
+                        "(no unused approved pages)."
+                    )
             elif post_type == "random_post" and not any(
                 self.editorial_repo.medium_sources(site.id, medium.id) for site in sites
             ):
@@ -2183,7 +2461,7 @@ class EditorialService:
 
         cross_medium_used_ids = used_source_item_ids if used_source_item_ids is not None else set()
         medium_used_item_ids: set[int] = set()
-        shared_random_pool: list[dict[str, Any]] = []
+        random_queues: dict[int, list[dict[str, Any]]] = {}
         if post_type == "random_post":
             resolved_targets.sort(
                 key=lambda item: (
@@ -2191,17 +2469,6 @@ class EditorialService:
                     getattr(item[1], "credential_status", "not_configured") != "connected",
                     item[1].id,
                 )
-            )
-            carrier = resolved_targets[0][0]
-            shared_random_pool = self._gather_random_candidates(
-                carrier.id,
-                None,
-                medium,
-                needed,
-                settings_map[carrier.id],
-                week_tag=week_tag,
-                seed_offset=len(existing) + len(cross_medium_used_ids),
-                exclude_item_ids=cross_medium_used_ids,
             )
 
         unused_backlink_by_site: dict[int, list[tuple[Any, Any, Any]]] = {}
@@ -2230,7 +2497,6 @@ class EditorialService:
 
         created = 0
         backlink_cursor: dict[int, int] = {}
-        shared_random_cursor = 0
         now_naive = utc_now_naive()
         active_bans = banned_words_for_repository(self.editorial_repo)
         for slot_index, (day_local, offset) in enumerate(slots):
@@ -2243,6 +2509,13 @@ class EditorialService:
                 )
                 site, profile, platform_id = resolved_targets[target_idx]
                 selected_source_item_id: int | None = None
+                scheduled = self._slot_utc_for_day(
+                    day_local, settings_map[site.id], offset, begin, end, occupied
+                )
+                if scheduled is None:
+                    continue
+                reference = None
+                awaiting = False
                 if post_type == "backlink_post":
                     approved_list = unused_backlink_by_site.get(site.id) or []
                     used_map = used_by_site_platform.setdefault(site.id, {})
@@ -2280,16 +2553,16 @@ class EditorialService:
                     target_utm = content.url
                     gen_model = "localai" if ai_copy else "planner_context"
                 else:
-                    idx = shared_random_cursor
-                    while (
-                        idx < len(shared_random_pool)
-                        and shared_random_pool[idx].get("source_item_id") in medium_used_item_ids
-                    ):
-                        idx += 1
-                    shared_random_cursor = idx
-                    if idx >= len(shared_random_pool):
+                    queue = self._random_slot_queue(
+                        site, medium, scheduled, week_tag=week_tag,
+                        seed_offset=len(existing), count=needed, queues=random_queues,
+                        used_ids=medium_used_item_ids, previous_ids=cross_medium_used_ids,
+                    )
+                    if not queue:
                         continue
-                    cand = shared_random_pool[idx]
+                    cand = queue[0]
+                    reference = self._candidate_reference(cand)
+                    awaiting = cand.get("status") == "awaiting_source_update"
                     selected_source_item_id = cand.get("source_item_id")
                     title = cand["title"][:300]
                     caption = cand.get("caption") or title
@@ -2322,16 +2595,6 @@ class EditorialService:
                 if social_post_repo.get_by_dedupe_key(dedupe_key) is not None:
                     continue
 
-                scheduled = self._slot_utc_for_day(
-                    day_local,
-                    settings_map[site.id],
-                    offset,
-                    begin,
-                    end,
-                    occupied,
-                )
-                if scheduled is None:
-                    continue
                 idemp_key = f"weekly_social:{dedupe_key[:96]}"
                 try:
                     with db.begin_nested():
@@ -2367,7 +2630,11 @@ class EditorialService:
                             language=getattr(site, "primary_language", "en") or "en",
                             character_count=len(assembled),
                             validation_warnings_json=[],
-                            status="needs_review" if violations else "pending_review",
+                            status=(
+                                "awaiting_source_update" if awaiting
+                                else "needs_review" if violations else "pending_review"
+                            ),
+                            match_reference=reference,
                             banned_word_violations_json=violations,
                             publishing_status="unscheduled",
                             scheduled_for=scheduled,
@@ -2410,7 +2677,7 @@ class EditorialService:
                         getattr(content, "canonical_url", None),
                     )
                 else:
-                    shared_random_cursor = idx + 1
+                    queue.pop(0)
                     if selected_source_item_id is not None:
                         medium_used_item_ids.add(selected_source_item_id)
                         cross_medium_used_ids.add(selected_source_item_id)
@@ -2463,17 +2730,7 @@ class EditorialService:
         plat_key = self._normalize_platform_key(getattr(medium, "platform_key", None))
 
         random_pool_by_site: dict[int, list[dict[str, Any]]] = {}
-        if post_type == "random_post":
-            for site in sites:
-                random_pool_by_site[site.id] = self._gather_random_candidates(
-                    site.id,
-                    site,
-                    medium,
-                    needed + 2,
-                    settings_map[site.id],
-                    week_tag=week_tag,
-                    seed_offset=len(existing),
-                )
+        used_ids: set[int] = set()
 
         unused_backlink_by_site: dict[int, list[tuple[Any, Any, Any]]] = {}
         backlink_ai_by_site: dict[int, dict[int, LocalAiTopicSuggestion]] = {}
@@ -2501,13 +2758,18 @@ class EditorialService:
 
         created = 0
         backlink_cursor: dict[int, int] = {}
-        random_cursor: dict[int, int] = {}
         for slot_index, (day_local, offset) in enumerate(slots):
             day_iso = day_local.date().isoformat()
             for step in range(len(sites)):
                 site = sites[(slot_index + step) % len(sites)]
                 selected_content_id: int | None = None
                 selected_canonical: str | None = None
+                scheduled = self._slot_utc_for_day(
+                    day_local, settings_map[site.id], offset, begin, end, occupied
+                )
+                if scheduled is None:
+                    continue
+                reference = None
                 if post_type == "backlink_post":
                     approved_list = unused_backlink_by_site.get(site.id) or []
                     used_map = used_by_site_platform.setdefault(site.id, {})
@@ -2538,11 +2800,15 @@ class EditorialService:
                     )
                     target_url = content.url
                 else:
-                    pool = random_pool_by_site.get(site.id) or []
-                    idx = random_cursor.get(site.id, 0)
-                    if idx >= len(pool):
+                    pool = self._random_slot_queue(
+                        site, medium, scheduled, week_tag=week_tag,
+                        seed_offset=len(existing), count=needed, queues=random_pool_by_site,
+                        used_ids=used_ids,
+                    )
+                    if not pool:
                         continue
-                    cand = pool[idx]
+                    cand = pool[0]
+                    reference = self._candidate_reference(cand)
                     caption = cand.get("caption") or cand["title"]
                     target_url = None
 
@@ -2552,16 +2818,6 @@ class EditorialService:
                 if mediums.repo.reservation_by_key(medium.id, idemp_key) is not None:
                     continue
 
-                scheduled = self._slot_utc_for_day(
-                    day_local,
-                    settings_map[site.id],
-                    offset,
-                    begin,
-                    end,
-                    occupied,
-                )
-                if scheduled is None:
-                    continue
                 task_payload = ManualTaskCreate(
                     website_id=site.id,
                     post_type=post_type,  # type: ignore[arg-type]
@@ -2575,6 +2831,7 @@ class EditorialService:
                     mediums.create_manual_task(
                         medium.id,
                         task_payload,
+                        match_reference=reference,
                         planned=True,
                         allow_existing=False,
                         planned_slot_offset=offset,
@@ -2586,9 +2843,8 @@ class EditorialService:
                 except ValidationAppError:
                     continue
 
-                cursor = backlink_cursor if post_type == "backlink_post" else random_cursor
-                cursor[site.id] = idx + 1
                 if post_type == "backlink_post":
+                    backlink_cursor[site.id] = idx + 1
                     self._mark_target_used(
                         used_by_site_platform.setdefault(site.id, {}),
                         plat_key,
@@ -2596,6 +2852,10 @@ class EditorialService:
                         target_url,
                         selected_canonical,
                     )
+                else:
+                    pool.pop(0)
+                    if cand.get("source_item_id") is not None:
+                        used_ids.add(cand["source_item_id"])
                 created += 1
                 occupied.add(scheduled)
                 break
@@ -2629,12 +2889,18 @@ class EditorialService:
             update={"scanner_request_timeout_seconds": max(3, timeout)}
         )
         deadline = time.monotonic() + 20.0
-        primary_site_id = site_ids[0]
         sources_by_id: dict[int, Any] = {}
+        source_sites: dict[int, int] = {}
         for medium in random_mediums:
-            for src in self.editorial_repo.medium_sources(primary_site_id, medium.id):
-                if src.source_url and src.source_type in SUPPORTED_TYPES:
-                    sources_by_id.setdefault(src.id, src)
+            for site_id in site_ids:
+                for src in self.editorial_repo.medium_sources(site_id, medium.id):
+                    if (
+                        src.source_url
+                        and src.source_type in SUPPORTED_TYPES
+                        and not src.record_fetch_instructions
+                    ):
+                        sources_by_id.setdefault(src.id, src)
+                        source_sites.setdefault(src.id, site_id)
         if not sources_by_id:
             return
 
@@ -2665,7 +2931,7 @@ class EditorialService:
                 continue
             try:
                 ContentSourceService(db, refresh_settings).refresh_for_website(
-                    primary_site_id,
+                    source_sites[src.id],
                     source_ids={src.id},
                 )
             except Exception:
@@ -2814,8 +3080,11 @@ class EditorialService:
         medium_id: int | None,
         post_type_filter: str | None,
     ) -> tuple[int, int]:
+        from app.models.blog_generation import WebsiteBlogWeek
+
         plan_stmt = select(EditorialPlan.id).where(
             EditorialPlan.plan_type == "weekly",
+            EditorialPlan.id.not_in(select(WebsiteBlogWeek.editorial_plan_id)),
             EditorialPlan.starts_at >= start - timedelta(minutes=1),
             EditorialPlan.ends_at <= end + timedelta(minutes=1),
         )
@@ -3248,6 +3517,27 @@ class EditorialService:
                 raise ConflictError("An active publishing job is already running for this post.")
 
             new_utc = resolve_target_utc(post.website_id, post.scheduled_for)
+            if post.match_reference is not None:
+                profile = db.get(SocialProfile, post.social_profile_id)
+                if not profile or not profile.medium_id:
+                    raise ConflictError(MATCH_REVIEW_MESSAGE)
+                item = self._recheck_match(
+                    post.match_reference, post.website_id, profile.medium_id, new_utc
+                )
+                if item is not None:
+                    post.match_reference = match_reference(item)
+                    post.title = item.title[:300]
+                    post.caption = f"{item.title}\n\n{item.extracted_text}"
+                    post.assembled_content = post.caption
+                    post.character_count = len(post.caption)
+                    post.status = "pending_review"
+                    post.approved_by = post.approved_at = post.approved_revision_id = None
+                    post.current_version += 1
+                    db.add(SocialPostRevision(
+                        social_post_id=post.id, version_number=post.current_version,
+                        title=post.title, caption=post.caption, assembled_content=post.caption,
+                        hashtags_json=[], change_type="source_update", edited_by=user_id,
+                    ))
             res_filters = [MediumReservation.idempotency_key.startswith(f"social:{post.id}:")]
             if post.dedupe_key:
                 res_filters.append(
@@ -3306,18 +3596,53 @@ class EditorialService:
         if reservation.status not in {"planned", "reserved"}:
             raise ConflictError(f"Cannot reschedule a {reservation.status} manual task.")
         new_utc = resolve_target_utc(reservation.website_id, reservation.scheduled_at)
+        if task.match_reference is not None:
+            item = self._recheck_match(
+                task.match_reference, reservation.website_id, reservation.medium_id, new_utc
+            )
+            if item is not None:
+                task.match_reference = match_reference(item)
+                task.caption = f"{item.title}\n\n{item.extracted_text}"
+                task.target_url = item.source_url
         self._mediums().reschedule_reservation(
             reservation.medium_id,
             reservation.id,
             new_utc,
-            commit=True,
         )
+        db.commit()
         return {
             "source_kind": "manual_task",
             "source_id": task.id,
             "scheduled_at": new_utc,
             "display_timezone": display_timezone,
         }
+
+    def _recheck_match(
+        self,
+        reference: dict[str, Any],
+        website_id: int,
+        medium_id: int,
+        publication_at: datetime,
+    ) -> Any | None:
+        """Resolve an empty slot on explicit retry. Never silently swap an existing match."""
+        if reference.get("source_item_id"):
+            if not self.editorial_repo.match_reference_is_current(
+                reference, website_id, medium_id, publication_at
+            ):
+                raise ConflictError(MATCH_REVIEW_MESSAGE)
+            return None
+        source_id = reference.get("source_id")
+        if not source_id or not self.editorial_repo.medium_sources(
+            website_id, medium_id, source_id
+        ):
+            raise ConflictError(MATCH_REVIEW_MESSAGE)
+        items = self.editorial_repo.available_source_items(
+            [source_id], medium_id, utc_now_naive() - timedelta(days=7),
+            publication_at=publication_at,
+        )
+        if not items:
+            raise ConflictError(MATCH_REVIEW_MESSAGE)
+        return items[0]
 
     def suggest_topics(
         self,
@@ -3366,18 +3691,35 @@ class EditorialService:
             for row in self.editorial_repo.list_opportunities(website_id, limit=25)
             if row.status in {"suggested", "accepted", "saved"}
         ][:8]
-        sources = self.editorial_repo.medium_sources(website_id, medium.id if medium else 0)[:5]
+        sources = [
+            source
+            for source in self.editorial_repo.medium_sources(website_id, medium.id if medium else 0)
+            if source.source_type != "sports_schedule"
+        ][:5]
 
+        is_editorial_medium = (
+            medium is not None and getattr(medium, "category", None) == "editorial"
+        )
         kw_hints = (
             []
             if post_type == "random_post"
-            else [
-                *[mapping.focus_keyphrase for _, mapping, _ in approved],
-                *[row.keyword for row in opportunities],
-                *(getattr(site, "target_keywords", None) or []),
-                *(getattr(site, "keyword_bank", None) or []),
-                *(settings.get("content_categories") or []),
-            ]
+            else (
+                [
+                    f"{resolve_brand_label(site)} application",
+                    f"what is new to {resolve_brand_label(site)}",
+                    f"{resolve_brand_label(site)} platform overview",
+                    f"{resolve_brand_label(site)} features and highlights",
+                ]
+                if is_editorial_medium
+                else [
+                    *(getattr(site, "planned_keyword_bank", None) or []),
+                    *[mapping.focus_keyphrase for _, mapping, _ in approved],
+                    *[row.keyword for row in opportunities],
+                    *(getattr(site, "target_keywords", None) or []),
+                    *(getattr(site, "keyword_bank", None) or []),
+                    *(settings.get("content_categories") or []),
+                ]
+            )
         )
         source_hints = [
             f"{source.name}"
@@ -3410,7 +3752,15 @@ class EditorialService:
             )
         else:
             post_mode_note = (
-                "Focus on topics that naturally link back to approved website targets."
+                (
+                    f"Use distinct brand-oriented focus_keyphrase ideas built around "
+                    f"'{resolve_brand_label(site)}' (for example '{resolve_brand_label(site)} "
+                    f"application', 'what is new to {resolve_brand_label(site)}', "
+                    f"'{resolve_brand_label(site)} platform overview') rather than reusing "
+                    "the website's own SEO keywords."
+                    if is_editorial_medium
+                    else "Focus on topics that naturally link back to approved website targets."
+                )
                 if post_type == "backlink_post"
                 else "Mix educational backlink-ready guides and engaging community topics."
             )
@@ -3522,6 +3872,22 @@ class EditorialService:
                     (idea["title"], "", None, "random_post")
                     for idea in self._content_source_random_ideas(sources, medium, count)
                 ]
+            elif is_editorial_medium:
+                fallback_seeds = []
+                sim_used = set(used)
+                for idx in range(max(count, len(approved))):
+                    content_obj = approved[idx][0] if idx < len(approved) else None
+                    page_kw = approved[idx][1].focus_keyphrase if idx < len(approved) else ""
+                    target_url_val = content_obj.url if content_obj is not None else None
+                    kp, fb_title, _ = build_medium_brand_keyphrase_and_title(
+                        site,
+                        content_obj,
+                        used_keyphrases=sim_used,
+                        page_focus_keyphrase=page_kw,
+                        offset=idx,
+                    )
+                    sim_used.add(normalize_keyword(kp))
+                    fallback_seeds.append((fb_title, kp, target_url_val, "backlink_post"))
             else:
                 fallback_seeds = (
                     [
@@ -3597,7 +3963,11 @@ class EditorialService:
     @staticmethod
     def _medium_platform(medium: Any) -> str:
         key = medium.platform_key
-        return key if key in {"wordpress", "telegraph", "blogger", "hashnode"} else "manual"
+        return (
+            key
+            if key in {"wordpress", "wordpress_com", "telegraph", "blogger", "hashnode"}
+            else "manual"
+        )
 
     @staticmethod
     def _preferred_publication_time(local: datetime, settings: dict[str, Any]) -> datetime:
@@ -3617,6 +3987,36 @@ class EditorialService:
                 )
         return local.astimezone(UTC).replace(tzinfo=None)
 
+    @staticmethod
+    def _article_medium_id(
+        article: Any, topics_by_id: dict[int, Any] | None = None
+    ) -> int | None:
+        direct = getattr(article, "medium_id", None)
+        if direct is not None:
+            return int(direct)
+        topic = getattr(article, "topic", None)
+        if topic is None and topics_by_id is not None:
+            topic_id = getattr(article, "topic_id", None)
+            if topic_id is not None:
+                topic = topics_by_id.get(int(topic_id))
+        topic_medium = getattr(topic, "medium_id", None) if topic is not None else None
+        return int(topic_medium) if topic_medium is not None else None
+
+    def _topics_by_id_if_needed(self, website_id: int, articles: list[Any]) -> dict[int, Any]:
+        needs_lookup = any(
+            getattr(art, "medium_id", None) is None
+            and getattr(art, "topic", None) is None
+            and getattr(art, "topic_id", None) is not None
+            for art in articles
+        )
+        if not needs_lookup:
+            return {}
+        return {
+            int(topic.id): topic
+            for topic in self.editorial_repo.list_topics(website_id, limit=1000)
+            if getattr(topic, "id", None) is not None
+        }
+
     def list_topics(
         self,
         website_id: int,
@@ -3624,6 +4024,8 @@ class EditorialService:
         status: str | None = None,
         starts_at: datetime | None = None,
         ends_at: datetime | None = None,
+        scope: str | None = None,
+        medium_id: int | None = None,
         page: int = 1,
         page_size: int = 50,
     ) -> dict[str, Any]:
@@ -3633,6 +4035,12 @@ class EditorialService:
         rows = self.editorial_repo.list_topics(
             website_id, status=status, starts_at=start, ends_at=end, limit=1000
         )
+        if scope == "website":
+            rows = [row for row in rows if getattr(row, "medium_id", None) is None]
+        elif scope == "medium":
+            rows = [row for row in rows if getattr(row, "medium_id", None) is not None]
+        if medium_id is not None:
+            rows = [row for row in rows if getattr(row, "medium_id", None) == medium_id]
         total = len(rows)
         offset = (page - 1) * page_size
         return {
@@ -3714,6 +4122,14 @@ class EditorialService:
             if post_type == "backlink_post":
                 if not data.get("target_content_id") or data.get("content_source_id"):
                     raise ValidationAppError("A backlink post requires an approved target page.")
+                existing_backlinks = self._editorial_medium_backlink_count(website_id, medium_id)
+                if existing_backlinks >= MAX_EDITORIAL_BACKLINKS_PER_WEBSITE_MEDIUM:
+                    raise ConflictError(
+                        f"This website already has {existing_backlinks} backlinks on "
+                        f"{medium.account_name}. Maximum "
+                        f"{MAX_EDITORIAL_BACKLINKS_PER_WEBSITE_MEDIUM} backlinks per website per "
+                        "editorial medium."
+                    )
                 backlink_fields = self._backlink_fields(website_id, data["target_content_id"])
                 used_map = self._used_backlink_targets_by_platform(website_id)
                 if self._is_target_used_on_platform(
@@ -3726,14 +4142,39 @@ class EditorialService:
                         f"This page already has a backlink on {medium.platform_name}. "
                         "Only one backlink per platform per page is allowed."
                     )
-                values.update(backlink_fields)
+                site = self._website(website_id)
+                target_content = self.content_repo.get_by_id(data["target_content_id"])
+                page_kw = str(backlink_fields.get("focus_keyphrase") or "")
+                used_kps = self._used_editorial_medium_keyphrases(website_id, medium_id)
+                brand_kp, _brand_title, brand_secondary = build_medium_brand_keyphrase_and_title(
+                    site,
+                    target_content,
+                    used_keyphrases=used_kps,
+                    page_focus_keyphrase=page_kw,
+                )
+                chosen_focus = focus or brand_kp
+                values.update(
+                    {
+                        **backlink_fields,
+                        "focus_keyphrase": chosen_focus,
+                        "secondary_keywords_json": (
+                            list(data.get("secondary_keywords") or []) or brand_secondary
+                        ),
+                        "brief_json": {
+                            **(backlink_fields.get("brief_json") or {}),
+                            "target_page_focus_keyphrase": page_kw,
+                            "medium_brand_keyphrase": chosen_focus,
+                        },
+                    }
+                )
             else:
                 source_id = data.get("content_source_id")
+                assigned = self.editorial_repo.medium_sources(website_id, medium_id, source_id)
                 if (
                     not source_id
                     or target_url
                     or data.get("target_content_id")
-                    or not self.editorial_repo.medium_sources(website_id, medium_id, source_id)
+                    or not assigned
                 ):
                     raise ValidationAppError(
                         "A random post requires an active assigned content source."
@@ -3743,9 +4184,19 @@ class EditorialService:
                     [source_id],
                     medium_id,
                     utc_now_naive() - timedelta(days=30),
+                    publication_at=target_at,
                 )
                 if items:
                     values["source_item_id"] = items[0].id
+                    if assigned[0].source_type == "sports_schedule":
+                        values["brief_json"] = {
+                            **(values["brief_json"] or {}),
+                            "match_content_hash": items[0].content_hash,
+                            "source_item_title": items[0].title,
+                            "evidence_url": items[0].source_url,
+                        }
+                elif assigned[0].source_type == "sports_schedule":
+                    values["status"] = "awaiting_source_update"
             reservation = mediums.reserve(
                 medium_id,
                 website_id,
@@ -3773,6 +4224,8 @@ class EditorialService:
         topic = self.editorial_repo.get_topic(website_id, topic_id, for_update=True)
         if topic is None:
             raise NotFoundError(f"Editorial topic #{topic_id} not found.")
+        if is_website_blog_topic(topic):
+            raise ConflictError("Manage weekly website topics in Blog Generation and Articles.")
         previous_status = topic.status
         nullable_fields = {
             "target_publish_at",
@@ -3788,6 +4241,39 @@ class EditorialService:
             self._validate_topic_transition(topic.status, data["status"])
         if data.get("target_publish_at"):
             data["target_publish_at"] = self._to_utc_naive(data["target_publish_at"])
+        if getattr(topic, "post_type", None) == "random_post" and topic.content_source_id:
+            if "brief" in data:
+                # A client edit cannot replace the evidence pinned by the planner.
+                brief = dict(data["brief"] or {})
+                brief.pop("match_content_hash", None)
+                if stored_hash := (topic.brief_json or {}).get("match_content_hash"):
+                    brief["match_content_hash"] = stored_hash
+                data["brief"] = brief
+            if "target_publish_at" in data or data.get("status") in {
+                "planned", "approved", "scheduled", "published",
+            }:
+                when = data.get("target_publish_at", topic.target_publish_at)
+                if when is None:
+                    raise ValidationAppError("Choose a publication time for this source.")
+                if previous_status == "awaiting_source_update":
+                    item = self._recheck_match(
+                        {"source_id": topic.content_source_id},
+                        website_id, topic.medium_id, when,
+                    )
+                    data["source_item_id"] = item.id
+                    data["status"] = "planned"
+                    if topic.title == "Awaiting Source Update":
+                        data["title"] = item.title
+                    data["brief"] = {
+                        **(data.get("brief", topic.brief_json) or {}),
+                        "match_content_hash": item.content_hash,
+                        "source_item_title": item.title,
+                        "evidence_url": item.source_url,
+                    }
+                elif not self.editorial_repo.topic_reference_is_current(
+                    topic, publication_at=when
+                ):
+                    raise ConflictError(MATCH_REVIEW_MESSAGE)
         if (
             topic.status == "published"
             and "target_publish_at" in data
@@ -3868,6 +4354,8 @@ class EditorialService:
         topic = self.editorial_repo.get_topic(website_id, topic_id, for_update=True)
         if topic is None:
             raise NotFoundError(f"Editorial topic #{topic_id} not found.")
+        if is_website_blog_topic(topic):
+            raise ConflictError("Cancel the website blog from its article workspace.")
         if topic.status == "published":
             raise ConflictError(
                 "Published editorial topics cannot be deleted; archive them instead."
@@ -3897,6 +4385,50 @@ class EditorialService:
             topic.reservation_id = None
             self._mediums().release_reservation(topic.medium_id, reservation_id)
         self.editorial_repo.delete_topic(topic, article=article)
+
+    def reject_article(
+        self, website_id: int, article_id: int, *, user_id: int | None = None
+    ) -> None:
+        """Permanently remove a rejected article and its topic/slot if not published."""
+        article = self.editorial_repo.get_article(website_id, article_id, for_update=True)
+        if article is None:
+            raise NotFoundError(f"Editorial article #{article_id} not found.")
+        topic = self.editorial_repo.get_topic(website_id, article.topic_id, for_update=True)
+        if topic is not None and is_website_blog_topic(topic):
+            from app.services.editorial.website_blog_publication import WebsiteBlogPublication
+
+            WebsiteBlogPublication(self).cancel(
+                website_id, article_id, user_id=user_id, reject=True
+            )
+            return
+        if article.status == "published" or (topic is not None and topic.status == "published"):
+            raise ConflictError("Published articles cannot be rejected or removed.")
+        if any(
+            rec.status == "published"
+            for rec in self.editorial_repo.list_publication_records(article.id)
+        ):
+            raise ConflictError("Published articles cannot be rejected or removed.")
+        jobs = self.editorial_repo.list_publication_jobs_for_article(article.id)
+        for job in jobs:
+            if job.status in {"processing", "verification_required", "completed"}:
+                raise ConflictError(
+                    "Wait for active or completed publication jobs before removing this article."
+                )
+        for job in jobs:
+            if job.status == "queued":
+                job.status = "cancelled"
+                job.completed_at = utc_now_naive()
+        if topic is not None and getattr(topic, "medium_id", None) and topic.reservation_id:
+            reservation_id = topic.reservation_id
+            topic.reservation_id = None
+            self._mediums().release_reservation(topic.medium_id, reservation_id)
+        if topic is not None:
+            self.editorial_repo.delete_topic(topic, article=article)
+        else:
+            db = getattr(self.editorial_repo, "db", None)
+            if db is not None:
+                db.delete(article)
+                db.commit()
 
     def generate_topic_brief(self, website_id: int, topic_id: int) -> EditorialTopic:
         topic = self.editorial_repo.get_topic(website_id, topic_id, for_update=True)
@@ -3941,6 +4473,7 @@ class EditorialService:
     @staticmethod
     def _validate_topic_transition(current: str, target: str) -> None:
         transitions = {
+            "awaiting_source_update": {"planned", "archived", "rejected"},
             "idea": {
                 "planned",
                 "in_progress",
@@ -4056,10 +4589,29 @@ class EditorialService:
         return article
 
     def list_articles(
-        self, website_id: int, *, page: int = 1, page_size: int = 50
+        self,
+        website_id: int,
+        *,
+        scope: str | None = None,
+        medium_id: int | None = None,
+        page: int = 1,
+        page_size: int = 50,
     ) -> dict[str, Any]:
         self._website(website_id)
         rows = self.editorial_repo.list_articles(website_id, limit=1000)
+        if scope in {"website", "medium"} or medium_id is not None:
+            topics_by_id = self._topics_by_id_if_needed(website_id, rows)
+            filtered: list[Any] = []
+            for row in rows:
+                row_medium_id = self._article_medium_id(row, topics_by_id)
+                if scope == "website" and row_medium_id is not None:
+                    continue
+                if scope == "medium" and row_medium_id is None:
+                    continue
+                if medium_id is not None and row_medium_id != medium_id:
+                    continue
+                filtered.append(row)
+            rows = filtered
         first = (page - 1) * page_size
         total = len(rows)
         return {
@@ -4099,6 +4651,16 @@ class EditorialService:
         seo_title = str(data.get("seo_title") or "").strip()
         meta_description = str(data.get("meta_description") or "").strip()
         primary = str(data.get("focus_keyphrase") or "").strip()
+        managed = is_website_blog_topic(getattr(article, "topic", None))
+        if managed:
+            if article.status in {"published", "archived"}:
+                raise ConflictError("Published or cancelled website blogs cannot be edited.")
+            if body_markdown:
+                heading, _, remainder = body_markdown.partition("\n")
+                if re.match(r"^#[ \t]+\S", heading):
+                    body_markdown = remainder.lstrip()
+                body_markdown = f"# {title}\n\n{body_markdown}"
+                body_html = render_blog_body(body_markdown, website_blog=True)
         active_bans = banned_words_for_repository(self.editorial_repo)
         violations = check_article(
             active_bans, title=title, seo_title=seo_title, meta_description=meta_description,
@@ -4130,13 +4692,33 @@ class EditorialService:
         request_status = data.get("status")
         if request_status == "approved":
             raise ValidationAppError("Use the explicit article approval action.")
+        slot = None
+        if managed:
+            from app.services.editorial.website_blog_publication import WebsiteBlogPublication
+            from app.services.editorial.weekly_blog_service import keyword_identity
+
+            workflow = WebsiteBlogPublication(self)
+            slot = workflow.repo.slot_for_article(website_id, article_id, lock=True)
+            if slot is None or keyword_identity(primary) != keyword_identity(slot.keyword):
+                raise ValidationAppError(
+                    "Keep the reserved keyword or cancel and plan a replacement."
+                )
+            if request_status == "archived":
+                raise ConflictError("Use Cancel or Reject to release the website blog reservation.")
+            changed = changed or article.body_markdown != body_markdown
+            if slot.approved_revision_id:
+                if changed or violations:
+                    workflow.invalidate_approval(slot)
+                    status = "draft"
+                else:
+                    status = article.status
         generation = getattr(article, "blog_generation_json", None)
         if status != "archived":
             if violations or (generation and generation.get("issues")):
                 status = "needs_review"
             elif status == "needs_review" and previous_bans:
                 status = "draft"
-        return self.editorial_repo.save_article(
+        saved = self.editorial_repo.save_article(
             article,
             {
                 "title": title,
@@ -4153,7 +4735,20 @@ class EditorialService:
             },
             user_id=user_id,
             change_note=data.get("change_note"),
+            **({"commit": False} if managed else {}),
         )
+        if slot is not None:
+            if body_markdown and not slot.approved_revision_id and self.ai_generation_service:
+                state = dict(saved.blog_generation_json or {})
+                issues = BlogGenerationWorkflow(self.ai_generation_service).validate_saved(
+                    self._website(website_id), saved, saved.topic, state,
+                )
+                saved.blog_generation_json = {**state, "issues": issues}
+                saved.status = "needs_review" if issues or violations else "draft"
+                slot.reservation_status = "needs_review" if issues or violations else "in_progress"
+                slot.error_message = None
+            self.editorial_repo.db.commit()
+        return saved
 
     def _telegraph_auto_profile(self, topic: EditorialTopic) -> Any | None:
         medium_id = getattr(topic, "medium_id", None)
@@ -4245,8 +4840,16 @@ class EditorialService:
             return
 
     def approve_article(
-        self, website_id: int, article_id: int, *, user_id: int | None
+        self, website_id: int, article_id: int, *, user_id: int | None,
+        scheduled_at: datetime | None = None,
     ) -> EditorialArticle:
+        existing = self.editorial_repo.get_article(website_id, article_id)
+        if existing and is_website_blog_topic(getattr(existing, "topic", None)):
+            from app.services.editorial.website_blog_publication import WebsiteBlogPublication
+
+            return WebsiteBlogPublication(self).approve(
+                website_id, article_id, user_id=user_id, scheduled_at=scheduled_at,
+            )
         article = self.editorial_repo.get_article(website_id, article_id, for_update=True)
         if article is None:
             raise NotFoundError(f"Editorial article #{article_id} not found.")
@@ -4569,6 +5172,12 @@ class EditorialService:
         article = self.editorial_repo.get_article(website_id, article_id)
         if article is None:
             raise NotFoundError(f"Editorial article #{article_id} not found.")
+        if is_website_blog_topic(getattr(article, "topic", None)):
+            from app.services.editorial.website_blog_publication import WebsiteBlogPublication
+
+            return WebsiteBlogPublication(self).record_manual(
+                website_id, article_id, published_url.strip(), user_id=user_id,
+            )
         normalized_url = published_url.strip()
         identity = hashlib.sha256(f"{article_id}:{normalized_url}".encode()).hexdigest()
         for record in self.editorial_repo.list_publication_records(article_id):
@@ -4580,6 +5189,12 @@ class EditorialService:
         if medium_id:
             if article.status != "approved" or not topic.reservation_id:
                 raise ConflictError("Approve the article and reserve its medium slot first.")
+            if getattr(topic, "post_type", None) == "random_post" and (
+                not self.editorial_repo.topic_reference_is_current(
+                    topic, publication_at=utc_now_naive()
+                )
+            ):
+                raise ConflictError(MATCH_REVIEW_MESSAGE)
             self._mediums().validate_assignment(
                 medium_id, website_id, expected_category="editorial"
             )
@@ -4619,6 +5234,205 @@ class EditorialService:
                 change_note="Administrator recorded manual publication",
             )
         return record
+
+    def check_keyword_usage(
+        self,
+        website_id: int,
+        keyword: str,
+        *,
+        exclude_article_id: int | None = None,
+        exclude_topic_id: int | None = None,
+        scope: str | None = None,
+    ) -> dict[str, Any]:
+        website = self._website(website_id)
+        cleaned = " ".join(keyword.split()).strip()
+        normalized = normalize_keyword(cleaned)
+        if not cleaned or not normalized:
+            raise ValidationAppError("Enter a keyword to check.")
+
+        matches: list[dict[str, Any]] = []
+        seen_matches: set[tuple[str, int | None, str | None, str]] = set()
+
+        def record_match(
+            *,
+            source: str,
+            label: str,
+            matched_keyword: str,
+            item_id: int | None = None,
+            title: str | None = None,
+            url: str | None = None,
+            status_val: str | None = None,
+        ) -> None:
+            sig = (source, item_id, url, normalize_keyword(matched_keyword))
+            if sig in seen_matches:
+                return
+            seen_matches.add(sig)
+            matches.append(
+                {
+                    "source": source,
+                    "label": label,
+                    "id": item_id,
+                    "title": title,
+                    "url": url,
+                    "status": status_val,
+                    "matched_keyword": matched_keyword,
+                }
+            )
+
+        # 1. Website manual keyword_bank
+        for phrase in getattr(website, "keyword_bank", None) or []:
+            if normalize_keyword(str(phrase)) == normalized:
+                record_match(
+                    source="keyword_bank",
+                    label="Keyword Bank",
+                    title=getattr(website, "name", None),
+                    matched_keyword=str(phrase).strip(),
+                )
+
+        # 2. Website extracted/approved content keywords
+        db = getattr(self.editorial_repo, "db", None)
+        if db is not None:
+            from app.models.blog_generation import WebsiteBlogSlot
+            from app.models.content_keyword import ContentKeyword
+            from app.models.website_content import WebsiteContent
+
+            content_rows = db.execute(
+                select(
+                    WebsiteContent.id,
+                    WebsiteContent.title,
+                    WebsiteContent.url,
+                    WebsiteContent.status,
+                    WebsiteContent.keywords,
+                    ContentKeyword.focus_keyphrase,
+                    ContentKeyword.secondary_keywords_json,
+                )
+                .outerjoin(
+                    ContentKeyword,
+                    ContentKeyword.website_content_id == WebsiteContent.id,
+                )
+                .where(
+                    WebsiteContent.website_id == website_id,
+                    WebsiteContent.is_excluded.is_(False),
+                )
+            ).all()
+            for cid, ctitle, curl, cstatus, ckeywords, focus_kw, sec_kws in content_rows:
+                candidates_for_row: list[str] = []
+                if focus_kw:
+                    candidates_for_row.append(str(focus_kw))
+                for kw in sec_kws or []:
+                    candidates_for_row.append(str(kw))
+                for kw in ckeywords or []:
+                    candidates_for_row.append(str(kw))
+                for candidate_kw in candidates_for_row:
+                    if normalize_keyword(candidate_kw) == normalized:
+                        record_match(
+                            source="website_content",
+                            label="Website Content",
+                            item_id=int(cid),
+                            title=str(ctitle or ""),
+                            url=str(curl or "") or None,
+                            status_val=str(cstatus or "") or None,
+                            matched_keyword=candidate_kw.strip(),
+                        )
+                        break
+
+            # 5. Active blog generation slots (website blog scope)
+            if scope in (None, "website"):
+                slots = db.scalars(
+                    select(WebsiteBlogSlot).where(
+                        WebsiteBlogSlot.website_id == website_id,
+                        WebsiteBlogSlot.active_keyword_hash.is_not(None),
+                    )
+                ).all()
+                for slot in slots:
+                    if exclude_article_id is not None and slot.article_id == exclude_article_id:
+                        continue
+                    if exclude_topic_id is not None and slot.topic_id == exclude_topic_id:
+                        continue
+                    if normalize_keyword(slot.keyword) == normalized:
+                        record_match(
+                            source="blog_slot",
+                            label="Blog Generation Slot",
+                            item_id=int(slot.id),
+                            title=slot.keyword,
+                            status_val=slot.reservation_status,
+                            matched_keyword=slot.keyword,
+                        )
+        else:
+            list_sources = getattr(self.keyword_repo, "list_content_keyword_sources", None)
+            if callable(list_sources):
+                for focus_kw, sec_kws, extracted_kws in list_sources(website_id):
+                    for candidate_kw in (
+                        [focus_kw] if focus_kw else []
+                    ) + list(sec_kws or []) + list(extracted_kws or []):
+                        if normalize_keyword(str(candidate_kw)) == normalized:
+                            record_match(
+                                source="website_content",
+                                label="Website Content",
+                                matched_keyword=str(candidate_kw).strip(),
+                            )
+                            break
+
+        # 3. Other editorial articles on this website (filtered by scope when provided)
+        articles = self.editorial_repo.list_articles(website_id, limit=1000)
+        topics_for_articles = self._topics_by_id_if_needed(website_id, articles)
+        for art in articles:
+            if exclude_article_id is not None and getattr(art, "id", None) == exclude_article_id:
+                continue
+            if getattr(art, "status", None) == "archived":
+                continue
+            art_medium_id = self._article_medium_id(art, topics_for_articles)
+            if scope == "website" and art_medium_id is not None:
+                continue
+            if scope == "medium" and art_medium_id is None:
+                continue
+            art_kw = str(getattr(art, "focus_keyphrase", "") or "").strip()
+            if art_kw and normalize_keyword(art_kw) == normalized:
+                record_match(
+                    source="editorial_article",
+                    label="Medium Blog" if art_medium_id is not None else "Website Blog",
+                    item_id=getattr(art, "id", None),
+                    title=str(getattr(art, "title", "") or ""),
+                    status_val=str(getattr(art, "status", "") or "") or None,
+                    matched_keyword=art_kw,
+                )
+
+        # 4. Other editorial topics on this website (filtered by scope when provided)
+        for topic in self.editorial_repo.list_topics(website_id, limit=1000):
+            if exclude_topic_id is not None and getattr(topic, "id", None) == exclude_topic_id:
+                continue
+            if getattr(topic, "status", None) in {"archived", "cancelled", "rejected"}:
+                continue
+            topic_medium_id = getattr(topic, "medium_id", None)
+            if scope == "website" and topic_medium_id is not None:
+                continue
+            if scope == "medium" and topic_medium_id is None:
+                continue
+            topic_kw = str(getattr(topic, "focus_keyphrase", "") or "").strip()
+            if topic_kw and normalize_keyword(topic_kw) == normalized:
+                record_match(
+                    source="editorial_topic",
+                    label="Medium Topic" if topic_medium_id is not None else "Website Topic",
+                    item_id=getattr(topic, "id", None),
+                    title=str(getattr(topic, "title", "") or ""),
+                    status_val=str(getattr(topic, "status", "") or "") or None,
+                    matched_keyword=topic_kw,
+                )
+
+        in_planned = any(
+            normalize_keyword(str(item)) == normalized
+            for item in (getattr(website, "planned_keyword_bank", None) or [])
+        )
+
+        return {
+            "keyword": cleaned,
+            "normalized_keyword": normalized,
+            "website_id": website_id,
+            "already_used": len(matches) > 0,
+            "in_planned_bank": in_planned,
+            "match_count": len(matches),
+            "matches": matches,
+        }
 
     @staticmethod
     def _slug(value: str) -> str:

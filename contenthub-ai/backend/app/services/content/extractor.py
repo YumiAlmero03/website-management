@@ -5,7 +5,6 @@ from datetime import datetime
 from typing import Any
 
 import trafilatura
-from bs4 import BeautifulSoup
 
 from app.config import Settings
 from app.models.website_url_rule import WebsiteUrlRule
@@ -17,7 +16,7 @@ from app.services.content.markdown import (
     normalize_markdown,
     sanitize_article_html,
 )
-from app.services.content.metadata import extract_html_metadata
+from app.services.content.metadata import extract_html_metadata, find_main_content, parse_page_html
 from app.services.content.optimizer import build_optimized_context
 from app.services.scanner.base import DiscoveredCandidate
 from app.services.scanner.classifier import classify_url
@@ -73,29 +72,6 @@ def _extract_main_html_trafilatura(raw_html: str, *, page_url: str) -> str | Non
     return None
 
 
-def _extract_general_html_bs4(raw_html: str, *, include_sections: bool = False) -> str:
-    soup = BeautifulSoup(raw_html, "html.parser")
-    for tag in soup.find_all(["script", "style", "noscript", "form", "iframe", "svg"]):
-        tag.decompose()
-    if not include_sections:
-        for tag in soup.find_all(["nav", "footer", "aside"]):
-            tag.decompose()
-        target = (
-            soup.find("article")
-            or soup.find("main")
-            or soup.find(attrs={"role": "main"})
-            or soup.body
-            or soup
-        )
-        return str(target)
-
-    # For homepages and landing pages: keep content sections without footer noise.
-    for tag in soup.find_all(["footer"]):
-        tag.decompose()
-    main_el = soup.find("main") or soup.find(attrs={"role": "main"}) or soup.body or soup
-    return str(main_el)
-
-
 class ContentExtractionEngine:
     """Content-type-aware extractor via Trafilatura + BeautifulSoup4 fallback without AI calls."""
 
@@ -113,7 +89,8 @@ class ContentExtractionEngine:
         manual_override_type: str | None = None,
         default_language: str | None = None,
     ) -> ExtractedContent:
-        meta = extract_html_metadata(raw_html, page_url=page_url, domain=domain)
+        soup = parse_page_html(raw_html)
+        meta = extract_html_metadata(soup, page_url=page_url, domain=domain)
 
         chosen_url = page_url
         if meta.canonical_url:
@@ -138,40 +115,26 @@ class ContentExtractionEngine:
         content_type = decision.content_type
         classification_method = decision.classification_method
 
-        # Content-type-aware extraction strategy:
-        # - Homepages/Pages preserve sections, headings, and landing copy even without <article>
-        # - Blog Posts prioritize Trafilatura main article extraction + WP candidate HTML fallback
-        # - Blog Index/Category/Tag/Archive preserve overview text & discovered linked URLs
-        is_landing = content_type in {
-            "homepage",
-            "page",
-            "game_page",
-            "custom",
-            "blog_index",
-            "category",
-            "tag",
-            "archive",
-        }
-        main_html: str | None = None
-        if content_type == "blog_post":
-            main_html = _extract_main_html_trafilatura(raw_html, page_url=normalized_canonical)
-            if not main_html:
-                main_html = _extract_general_html_bs4(raw_html, include_sections=False)
-        else:
-            bs4_html = _extract_general_html_bs4(raw_html, include_sections=True)
-            trafilatura_html = _extract_main_html_trafilatura(
-                raw_html, page_url=normalized_canonical
+        # Prefer the document's primary content over longer sitewide sections.
+        primary = find_main_content(soup)
+        if content_type == "blog_post" and primary is not None:
+            articles = primary.find_all("article", limit=2)
+            if len(articles) == 1:
+                primary = articles[0]
+        main_html = str(primary) if primary is not None else ""
+        markdown = html_to_clean_markdown(main_html)
+        if not markdown:
+            body_html = str(soup.body or soup)
+            # Remove hidden elements before applying readability heuristics.
+            main_html = (
+                _extract_main_html_trafilatura(body_html, page_url=normalized_canonical)
+                or body_html
             )
-            bs4_md = html_to_clean_markdown(bs4_html)
-            traf_md = html_to_clean_markdown(trafilatura_html or "")
-            main_html = bs4_html if len(bs4_md) >= len(traf_md) else trafilatura_html
-
-        sanitized_original = sanitize_article_html(main_html or "")
-        markdown = html_to_clean_markdown(main_html or "")
-
-        if count_words(markdown) < 30 and candidate and candidate.raw_html:
-            sanitized_original = sanitize_article_html(candidate.raw_html)
-            markdown = html_to_clean_markdown(candidate.raw_html)
+            markdown = html_to_clean_markdown(main_html)
+        if not markdown and candidate and candidate.raw_html:
+            main_html = candidate.raw_html
+            markdown = html_to_clean_markdown(main_html)
+        sanitized_original = sanitize_article_html(main_html)
 
         title = (
             meta.title or (candidate.title if candidate else None) or normalized_canonical
@@ -189,7 +152,7 @@ class ContentExtractionEngine:
         )
 
         # Retain lightweight summary for thin landing/index pages that only have metadata/navigation
-        if not markdown.strip() and is_landing:
+        if not markdown and content_type != "blog_post":
             summary_parts = [p for p in [title, meta.h1_text, meta_description] if p]
             markdown = "\n\n".join(summary_parts)
 
@@ -232,6 +195,8 @@ class ContentExtractionEngine:
             structured_data["products_services"] = meta.products_services or meta.headings[:10]
         elif content_type in {"blog_index", "category", "tag", "archive"}:
             structured_data["discovered_links"] = meta.internal_links[:50]
+            if meta.navigation_links:
+                structured_data["navigation_links"] = meta.navigation_links
 
         extracted_plain = markdown.strip() or (meta_description or "")
 

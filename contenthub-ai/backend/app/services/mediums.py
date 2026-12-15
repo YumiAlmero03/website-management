@@ -22,6 +22,7 @@ from app.models.medium import (
     WebsiteMediumAssignment,
 )
 from app.models.social_profile import SocialProfile
+from app.repositories.editorial_repo import SQLAlchemyEditorialRepository
 from app.repositories.medium_repo import MediumRepository
 from app.schemas.medium import (
     POSTING_FREQUENCY_SUFFIXES,
@@ -46,7 +47,9 @@ from app.schemas.medium import (
     ReservationResponse,
     TelegraphMediumStatus,
     WebsiteAllocation,
+    WordPressComMediumStatus,
 )
+from app.services.match_eligibility import MATCH_REVIEW_MESSAGE
 
 MANILA = ZoneInfo("Asia/Manila")
 POST_TYPES = frozenset({"backlink_post", "random_post"})
@@ -267,6 +270,35 @@ class MediumService:
             last_verified_at=ensure_utc(profile.last_verified_at),
         )
 
+    def _wordpress_com_status(self, editorial: list[Any]) -> WordPressComMediumStatus:
+        profile = next((item for item in editorial if item.platform == "wordpress_com"), None)
+        if profile is None:
+            return WordPressComMediumStatus()
+        cfg = profile.settings_json or {}
+        latest_fn = getattr(self.repo, "latest_published_at_for_profile", None)
+        latest = latest_fn(profile.id) if callable(latest_fn) else None
+        has_token = bool(
+            cfg.get("has_access_token")
+            if "has_access_token" in cfg
+            else (profile.encrypted_credentials and profile.connection_status == "connected")
+        )
+        return WordPressComMediumStatus(
+            configured=True,
+            connected=has_token and profile.connection_status == "connected",
+            profile_id=profile.id,
+            client_id=cfg.get("client_id") or None,
+            has_client_secret=bool(cfg.get("has_client_secret", False)),
+            timezone=str(cfg.get("timezone") or "Asia/Manila"),
+            site_id=profile.account_id,
+            site_url=profile.destination_url,
+            connection_status=profile.connection_status,
+            granted_scopes=list(cfg.get("granted_scopes") or []),
+            default_categories=list(cfg.get("default_categories") or []),
+            default_tags=list(cfg.get("default_tags") or []),
+            last_verified_at=ensure_utc(profile.last_verified_at),
+            last_successful_publication=ensure_utc(latest),
+        )
+
     def _response(
         self,
         medium: Medium,
@@ -288,6 +320,9 @@ class MediumService:
             self.repo.editorial_profiles(medium.id) if platform.category == "editorial" else []
         )
         telegraph = self._telegraph_status(editorial) if platform.key == "telegraph" else None
+        wordpress_com = (
+            self._wordpress_com_status(editorial) if platform.key == "wordpress_com" else None
+        )
         return MediumResponse(
             id=medium.id,
             account_name=medium.account_name,
@@ -325,6 +360,7 @@ class MediumService:
                 for profile in editorial
             ],
             telegraph=telegraph,
+            wordpress_com=wordpress_com,
             published_count=published_count,
             backlink_posts_per_day=medium.backlink_posts_per_day,
             backlink_posts_per_week=medium.backlink_posts_per_week,
@@ -965,6 +1001,8 @@ class MediumService:
             if row.status == "published"
             else "cancelled"
             if row.status in {"cancelled", "failed"}
+            else "awaiting_source_update"
+            if task.match_reference and not task.match_reference.get("source_item_id")
             else "pending"
         )
         return ManualTaskResponse(
@@ -1011,6 +1049,7 @@ class MediumService:
         planned: bool = False,
         allow_existing: bool = True,
         planned_slot_offset: int | None = None,
+        match_reference: dict[str, Any] | None = None,
     ) -> ManualTaskResponse:
         medium, platform = self._medium(medium_id, lock=True)
         if platform.category != "manual":
@@ -1028,6 +1067,7 @@ class MediumService:
         media = [url for item in data.media_urls if (url := _url(item)) is not None]
         values = {
             "caption": caption,
+            "match_reference": match_reference,
             "target_url": target,
             "media_urls": media,
             "instructions": data.instructions,
@@ -1105,6 +1145,14 @@ class MediumService:
         if current is None or task is None:
             raise NotFoundError("Manual posting task not found.")
         url = _url(published_url)
+        if (
+            completed and current.status in LIFECYCLE and task.match_reference
+            and not SQLAlchemyEditorialRepository(self.db).match_reference_is_current(
+                task.match_reference, current.website_id, medium.id,
+                max(current.scheduled_at, utc_now_naive()),
+            )
+        ):
+            raise ConflictError(MATCH_REVIEW_MESSAGE)
         if (
             completed
             and current.post_type == "backlink_post"
