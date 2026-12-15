@@ -3,6 +3,8 @@ import {
   AlertTriangle,
   CheckCircle2,
   ExternalLink,
+  Eye,
+  EyeOff,
   KeyRound,
   Plug,
   RefreshCw,
@@ -52,11 +54,13 @@ const oauthForm = ref({
   redirect_uri: '',
 })
 const startingOauth = ref(false)
+const showOauthSecret = ref(false)
 
 // Credentials modal
 const credModalOpen = ref(false)
 const credTarget = ref<SocialProfileConnectionItem | null>(null)
 const credForm = ref<Record<string, string>>({})
+const credFieldVisible = ref<Record<string, boolean>>({})
 const credExtra = ref({
   external_account_id: '',
   target_resource_id: '',
@@ -212,6 +216,7 @@ function openOauthModal(conn: SocialProfileConnectionItem) {
     app_secret: '',
     redirect_uri: `${origin}/connected-accounts?oauth_callback=1`,
   }
+  showOauthSecret.value = false
   oauthModalOpen.value = true
 }
 
@@ -263,6 +268,7 @@ function openCredentialsModal(conn: SocialProfileConnectionItem) {
     obj[f] = ''
   }
   credForm.value = obj
+  credFieldVisible.value = {}
   credExtra.value = {
     external_account_id: conn.external_account_id || '',
     target_resource_id: conn.target_resource_id || '',
@@ -775,23 +781,66 @@ onMounted(async () => {
     <!-- Start OAuth Modal -->
     <UModal v-model:open="oauthModalOpen" :title="`Connect ${oauthTarget?.platform_display_name || ''} via OAuth 2.0`">
       <template #body>
-        <form class="space-y-3 text-xs" @submit.prevent="startOauthFlow">
+        <form class="space-y-3 text-xs" autocomplete="off" @submit.prevent="startOauthFlow">
           <p class="text-slate-600 dark:text-slate-300">
             Enter your developer App/Client credentials (optional if already saved encrypted) and verify the callback URI matches your developer console allowlist.
           </p>
           <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
               <label class="mb-1 block font-medium">App ID / Client ID</label>
-              <UInput v-model="oauthForm.app_id" size="sm" autocomplete="off" placeholder="Leave blank if already saved" />
+              <UInput
+                v-model="oauthForm.app_id"
+                name="oauth_app_id_nocache"
+                size="sm"
+                autocomplete="one-time-code"
+                spellcheck="false"
+                data-lpignore="true"
+                data-1p-ignore="true"
+                data-form-type="other"
+                placeholder="Leave blank if already saved"
+                class="w-full"
+              />
             </div>
             <div>
               <label class="mb-1 block font-medium">App Secret / Client Secret</label>
-              <UInput v-model="oauthForm.app_secret" type="password" size="sm" autocomplete="off" placeholder="Optional for PKCE public apps" />
+              <UInput
+                v-model="oauthForm.app_secret"
+                name="oauth_app_secret_nocache"
+                :type="showOauthSecret ? 'text' : 'password'"
+                size="sm"
+                autocomplete="new-password"
+                spellcheck="false"
+                data-lpignore="true"
+                data-1p-ignore="true"
+                data-form-type="other"
+                placeholder="Optional for PKCE public apps"
+                class="w-full"
+              >
+                <template #trailing>
+                  <button
+                    type="button"
+                    class="inline-flex items-center text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                    :aria-label="showOauthSecret ? 'Hide secret' : 'Show secret'"
+                    @click="showOauthSecret = !showOauthSecret"
+                  >
+                    <EyeOff v-if="showOauthSecret" class="h-3.5 w-3.5" />
+                    <Eye v-else class="h-3.5 w-3.5" />
+                  </button>
+                </template>
+              </UInput>
             </div>
           </div>
           <div>
             <label class="mb-1 block font-medium">OAuth Redirect Callback URI *</label>
-            <UInput v-model="oauthForm.redirect_uri" size="sm" required />
+            <UInput
+              v-model="oauthForm.redirect_uri"
+              name="oauth_redirect_uri_nocache"
+              size="sm"
+              autocomplete="off"
+              spellcheck="false"
+              required
+              class="w-full"
+            />
           </div>
           <div class="flex justify-end gap-2 pt-2">
             <UButton type="button" color="neutral" variant="outline" size="xs" @click="oauthModalOpen = false">
@@ -808,7 +857,7 @@ onMounted(async () => {
     <!-- Manual Token / Credentials Modal -->
     <UModal v-model:open="credModalOpen" :title="`Configure ${credTarget?.platform_display_name || ''} Credentials`">
       <template #body>
-        <form class="space-y-3 text-xs" @submit.prevent="saveCredentials">
+        <form class="space-y-3 text-xs" autocomplete="off" @submit.prevent="saveCredentials">
           <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
             <div v-for="field in Object.keys(credForm)" :key="field">
               <label class="mb-1 block font-medium uppercase tracking-wide text-[10px] text-slate-500">
@@ -816,21 +865,57 @@ onMounted(async () => {
               </label>
               <UInput
                 v-model="credForm[field]"
-                type="password"
+                :name="`cred_${field}_nocache`"
+                :type="credFieldVisible[field] ? 'text' : 'password'"
                 size="sm"
-                autocomplete="off"
+                autocomplete="new-password"
+                spellcheck="false"
+                data-lpignore="true"
+                data-1p-ignore="true"
+                data-form-type="other"
                 placeholder="Blank keeps existing saved secret"
-              />
+                class="w-full"
+              >
+                <template #trailing>
+                  <button
+                    type="button"
+                    class="inline-flex items-center text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                    :aria-label="credFieldVisible[field] ? `Hide ${field.replace(/_/g, ' ')}` : `Show ${field.replace(/_/g, ' ')}`"
+                    @click="credFieldVisible[field] = !credFieldVisible[field]"
+                  >
+                    <EyeOff v-if="credFieldVisible[field]" class="h-3.5 w-3.5" />
+                    <Eye v-else class="h-3.5 w-3.5" />
+                  </button>
+                </template>
+              </UInput>
             </div>
           </div>
           <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
             <div>
               <label class="mb-1 block font-medium">External Account / IG User ID</label>
-              <UInput v-model="credExtra.external_account_id" size="sm" />
+              <UInput
+                v-model="credExtra.external_account_id"
+                name="cred_external_account_id_nocache"
+                size="sm"
+                autocomplete="one-time-code"
+                spellcheck="false"
+                data-lpignore="true"
+                data-1p-ignore="true"
+                class="w-full"
+              />
             </div>
             <div>
               <label class="mb-1 block font-medium">Target Resource ID (Page/Location/Board)</label>
-              <UInput v-model="credExtra.target_resource_id" size="sm" />
+              <UInput
+                v-model="credExtra.target_resource_id"
+                name="cred_target_resource_id_nocache"
+                size="sm"
+                autocomplete="one-time-code"
+                spellcheck="false"
+                data-lpignore="true"
+                data-1p-ignore="true"
+                class="w-full"
+              />
             </div>
           </div>
           <label v-if="credTarget?.capabilities?.requires_paid_api_ack" class="flex cursor-pointer items-center gap-2 rounded border border-amber-200 bg-amber-50 p-2 text-amber-900 dark:border-amber-900/50 dark:bg-amber-950/30 dark:text-amber-200">
