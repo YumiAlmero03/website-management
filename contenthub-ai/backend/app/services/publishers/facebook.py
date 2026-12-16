@@ -157,6 +157,7 @@ class FacebookPagesAdapter(BasePublisherAdapter):
             f"https://graph.facebook.com/{self.api_version}/me/accounts",
             params={
                 "fields": "id,name,category,link,tasks,access_token",
+                "limit": "100",
                 "access_token": user_token,
             },
         )
@@ -340,25 +341,100 @@ class FacebookPagesAdapter(BasePublisherAdapter):
             metadata={"category": page_data.get("category")},
         )
 
-    def _resolve_page_token(self, *, page_id: str, token: str) -> str:
-        """Resolve a Page Access Token when a User Access Token was stored."""
-        try:
-            resp = self.http.request(
-                "GET",
-                f"https://graph.facebook.com/{self.api_version}/{page_id}",
-                params={"fields": "access_token", "access_token": token},
-            )
-        except PublisherError:
-            return token
-        if resp.status_code == 200 and resp.content:
-            page_token = str((resp.json() or {}).get("access_token") or "").strip()
-            if page_token:
-                return page_token
+    def _resolve_page_token(
+        self, *, page_id: str, credentials: dict[str, str | None]
+    ) -> str:
+        """Resolve a genuine Facebook Page Access Token (never publish with a User token)."""
+        token = (credentials.get("access_token") or "").strip()
+        refresh_token = (credentials.get("refresh_token") or "").strip()
+        candidate_tokens = [token]
+        if refresh_token and refresh_token != token:
+            candidate_tokens.append(refresh_token)
+
+        # 1. Direct lookup: GET /{page_id}?fields=access_token
+        for cand in candidate_tokens:
+            try:
+                resp = self.http.request(
+                    "GET",
+                    f"https://graph.facebook.com/{self.api_version}/{page_id}",
+                    params={"fields": "access_token", "access_token": cand},
+                )
+            except PublisherError:
+                continue
+            if resp.status_code == 200 and resp.content:
+                page_token = str((resp.json() or {}).get("access_token") or "").strip()
+                if page_token:
+                    return page_token
+
+        # 2. Fallback lookup via /me/accounts (handles Business Portfolio & multi-Page setups)
+        for cand in reversed(candidate_tokens):
+            try:
+                acc_resp = self.http.request(
+                    "GET",
+                    f"https://graph.facebook.com/{self.api_version}/me/accounts",
+                    params={
+                        "fields": "id,name,access_token,tasks",
+                        "limit": "100",
+                        "access_token": cand,
+                    },
+                )
+            except PublisherError:
+                continue
+            if acc_resp.status_code == 200 and acc_resp.content:
+                for page in (acc_resp.json() or {}).get("data") or []:
+                    if str(page.get("id")) == page_id:
+                        page_token = str(page.get("access_token") or "").strip()
+                        if page_token:
+                            return page_token
+
+        # 3. Inspect token type so we surface an actionable error instead of Meta's
+        #    cryptic deprecated "publish_actions" error when only a User token is present.
+        app_id = (credentials.get("app_id") or "").strip()
+        app_secret = (credentials.get("app_secret") or "").strip()
+        if app_id and app_secret:
+            try:
+                dbg = self.http.request(
+                    "GET",
+                    f"https://graph.facebook.com/{self.api_version}/debug_token",
+                    params={
+                        "input_token": token,
+                        "access_token": f"{app_id}|{app_secret}",
+                    },
+                )
+                if dbg.status_code == 200 and dbg.content:
+                    ddata = (dbg.json() or {}).get("data") or {}
+                    token_type = str(ddata.get("type") or "").upper()
+                    if token_type == "USER":
+                        scopes = [str(s) for s in (ddata.get("scopes") or [])]
+                        missing = [
+                            req
+                            for req in ("pages_show_list", "pages_manage_posts")
+                            if req not in scopes
+                        ]
+                        if missing:
+                            raise PublisherError(
+                                "Stored Facebook token is a User token missing required Page "
+                                f"scopes ({', '.join(missing)}). Reconnect via Connect OAuth "
+                                "and grant access to your Facebook Page.",
+                                error_category="missing_permissions",
+                                code="FB_PAGE_SCOPES_MISSING",
+                            )
+                        raise PublisherError(
+                            f"Meta did not issue a Page Access Token for Page ID '{page_id}'. "
+                            "Ensure your Facebook account has Full Control (or Create Content) "
+                            "on this Page in Meta Business Suite, remove the app from Facebook "
+                            "Business Integrations, then Disconnect and Connect OAuth again "
+                            "and explicitly select this Page.",
+                            error_category="missing_permissions",
+                            code="FB_PAGE_TOKEN_UNAVAILABLE",
+                        )
+            except PublisherError as exc:
+                if exc.code in {"FB_PAGE_SCOPES_MISSING", "FB_PAGE_TOKEN_UNAVAILABLE"}:
+                    raise
         return token
 
     def publish_post(self, request: PublishRequest) -> PublishResult:
         self.validate_credentials(request.credentials)
-        token = (request.credentials.get("access_token") or "").strip()
         page_id = (request.target_resource_id or request.external_account_id or "").strip()
         if not page_id:
             raise PublisherError(
@@ -366,7 +442,7 @@ class FacebookPagesAdapter(BasePublisherAdapter):
                 error_category="unsupported_account",
                 code="FB_PAGE_ID_MISSING",
             )
-        token = self._resolve_page_token(page_id=page_id, token=token)
+        token = self._resolve_page_token(page_id=page_id, credentials=request.credentials)
 
         message = request.assembled_content.strip()
         if request.media:

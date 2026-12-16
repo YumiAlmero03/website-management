@@ -27,6 +27,7 @@ const props = defineProps<{
   category: MediumCategory
   platforms: MediumPlatform[]
   websites: { id: number; name: string }[]
+  existingSocialPlatformIds?: number[]
   saving: boolean
   error: string
   telegraphBusy?: boolean
@@ -88,6 +89,14 @@ const availablePlatforms = computed(() =>
     platform => platform.category === category.value && (platform.is_active || platform.id === props.medium?.platform_id),
   ),
 )
+
+const takenSocialPlatformIds = computed(() => new Set(props.existingSocialPlatformIds ?? []))
+
+function isTakenSocialPlatform(id: number) {
+  return category.value === 'social'
+    && takenSocialPlatformIds.value.has(id)
+    && id !== props.medium?.platform_id
+}
 
 const selectedPlatform = computed(() =>
   props.platforms.find(platform => platform.id === platformId.value) ?? null,
@@ -300,12 +309,20 @@ function submit() {
                 v-for="platform in availablePlatforms"
                 :key="platform.id"
                 :value="platform.id"
+                :disabled="isTakenSocialPlatform(platform.id)"
               >
-                {{ platform.name }}
+                {{ platform.name }}{{ isTakenSocialPlatform(platform.id) ? ' (Shared medium already exists)' : '' }}
               </option>
             </select>
           </div>
         </div>
+
+        <UAlert
+          v-if="category === 'social'"
+          color="info"
+          variant="subtle"
+          description="Each social platform uses one shared medium across all websites. Connecting a website's social account automatically links to this medium and uses its settings."
+        />
 
         <div v-if="addingPlatform" class="space-y-2.5 rounded-lg border border-default bg-slate-50/60 p-3 dark:bg-slate-900/50">
           <p class="text-xs font-medium">New {{ mediumCategories[category].toLowerCase() }} platform</p>

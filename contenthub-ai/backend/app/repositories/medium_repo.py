@@ -48,6 +48,28 @@ class MediumRepository:
             )
         )
 
+    def existing_social_medium(
+        self,
+        platform_id: int,
+        *,
+        exclude_id: int | None = None,
+        lock: bool = False,
+    ) -> Medium | None:
+        stmt = (
+            select(Medium)
+            .where(
+                Medium.platform_id == platform_id,
+                Medium.is_archived.is_(False),
+            )
+            .order_by(Medium.is_active.desc(), Medium.id.asc())
+            .limit(1)
+        )
+        if exclude_id is not None:
+            stmt = stmt.where(Medium.id != exclude_id)
+        if lock:
+            stmt = stmt.with_for_update()
+        return self.db.scalar(stmt)
+
     def create_for_legacy_profile(
         self,
         *,
@@ -58,13 +80,27 @@ class MediumRepository:
         website_id: int,
         is_active: bool = True,
     ) -> Medium:
-        """Associate a new native profile in its caller's transaction."""
+        """Associate a new native profile in its caller's transaction.
+
+        For Social platforms, always reuse the single shared Medium for that platform
+        across all websites instead of auto-creating per-website duplicate Mediums.
+        """
         key = platform_key.strip().lower()
         if category == "social":
             key = {"custom_social": "custom", "x": "twitter", "x_twitter": "twitter"}.get(key, key)
         platform = self.platform_by_key(category, key)
         if platform is None:
             raise NotFoundError("Medium platform not found for the publishing profile.")
+
+        if category == "social":
+            existing = self.existing_social_medium(platform.id, lock=True)
+            if existing is not None:
+                if self.assignment(existing.id, website_id, lock=True) is None:
+                    self.db.add(
+                        WebsiteMediumAssignment(medium_id=existing.id, website_id=website_id)
+                    )
+                    self.db.flush()
+                return existing
 
         url = (profile_url or "").strip()
         try:
@@ -79,8 +115,8 @@ class MediumRepository:
             valid_url = False
         medium = Medium(
             platform_id=platform.id,
-            account_name=account_name,
-            profile_url=url if valid_url else None,
+            account_name=platform.name if category == "social" else account_name,
+            profile_url=None if category == "social" else (url if valid_url else None),
             is_active=is_active and platform.is_active,
         )
         self.db.add(medium)

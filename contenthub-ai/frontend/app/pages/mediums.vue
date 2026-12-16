@@ -68,6 +68,11 @@ const wordpressGlobalRetryMedium = computed(() => {
 const totalPublishedCount = computed(() =>
   allMediums.value.reduce((sum, item) => sum + (item.published_count ?? 0), 0),
 )
+const existingSocialPlatformIds = computed(() =>
+  allMediums.value
+    .filter(item => item.category === 'social' && !item.is_archived)
+    .map(item => item.platform_id),
+)
 
 function setActiveView(next: 'accounts' | 'published') {
   activeView.value = next
@@ -781,6 +786,7 @@ onMounted(() => {
       :medium="editing"
       :platforms="platforms"
       :websites="activeWebsites.map(site => ({ id: site.id, name: site.name }))"
+      :existing-social-platform-ids="existingSocialPlatformIds"
       :category="category === 'all' ? 'editorial' : category"
       :saving="saving"
       :telegraph-busy="telegraphBusy"

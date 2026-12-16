@@ -456,6 +456,13 @@ class MediumService:
         platform = self._platform(data.platform_id)
         if not platform.is_active:
             raise ConflictError("Enable the platform before adding an account.")
+        if platform.category == "social":
+            existing = self.repo.existing_social_medium(platform.id, lock=True)
+            if existing is not None:
+                raise ConflictError(
+                    f"A shared {platform.name} medium already exists ('{existing.account_name}'). "
+                    f"Use and edit that single {platform.name} medium for all websites."
+                )
         if platform.category != "editorial" and data.article_min_words is not None:
             raise ValidationAppError("Article length is available for editorial Mediums only.")
         values = data.model_dump(
@@ -479,6 +486,15 @@ class MediumService:
         platform_id = changes.pop("platform_id", None)
         if platform_id is not None and platform_id != platform.id:
             proposed = self._platform(platform_id)
+            if proposed.category == "social":
+                existing = self.repo.existing_social_medium(
+                    proposed.id, exclude_id=medium.id, lock=True
+                )
+                if existing is not None:
+                    raise ConflictError(
+                        f"A shared {proposed.name} medium already exists "
+                        f"('{existing.account_name}')."
+                    )
             if (
                 medium.is_archived
                 or not proposed.is_active
@@ -596,15 +612,18 @@ class MediumService:
         day: date | None = None,
         website_id: int | None = None,
     ) -> PostingTargetsResponse:
-        medium, _platform = self._medium(medium_id)
+        medium, platform = self._medium(medium_id)
         target = day or datetime.now(MANILA).date()
         bounds = _bounds(target)
         win_start, win_end = _reservation_window(bounds)
         rows = self.repo.reservations_for_window(medium_id, win_start, win_end)
         allocation = self.repo.assignment(medium_id, website_id) if website_id is not None else None
+        per_site_shared = platform.category == "social" and website_id is not None
 
         def periods(kind: str) -> PostingPeriods:
-            shared = _period_counts(rows, medium, kind, bounds)
+            shared = _period_counts(
+                rows, medium, kind, bounds, website_id if per_site_shared else None
+            )
             if website_id is None:
                 return shared
             site_caps = allocation or WebsiteMediumAssignment(
@@ -632,6 +651,7 @@ class MediumService:
         self,
         *,
         medium: Medium,
+        platform_category: str = "",
         allocation: WebsiteMediumAssignment | None,
         website_id: int,
         post_type: str,
@@ -639,8 +659,10 @@ class MediumService:
         rows: list[tuple[str, str, datetime, int]],
     ) -> None:
         bounds = _bounds(day)
+        # Shared Social Mediums hold per-website settings across each website's own Page/account.
+        medium_scope_site = website_id if platform_category == "social" else None
         targets: list[tuple[str, Medium | WebsiteMediumAssignment, int | None]] = [
-            ("Medium", medium, None)
+            ("Medium", medium, medium_scope_site)
         ]
         if allocation is not None:
             targets.append(("Website allocation", allocation, website_id))
@@ -690,6 +712,7 @@ class MediumService:
         )
         self._ensure_quota_available(
             medium=medium,
+            platform_category=platform.category,
             allocation=allocation,
             website_id=website_id,
             post_type=post_type,
@@ -796,10 +819,11 @@ class MediumService:
             day_start, day_end = bounds[:2]
             used_today = [
                 (status, booked_at)
-                for kind, status, booked_at, _site_id in rows
+                for kind, status, booked_at, site_id in rows
                 if kind == post_type
                 and status in {"planned", "reserved", "published"}
                 and day_start <= booked_at < day_end
+                and (platform.category != "social" or site_id == website_id)
             ]
             if len(used_today) > planned_slot_offset or any(
                 booked_at == instant and status in {"planned", "reserved"}
@@ -810,6 +834,7 @@ class MediumService:
                 )
         self._ensure_quota_available(
             medium=medium,
+            platform_category=platform.category,
             allocation=allocation,
             website_id=website_id,
             post_type=post_type,
@@ -981,6 +1006,7 @@ class MediumService:
         )
         self._ensure_quota_available(
             medium=medium,
+            platform_category=platform.category,
             allocation=allocation,
             website_id=row.website_id,
             post_type=row.post_type,

@@ -604,7 +604,11 @@ class PublishingConnectionService:
             pages_resp = adapter.http.request(
                 "GET",
                 f"https://graph.facebook.com/{adapter.api_version}/me/accounts",
-                params={"fields": "id,name,link,access_token", "access_token": user_token},
+                params={
+                    "fields": "id,name,link,access_token",
+                    "limit": "100",
+                    "access_token": user_token,
+                },
             )
             if pages_resp.status_code == 200:
                 for page in pages_resp.json().get("data") or []:
