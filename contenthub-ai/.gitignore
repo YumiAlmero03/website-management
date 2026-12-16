@@ -65,7 +65,4 @@ storage/logs/*
 *.db
 
 .user.ini
-contenthub-ai/.htaccess
-contenthub-ai/.user.ini
-contenthub-ai/contenthub-ai/
-contenthub-ai/deploy.sh
+.htaccess
