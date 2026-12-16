@@ -38,6 +38,7 @@ import {
   analyzeArticleStructure,
   articleEditorExtensions,
   canRegenerateArticle,
+  canRetrySourceGeneration,
   hasArticleBody,
   hydrateArticleEditor,
   isSafeHttpUrl,
@@ -490,6 +491,9 @@ const generationStatuses: Record<string, string> = {
 }
 const needsGenerationReview = computed(() => selectedArticle.value?.status === 'needs_review')
 const websiteBlog = computed(() => selectedArticle.value?.website_blog)
+const awaitingSourceUpdate = computed(() => selectedArticle.value?.status === 'awaiting_source_update'
+  || websiteBlog.value?.status === 'awaiting_source_update')
+const showSourceRetry = computed(() => canRetrySourceGeneration(selectedArticle.value))
 const websiteBlogTime = ref('')
 const websiteBlogApprovalOpen = ref(false)
 const websiteBlogRescheduleOpen = ref(false)
@@ -519,7 +523,7 @@ const generationStatusMessage = computed(() => generationJob.value?.error_messag
   || (generationActive.value ? `${generationJob.value?.result_summary?.progress ?? 0}%` : undefined))
 const canRetryGeneration = computed(() => {
   const job = generationJob.value
-  if (!job || needsGenerationReview.value) return false
+  if (!job || needsGenerationReview.value || awaitingSourceUpdate.value) return false
   if (selectedArticle.value?.blog_planner) {
     return ['cancelled', 'failed'].includes(job.status) && !job.result_summary?.gemini_requests
   }
@@ -879,12 +883,15 @@ async function pollGenerationJob(jobId: number) {
     if (['completed', 'partially_completed', 'failed', 'cancelled'].includes(job.status)) {
       stopGenerationPolling()
       const article = selectedArticle.value
-      if (article && !draftDirty.value && (article.blog_planner || job.status === 'completed'
+      if (article && !draftDirty.value && (article.blog_planner || article.website_blog || job.status === 'completed'
         || job.result_summary?.banned_word_violations?.length)) {
         await selectArticle(article.id)
       }
       if (selectedArticle.value?.id !== article?.id || websiteId.value !== article?.website_id) return
-      if (needsGenerationReview.value) {
+      if (awaitingSourceUpdate.value) {
+        toast.add({ title: 'Awaiting Source Update', description: websiteBlog.value?.error_message || job.error_message || undefined, color: 'warning' })
+      }
+      else if (needsGenerationReview.value) {
         toast.add({ title: 'Article needs review', color: 'warning' })
       }
       else if (job.status === 'completed') {
@@ -1522,7 +1529,7 @@ async function saveArticle(showToast = true): Promise<boolean> {
         meta_description: article.meta_description,
         body_html: article.body_html,
         body_markdown: article.body_markdown,
-        status: ['pending_review', 'needs_review', 'archived'].includes(article.status)
+        status: ['pending_review', 'needs_review', 'awaiting_source_update', 'archived'].includes(article.status)
           ? article.status
           : 'draft',
         featured_media_id: article.featured_media_id,
@@ -2471,13 +2478,13 @@ onMounted(async () => {
               <USelect v-model="generationEndingSection" :items="endingSections" :disabled="editorLocked" />
             </label>
             <UButton
-              v-if="!hasArticleBody(selectedArticle) && selectedArticle.status === 'draft'"
+              v-if="showSourceRetry || (!awaitingSourceUpdate && !hasArticleBody(selectedArticle) && selectedArticle.status === 'draft')"
               color="neutral"
               variant="outline"
               :disabled="editorLocked || draftDirty || draftSaving"
               @click="generateArticle()"
             >
-              <Sparkles class="mr-1 h-4 w-4" /> Generate draft (AI)
+              <Sparkles class="mr-1 h-4 w-4" /> {{ showSourceRetry ? 'Retry generation' : 'Generate draft (AI)' }}
             </UButton>
             <UButton
               v-if="showRegenerateButton"
@@ -2524,7 +2531,7 @@ onMounted(async () => {
             </template>
             <UButton :loading="draftSaving" :disabled="editorLocked" @click="saveArticle()"><Save class="mr-1 h-4 w-4" /> Save draft</UButton>
             <UButton
-              v-if="['draft', 'pending_review'].includes(selectedArticle.status) || (needsGenerationReview && hasArticleBody(selectedArticle))"
+              v-if="!awaitingSourceUpdate && (['draft', 'pending_review'].includes(selectedArticle.status) || (needsGenerationReview && hasArticleBody(selectedArticle)))"
               color="neutral"
               variant="outline"
               :disabled="editorLocked || draftSaving"
@@ -2665,13 +2672,21 @@ onMounted(async () => {
           </template>
         </UModal>
         <UAlert
-          v-if="selectedArticle.status === 'awaiting_source_update' || websiteBlog?.status === 'awaiting_source_update'"
+          v-if="awaitingSourceUpdate && !generationActive"
           color="warning"
           title="Awaiting Source Update"
-          :description="websiteBlog?.error_message || 'Refresh the source and review the match before approving this post.'"
-        />
+        >
+          <template #description>
+            <p v-if="websiteBlog?.error_message">{{ websiteBlog.error_message }}</p>
+            Refresh the schedule in <NuxtLink to="/content-sources" class="underline">Content Sources</NuxtLink>.
+            <template v-if="showSourceRetry">
+              Choose Retry generation to recheck the match and use Gemini only if the draft is eligible.
+            </template>
+            <template v-else>Review the match and approve the updated post before publishing.</template>
+          </template>
+        </UAlert>
         <UAlert
-          v-if="generationJob && (!needsGenerationReview || generationActive || !currentValidationPassed)"
+          v-if="generationJob && (!awaitingSourceUpdate || generationActive) && (!needsGenerationReview || generationActive || !currentValidationPassed)"
           :color="generationStatusLabel === 'Failed' ? 'error' : generationStatusLabel === 'Needs Review' || generationJob.status === 'deferred' ? 'warning' : generationJob.status === 'completed' ? 'success' : 'neutral'"
           :title="`Article generation · ${generationStatusLabel}`"
           :description="needsGenerationReview && !generationActive && (generationIssues.length || bannedWordViolations.length) ? undefined : generationStatusMessage"

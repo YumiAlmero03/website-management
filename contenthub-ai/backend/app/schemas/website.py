@@ -395,6 +395,30 @@ class PlannedKeywordsMutationResponse(BaseModel):
     current_keyword_count: int = 0
 
 
+class PlannedKeywordsGenerateRequest(BaseModel):
+    count: int = Field(default=10, ge=1, le=30)
+
+
+class GeneratedPlannedKeywordDetail(BaseModel):
+    keyword: str
+    category_id: int
+    category_name: str
+    topic: str = ""
+    relevance_reason: str = ""
+
+
+class PlannedKeywordsGenerateResponse(BaseModel):
+    planned_keywords: list[str] = Field(default_factory=list)
+    added: list[str] = Field(default_factory=list)
+    generated: list[GeneratedPlannedKeywordDetail] = Field(default_factory=list)
+    rejected_count: int = 0
+    rejected_sample: list[dict[str, Any]] = Field(default_factory=list)
+    categories_used: list[str] = Field(default_factory=list)
+    current_keyword_count: int = 0
+    inventory_warning: str | None = None
+    message: str = ""
+
+
 class ScanLogListResponse(BaseModel):
     items: list[ScanLogResponse]
     meta: PaginationMeta

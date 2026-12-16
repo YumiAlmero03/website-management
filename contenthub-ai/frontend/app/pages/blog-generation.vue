@@ -71,7 +71,8 @@ const allRows = computed(() => week.value?.articles.map(article => ({
   ...article,
   ...scheduleLabel(article),
   publicUrl: publicHttpLink(article.published_url),
-  publishStatus: ['cancelled', 'awaiting_source_update'].includes(article.status) || (article.status === 'deferred' && article.scheduled_at)
+  generationStatus: article.status === 'awaiting_source_update' ? article.status : article.generation_status,
+  publishStatus: article.status === 'cancelled' || (article.status === 'deferred' && article.scheduled_at)
     ? article.status
     : article.publishing_status,
   publishingError: article.status === 'failed' || article.status === 'cancelled'
@@ -471,8 +472,12 @@ onBeforeUnmount(() => {
               <span v-else>{{ row.blog_title || '—' }}</span>
             </td>
             <td class="px-3 py-3">
-              <UBadge variant="soft" :color="statusColor(row.generation_status)">{{ humanizeCategory(row.generation_status) }}</UBadge>
+              <UBadge variant="soft" :color="statusColor(row.generationStatus)">{{ humanizeCategory(row.generationStatus) }}</UBadge>
               <p v-if="row.error_message && !row.publishingError" class="mt-1 min-w-32 text-muted">{{ row.error_message }}</p>
+              <p v-if="row.status === 'awaiting_source_update'" class="mt-1 text-muted">
+                Refresh the schedule in <NuxtLink class="text-primary underline" to="/content-sources">Content Sources</NuxtLink>,
+                then open the article to retry generation.
+              </p>
             </td>
             <td class="px-3 py-3">
               <UBadge variant="soft" :color="statusColor(row.validation_status)">{{ humanizeCategory(row.validation_status) }}</UBadge>

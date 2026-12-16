@@ -180,6 +180,28 @@ class WeeklyBlogService:
             already_rejected_keywords=already_rejected_keywords,
         )
 
+    def _prepare_planned_candidates(
+        self,
+        *,
+        site: Website,
+        planned_keywords: list[str],
+        categories: list[WebsiteBlogCategory],
+        inventory: WebsiteKeywordInventory,
+        banned: BannedWordMatcher,
+        language: str,
+        limit: int,
+    ) -> list[LocalAiKeywordCandidate]:
+        """Match queued planned keywords to active Blog Categories via LocalAI ONLY."""
+        return self._keyword_research_service().prepare_planned_keywords(
+            site=site,
+            planned_keywords=planned_keywords,
+            categories=categories,
+            inventory=inventory,
+            banned=banned,
+            language=language,
+            limit=limit,
+        )
+
     def _verify_semantic_uniqueness(
         self,
         *,
@@ -381,6 +403,42 @@ class WeeklyBlogService:
         exhausted_ids: set[int] = set()
         cached_pool: dict[int, list[LocalAiKeywordCandidate]] = {}
         rejected_keywords: list[str] = []
+
+        # 0. Prioritize unused queued Planned Keywords first (matched to active Blog Categories)
+        queued_planned = list(getattr(site, "planned_keyword_bank", None) or [])
+        if queued_planned:
+            cat_by_id = {cat.id: cat for cat in categories}
+            prepared_planned = self._prepare_planned_candidates(
+                site=site,
+                planned_keywords=queued_planned,
+                categories=categories,
+                inventory=inventory,
+                banned=banned,
+                language=language,
+                limit=needed + 4,
+            )
+            for raw in prepared_planned:
+                if len(accepted) >= needed:
+                    break
+                cat = cat_by_id.get(raw.category_id) or categories[0]
+                candidate = self._evaluate_and_accept_candidate(
+                    raw=raw,
+                    category=cat,
+                    site=site,
+                    inventory=inventory,
+                    banned=banned,
+                    language=language,
+                    rejected_records=rejected_records,
+                    rejected_keywords=rejected_keywords,
+                )
+                if candidate is not None:
+                    accepted.append((candidate, raw))
+                    usage_counts[cat.id] = usage_counts.get(cat.id, 0) + 1
+                    inventory.register_blocked(
+                        candidate.primary_keyword,
+                        f"Selected from Planned Keywords ('{candidate.primary_keyword}')",
+                    )
+                    inventory.existing_article_titles.append((candidate.blog_title, "planned"))
 
         max_calls = min(
             max(needed * 3, len(categories) * MAX_ATTEMPTS_PER_CATEGORY),
@@ -944,6 +1002,8 @@ class WeeklyBlogService:
             state = "deferred" if ai_state == "deferred" else "generating"
         elif article and article.status == "approved":
             state = "approved"
+        elif article and article.status == "awaiting_source_update":
+            state = "awaiting_source_update"
         elif issues or (article and article.status == "needs_review") or (
             not body and ai_state == "failed"
         ):

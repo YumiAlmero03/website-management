@@ -1127,7 +1127,7 @@ onMounted(() => {
             </p>
 
             <UButton
-              v-if="card.rawStatus === 'awaiting_source_update'"
+              v-if="card.rawStatus === 'awaiting_source_update' && !card.articleId"
               class="mt-2"
               variant="outline"
               size="xs"

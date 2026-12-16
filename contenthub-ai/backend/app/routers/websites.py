@@ -3,9 +3,13 @@ from __future__ import annotations
 from typing import Annotated
 
 from fastapi import APIRouter, Body, Depends, File, Query, Request, UploadFile, status
+from sqlalchemy.orm import Session
 
+from app.config import Settings
 from app.core.dependencies import (
     extract_client_ip,
+    get_app_settings,
+    get_db_session,
     get_scan_executor_service,
     get_website_service,
     require_admin,
@@ -13,7 +17,10 @@ from app.core.dependencies import (
 )
 from app.schemas.common import MessageResponse
 from app.schemas.website import (
+    GeneratedPlannedKeywordDetail,
     PlannedKeywordsAddRequest,
+    PlannedKeywordsGenerateRequest,
+    PlannedKeywordsGenerateResponse,
     PlannedKeywordsMutationResponse,
     PlannedKeywordsResponse,
     ScanLogListResponse,
@@ -32,6 +39,7 @@ from app.schemas.website import (
     WebsiteUrlRuleUpdateRequest,
 )
 from app.services.auth_service import AuthenticatedSession
+from app.services.editorial.blog_keyword_research import BlogKeywordResearchService
 from app.services.scan_executor import ScanExecutorService
 from app.services.website_service import WebsiteService
 
@@ -113,6 +121,47 @@ def add_website_planned_keywords(
         payload.keywords,
         user_id=admin.user.id,
         ip_address=extract_client_ip(request),
+    )
+
+
+@router.post(
+    "/{website_id}/planned-keywords/generate",
+    response_model=PlannedKeywordsGenerateResponse,
+)
+def generate_website_planned_keywords(
+    website_id: int,
+    request: Request,
+    admin: Annotated[AuthenticatedSession, Depends(require_csrf)],
+    db: Annotated[Session, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_app_settings)],
+    payload: PlannedKeywordsGenerateRequest | None = None,
+) -> PlannedKeywordsGenerateResponse:
+    count = payload.count if payload is not None else 10
+    result = BlogKeywordResearchService(db, settings).generate_planned_keywords(
+        website_id,
+        count=count,
+        user_id=admin.user.id,
+        ip_address=extract_client_ip(request),
+    )
+    return PlannedKeywordsGenerateResponse(
+        planned_keywords=result.planned_keywords,
+        added=result.added,
+        generated=[
+            GeneratedPlannedKeywordDetail(
+                keyword=item.keyword,
+                category_id=item.category_id,
+                category_name=item.category_name,
+                topic=item.topic,
+                relevance_reason=item.relevance_reason,
+            )
+            for item in result.generated
+        ],
+        rejected_count=result.rejected_count,
+        rejected_sample=result.rejected_sample,
+        categories_used=result.categories_used,
+        current_keyword_count=result.current_keyword_count,
+        inventory_warning=result.inventory_warning,
+        message=result.message,
     )
 
 

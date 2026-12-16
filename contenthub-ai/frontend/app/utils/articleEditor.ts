@@ -128,6 +128,19 @@ export function hasArticleBody(article: { body_html: string, body_markdown: stri
   return !!article.body_markdown.trim() || (!!html && !/^(?:<p>\s*(?:<br\s*\/?>\s*)?<\/p>\s*)+$/i.test(html))
 }
 
+export function canRetrySourceGeneration(article: {
+  status: string
+  body_html: string
+  body_markdown: string
+  blog_planner: boolean
+  website_blog?: { status: string } | null
+} | null): boolean {
+  return Boolean(article && (article.blog_planner || article.website_blog)
+    && article.status === 'awaiting_source_update'
+    && (!article.website_blog || article.website_blog.status === 'awaiting_source_update')
+    && !hasArticleBody(article))
+}
+
 const REGENERABLE_ARTICLE_STATUSES = new Set(['draft', 'pending_review', 'needs_review', 'approved'])
 
 export function canRegenerateArticle(

@@ -14,6 +14,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.config import Settings
+from app.core.exceptions import NotFoundError, ValidationAppError
 from app.core.logging import get_logger
 from app.core.security import decrypt_secret
 from app.models.ai_provider import AiProvider
@@ -28,11 +29,16 @@ from app.models.editorial import (
 from app.models.website import Website
 from app.models.website_content import WebsiteContent
 from app.models.website_knowledge_profile import WebsiteKnowledgeProfile
+from app.repositories.activity_log_repo import SQLAlchemyActivityLogRepository
+from app.repositories.banned_word_repo import SQLAlchemyBannedWordRepository
 from app.services.ai.banned_word_matching import BannedWordMatcher
 from app.services.ai.context_builder import sanitize_untrusted_text
 from app.services.ai.exceptions import AiError
 from app.services.ai.localai import LocalAiProvider
-from app.services.editorial.blog_category_service import normalize_category_name
+from app.services.editorial.blog_category_service import (
+    BlogCategoryService,
+    normalize_category_name,
+)
 from app.services.editorial.blog_validation import validate_blog_titles
 
 logger = get_logger("editorial.blog_keyword_research")
@@ -200,6 +206,28 @@ class ResearchedBlogCandidate:
     reference_urls: tuple[str, ...]
     selection_reason: str
     from_planned: bool = False
+
+
+@dataclass(frozen=True)
+class GeneratedPlannedKeywordItem:
+    keyword: str
+    category_id: int
+    category_name: str
+    topic: str
+    relevance_reason: str
+
+
+@dataclass
+class PlannedKeywordGenerationResult:
+    planned_keywords: list[str]
+    added: list[str]
+    generated: list[GeneratedPlannedKeywordItem]
+    rejected_count: int
+    rejected_sample: list[dict[str, Any]]
+    categories_used: list[str]
+    current_keyword_count: int
+    inventory_warning: str | None
+    message: str
 
 
 def build_website_keyword_inventory(
@@ -915,4 +943,398 @@ class BlogKeywordResearchService:
             accepted=True,
             reason=decision.reason or "Verified by LocalAI as distinct from existing pages.",
             verified_by_localai=True,
+        )
+
+    def prepare_planned_keywords(
+        self,
+        *,
+        site: Website,
+        planned_keywords: list[str],
+        categories: list[WebsiteBlogCategory],
+        inventory: WebsiteKeywordInventory,
+        banned: BannedWordMatcher,
+        language: str,
+        limit: int = 8,
+    ) -> list[LocalAiKeywordCandidate]:
+        """Match queued planned keywords to active categories and craft titles via LocalAI."""
+        if not planned_keywords or not categories:
+            return []
+
+        restricted = [normalize_keyword_identity(v) for v in (site.restricted_keywords or [])]
+        eligible_phrases: list[str] = []
+        seen_ids: set[str] = set()
+        for raw_kw in planned_keywords:
+            phrase = " ".join(str(raw_kw or "").split()).strip()
+            ident = normalize_keyword_identity(phrase)
+            if (
+                not ident
+                or not (2 <= len(phrase) <= 60)
+                or ident in seen_ids
+                or ident in inventory.blocked_keywords
+                or stemmed_identity(ident) in inventory.blocked_stemmed
+                or banned.check_keyword(phrase)
+                or any(r and f" {r} " in f" {ident} " for r in restricted)
+            ):
+                continue
+            seen_ids.add(ident)
+            eligible_phrases.append(phrase)
+            if len(eligible_phrases) >= max(1, min(limit, 12)):
+                break
+
+        if not eligible_phrases:
+            return []
+
+        cat_by_id = {cat.id: cat for cat in categories}
+        fallback_cat = categories[0]
+        prepared_by_id: dict[str, LocalAiKeywordCandidate] = {}
+
+        cfg = self._resolve_localai_config()
+        if cfg is not None:
+            base_url, api_key, model_name, timeout = cfg
+            payload = {
+                "website_name": sanitize_untrusted_text(
+                    site.name or site.brand_name or site.domain
+                ),
+                "domain": site.domain,
+                "website_language": language,
+                "categories": [
+                    {
+                        "category_id": cat.id,
+                        "name": sanitize_untrusted_text(cat.name),
+                        "description": sanitize_untrusted_text(cat.description or "")[:200],
+                    }
+                    for cat in categories[:25]
+                ],
+                "planned_keywords": [sanitize_untrusted_text(kw) for kw in eligible_phrases],
+                "banned_words": list(banned.phrases)[:60],
+            }
+            system_instruction = (
+                "Prepare blog topic metadata for the provided planned_keywords using ONLY "
+                "the listed categories. Keep each primary_keyword verbatim from planned_keywords. "
+                "Assign the closest category_id from categories. "
+                "Title rules: seo_title MUST start with the complete primary_keyword and be <= 60 "
+                "characters; blog_title MUST contain the complete primary_keyword. "
+                "Never include banned_words. Write in website_language. "
+                'Return ONLY valid JSON: {"candidates": [{"category_id": <int>, '
+                '"primary_keyword": "...", "supporting_keywords": ["..."], "topic": "...", '
+                '"search_intent": "informational", "seo_title": "...", "blog_title": "...", '
+                '"relevance_reason": "...", "research_required": false, "reference_urls": []}]}.'
+            )
+            try:
+                result = LocalAiProvider().evaluate_blog_context(
+                    base_url=base_url,
+                    api_key=api_key,
+                    model_name=model_name,
+                    system_instruction=system_instruction,
+                    user_prompt=json.dumps(payload, ensure_ascii=False),
+                    temperature=0.2,
+                    max_output_tokens=2048,
+                    timeout_seconds=timeout,
+                )
+                parsed = _LocalAiResearchPayload.model_validate_json(result.raw_text)
+                for item in parsed.candidates:
+                    key = normalize_keyword_identity(item.primary_keyword)
+                    if key not in seen_ids or key in prepared_by_id:
+                        continue
+                    cat_id = item.category_id if item.category_id in cat_by_id else fallback_cat.id
+                    prepared_by_id[key] = item.model_copy(
+                        update={"category_id": cat_id, "reference_urls": []}
+                    )
+            except (AiError, ValidationError, ValueError) as exc:
+                logger.info(
+                    "LocalAI planned-keyword prep fallback for website #%s: %s", site.id, exc
+                )
+
+        # Preserve queue order; synthesize safe validated fallback if LocalAI skipped a phrase
+        ordered: list[LocalAiKeywordCandidate] = []
+        for idx, phrase in enumerate(eligible_phrases):
+            key = normalize_keyword_identity(phrase)
+            if key in prepared_by_id:
+                ordered.append(prepared_by_id[key])
+                continue
+            chosen_cat = categories[idx % len(categories)]
+            seo_fallback = f"{phrase}: Complete Guide"
+            if len(seo_fallback) > 60:
+                seo_fallback = f"{phrase} Guide" if len(f"{phrase} Guide") <= 60 else phrase
+            ordered.append(
+                LocalAiKeywordCandidate(
+                    category_id=chosen_cat.id,
+                    primary_keyword=phrase,
+                    supporting_keywords=[],
+                    topic=f"Informational guide about {phrase}",
+                    search_intent="informational",
+                    seo_title=seo_fallback,
+                    blog_title=f"{phrase}: What Players Should Know",
+                    relevance_reason=f"Queued planned keyword assigned to '{chosen_cat.name}'.",
+                    research_required=False,
+                    reference_urls=[],
+                )
+            )
+        return ordered
+
+    def generate_planned_keywords(
+        self,
+        website_id: int,
+        *,
+        count: int = 10,
+        user_id: int | None = None,
+        ip_address: str | None = None,
+        max_attempts_per_category: int = 2,
+    ) -> PlannedKeywordGenerationResult:
+        """Generate strictly unused planned keywords from active Blog Categories via LocalAI."""
+        site = self.db.get(Website, website_id)
+        if site is None:
+            raise NotFoundError(f"Website #{website_id} not found.")
+        target_count = max(1, min(int(count), 30))
+
+        categories = BlogCategoryService(self.db, self.settings).list_active_approved(website_id)
+        if not categories:
+            raise ValidationAppError(
+                "Add or approve at least one active Blog Category under "
+                "Websites > Settings & Brand Profile > Blog Generation first."
+            )
+        if self._resolve_localai_config() is None:
+            raise ValidationAppError(
+                "Configure and enable a LocalAI provider in AI Management before generating "
+                "planned keywords (Gemini is never used for keyword research)."
+            )
+
+        inventory = build_website_keyword_inventory(self.db, site)
+        for queued in list(getattr(site, "planned_keyword_bank", None) or []):
+            inventory.register_blocked(str(queued), f"Already in Planned Keywords ('{queued}')")
+
+        banned_phrases = SQLAlchemyBannedWordRepository(self.db).list_active_phrases()
+        banned = BannedWordMatcher(banned_phrases)
+        language = site.primary_language or "en"
+        restricted = list(site.restricted_keywords or [])
+
+        accepted: list[tuple[GeneratedPlannedKeywordItem, LocalAiKeywordCandidate]] = []
+        rejected_sample: list[dict[str, Any]] = []
+        rejected_count = 0
+        rejected_keywords: list[str] = []
+        usage_counts: dict[int, int] = {cat.id: 0 for cat in categories}
+        attempts_per_cat: dict[int, int] = {}
+        exhausted_ids: set[int] = set()
+        cached_pool: dict[int, list[LocalAiKeywordCandidate]] = {}
+
+        max_calls = min(
+            max(target_count * 2, len(categories) * max_attempts_per_category),
+            20,
+        )
+        calls_made = 0
+        max_iterations = max_calls + target_count * 3 + len(categories) * 2
+        iterations = 0
+        last_error: str | None = None
+
+        while len(accepted) < target_count and iterations < max_iterations:
+            iterations += 1
+            category = select_balanced_random_category(
+                categories, usage_counts=usage_counts, exhausted_ids=exhausted_ids,
+            )
+            if category is None:
+                break
+
+            picked: tuple[GeneratedPlannedKeywordItem, LocalAiKeywordCandidate] | None = None
+            pool = cached_pool.get(category.id, [])
+            while pool and picked is None:
+                raw = pool.pop(0)
+                decision = evaluate_candidate_deterministic(
+                    raw,
+                    category_name=category.name,
+                    inventory=inventory,
+                    banned=banned,
+                    restricted_keywords=restricted,
+                )
+                if decision.accepted and decision.borderline_pages:
+                    sem = self.verify_semantic_uniqueness(
+                        candidate=raw,
+                        borderline_pages=decision.borderline_pages,
+                        language=language,
+                    )
+                    if not sem.accepted:
+                        decision = sem
+                if decision.accepted:
+                    clean_kw = " ".join(raw.primary_keyword.split()).strip()
+                    picked = (
+                        GeneratedPlannedKeywordItem(
+                            keyword=clean_kw,
+                            category_id=category.id,
+                            category_name=category.name,
+                            topic=" ".join(raw.topic.split()).strip(),
+                            relevance_reason=(raw.relevance_reason or "").strip()[:300],
+                        ),
+                        raw,
+                    )
+                else:
+                    rejected_count += 1
+                    rejected_keywords.append(raw.primary_keyword)
+                    if len(rejected_sample) < 25:
+                        rejected_sample.append(
+                            {
+                                "category_name": category.name,
+                                "primary_keyword": raw.primary_keyword,
+                                "reason": decision.reason,
+                            }
+                        )
+
+            if picked is None:
+                cat_attempts = attempts_per_cat.get(category.id, 0)
+                if cat_attempts >= max_attempts_per_category or calls_made >= max_calls:
+                    exhausted_ids.add(category.id)
+                    continue
+                attempts_per_cat[category.id] = cat_attempts + 1
+                calls_made += 1
+                batch_size = max(5, min(10, target_count - len(accepted) + 4))
+                raw_list, err = self.research_for_category(
+                    site=site,
+                    category=category,
+                    inventory=inventory,
+                    banned=banned,
+                    language=language,
+                    count=batch_size,
+                    already_rejected_keywords=rejected_keywords,
+                )
+                if err:
+                    last_error = err
+                    if "LocalAI is not configured" in err:
+                        break
+                    if attempts_per_cat[category.id] >= max_attempts_per_category:
+                        exhausted_ids.add(category.id)
+                    continue
+
+                remaining: list[LocalAiKeywordCandidate] = []
+                for idx, raw in enumerate(raw_list):
+                    decision = evaluate_candidate_deterministic(
+                        raw,
+                        category_name=category.name,
+                        inventory=inventory,
+                        banned=banned,
+                        restricted_keywords=restricted,
+                    )
+                    if decision.accepted and decision.borderline_pages:
+                        sem = self.verify_semantic_uniqueness(
+                            candidate=raw,
+                            borderline_pages=decision.borderline_pages,
+                            language=language,
+                        )
+                        if not sem.accepted:
+                            decision = sem
+                    if decision.accepted:
+                        clean_kw = " ".join(raw.primary_keyword.split()).strip()
+                        picked = (
+                            GeneratedPlannedKeywordItem(
+                                keyword=clean_kw,
+                                category_id=category.id,
+                                category_name=category.name,
+                                topic=" ".join(raw.topic.split()).strip(),
+                                relevance_reason=(raw.relevance_reason or "").strip()[:300],
+                            ),
+                            raw,
+                        )
+                        remaining = raw_list[idx + 1:]
+                        break
+                    rejected_count += 1
+                    rejected_keywords.append(raw.primary_keyword)
+                    if len(rejected_sample) < 25:
+                        rejected_sample.append(
+                            {
+                                "category_name": category.name,
+                                "primary_keyword": raw.primary_keyword,
+                                "reason": decision.reason,
+                            }
+                        )
+                if remaining:
+                    cached_pool[category.id] = remaining
+                elif picked is None and attempts_per_cat[category.id] >= max_attempts_per_category:
+                    exhausted_ids.add(category.id)
+
+            if picked is not None:
+                item, _raw = picked
+                accepted.append(picked)
+                usage_counts[category.id] = usage_counts.get(category.id, 0) + 1
+                inventory.register_blocked(
+                    item.keyword, f"Generated earlier in this batch ('{item.keyword}')"
+                )
+
+        # Re-lock Website and verify against fresh DB inventory before persisting
+        self.db.commit()
+        locked_site = self.db.get(Website, website_id, with_for_update=True, populate_existing=True)
+        if locked_site is None:
+            raise NotFoundError(f"Website #{website_id} not found.")
+        locked_inv = build_website_keyword_inventory(self.db, locked_site)
+        existing_planned = [
+            " ".join(str(v).split()).strip()
+            for v in (getattr(locked_site, "planned_keyword_bank", None) or [])
+            if str(v).strip()
+        ]
+        for queued in existing_planned:
+            locked_inv.register_blocked(queued, f"Already in Planned Keywords ('{queued}')")
+
+        final_generated: list[GeneratedPlannedKeywordItem] = []
+        added_keywords: list[str] = []
+        for item, raw in accepted:
+            recheck = evaluate_candidate_deterministic(
+                raw,
+                category_name=item.category_name,
+                inventory=locked_inv,
+                banned=banned,
+                restricted_keywords=list(locked_site.restricted_keywords or []),
+            )
+            if not recheck.accepted:
+                rejected_count += 1
+                continue
+            final_generated.append(item)
+            added_keywords.append(item.keyword)
+            locked_inv.register_blocked(item.keyword, f"Queued planned keyword ('{item.keyword}')")
+
+        updated_planned = [*existing_planned, *added_keywords]
+        if added_keywords:
+            locked_site.planned_keyword_bank = updated_planned
+            SQLAlchemyActivityLogRepository(self.db).create(
+                user_id=user_id,
+                actor_type="admin" if user_id else "system",
+                category="websites",
+                action="website.planned_keywords_generated",
+                level="info",
+                message=(
+                    f"Generated {len(added_keywords)} unused planned keyword(s) for "
+                    f"{locked_site.name} via LocalAI."
+                ),
+                metadata={
+                    "website_id": locked_site.id,
+                    "added_count": len(added_keywords),
+                    "rejected_count": rejected_count,
+                    "categories": sorted({g.category_name for g in final_generated}),
+                },
+                ip_address=ip_address,
+            )
+            self.db.commit()
+        else:
+            self.db.rollback()
+
+        categories_used = sorted({g.category_name for g in final_generated})
+        if added_keywords:
+            msg = (
+                f"Generated {len(added_keywords)} unused planned keyword(s) across "
+                f"{len(categories_used)} active categor"
+                f"{'y' if len(categories_used) == 1 else 'ies'} via LocalAI."
+            )
+            if len(added_keywords) < target_count:
+                msg += f" ({target_count - len(added_keywords)} short after filtering duplicates.)"
+        else:
+            msg = last_error or (
+                "LocalAI did not produce any new unused keywords after filtering existing pages "
+                "and keyword records."
+            )
+
+        return PlannedKeywordGenerationResult(
+            planned_keywords=updated_planned,
+            added=added_keywords,
+            generated=final_generated,
+            rejected_count=rejected_count,
+            rejected_sample=rejected_sample,
+            categories_used=categories_used,
+            current_keyword_count=len(locked_inv.blocked_keywords),
+            inventory_warning=locked_inv.inventory_warning,
+            message=msg,
         )

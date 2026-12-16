@@ -88,6 +88,7 @@ from app.services.ai.response_validator import (
 from app.services.ai.token_tracker import estimate_tokens_from_text, resolve_usage_fields
 from app.services.editorial.blog_generation import BlogGenerationWorkflow
 from app.services.editorial.blog_links import anchor_identity
+from app.services.match_eligibility import MATCH_REVIEW_MESSAGE
 from app.services.monitoring.health_service import HealthService
 from app.services.monitoring.resource_slots import resource_slot
 from app.services.settings_service import SettingsService
@@ -1036,7 +1037,7 @@ class AiGenerationService:
             if article is None:
                 raise NotFoundError(f"Editorial article #{article_id} not found.")
             if is_website_blog_topic(topic) and article.status not in {
-                "draft", "pending_review", "needs_review",
+                "draft", "pending_review", "needs_review", "awaiting_source_update",
             }:
                 raise ConflictError("Reopen the approved website blog before regenerating.")
             latest_job = self.ai_repo.get_latest_article_job(
@@ -1055,15 +1056,20 @@ class AiGenerationService:
             ):
                 self.ai_repo.rollback()
                 return self._to_job_response(latest_job)
+        retry_source = (
+            blog_planner and trigger_type == "manual"
+            and article.status == topic.status == "awaiting_source_update"
+            and not self._article_has_body(article)
+        )
         if force_regenerate:
             if article.status not in {"draft", "pending_review", "needs_review", "approved"}:
                 raise ConflictError("Published or archived articles cannot be regenerated.")
         else:
-            if not fix_with_ai and article.status != "draft":
+            if not fix_with_ai and not retry_source and article.status != "draft":
                 raise ConflictError("Only an unapproved draft article can be generated.")
             if not fix_with_ai and self._article_has_body(article):
                 raise ConflictError("This article already has content. Open the existing draft.")
-        if topic.status != "approved" and not (
+        if topic.status != "approved" and not retry_source and not (
             (fix_with_ai or (force_regenerate and blog_planner))
             and topic.status == "needs_review"
         ):
@@ -1083,7 +1089,7 @@ class AiGenerationService:
             idempotency_key = f"article:{article.id}:regen:{previous_id}:{uuid.uuid4().hex[:12]}"
         elif blog_planner:
             idempotency_key = BlogGenerationWorkflow.idempotency_key(
-                article, topic, ending_section, latest_job if fix_with_ai else None,
+                article, topic, ending_section, latest_job if fix_with_ai or retry_source else None,
             )
         elif fix_with_ai:
             previous_id = latest_job.id if latest_job else 0
@@ -1523,16 +1529,24 @@ class AiGenerationService:
         if primary_conflicts:
             return self._flag_editorial_keyword(claimed, article, primary_conflicts)
 
+        match_backed = bool((topic.brief_json or {}).get("match_content_hash"))
         destination_context = None
         if getattr(topic, "medium_id", None):
             destination_context = self.editorial_repo.destination_instructions(topic)
             if destination_context is None or not self.editorial_repo.topic_reference_is_current(
                 topic
             ):
+                if match_backed:
+                    self.editorial_repo.save_article(
+                        article, {"status": "needs_review"}, user_id=None, commit=False,
+                        change_note=MATCH_REVIEW_MESSAGE,
+                    )
                 failed = self.ai_repo.update_job(claimed.id, {
                     "status": "failed",
                     "error_code": "EDITORIAL_SOURCE_CHANGED",
-                    "error_message": "Review the destination and source before generation.",
+                    "error_message": MATCH_REVIEW_MESSAGE if match_backed else (
+                        "Review the destination and source before generation."
+                    ),
                     "completed_at": utc_now_naive(),
                 })
                 assert failed is not None
@@ -2105,8 +2119,11 @@ class AiGenerationService:
             preserve_draft = bool(
                 violations and (fixing or regenerating) and self._article_has_body(current)
             )
-            if violations:
-                if preserve_draft:
+            match_changed = match_backed and not self.editorial_repo.topic_reference_is_current(
+                topic
+            )
+            if violations or match_changed:
+                if preserve_draft or (match_changed and self._article_has_body(current)):
                     article_updates = {}
                 article_updates["status"] = "needs_review"
             elif payload_meta.get("auto_approve") or payload_meta.get("auto_publish_profile_id"):
@@ -2121,6 +2138,8 @@ class AiGenerationService:
                 ) if preserve_draft else violations
             )
             review_messages = banned_word_messages(violations)
+            if match_changed:
+                review_messages.insert(0, MATCH_REVIEW_MESSAGE)
             engine_label = (
                 "LocalAI" if getattr(provider, "provider_type", "gemini") == "localai" else "Gemini"
             )
@@ -2184,12 +2203,14 @@ class AiGenerationService:
             finished = self.ai_repo.update_job(
                 claimed.id,
                 {
-                    "status": "failed" if violations else "completed",
+                    "status": "failed" if review_messages else "completed",
                     "completed_at": utc_now_naive(),
-                    "error_code": "ARTICLE_BANNED_WORDS" if violations else None,
-                    "error_message": review_messages[0][:500] if violations else None,
+                    "error_code": "MATCH_REVIEW_REQUIRED" if match_changed else (
+                        "ARTICLE_BANNED_WORDS" if violations else None
+                    ),
+                    "error_message": review_messages[0][:500] if review_messages else None,
                     "result_summary_json": {
-                        "stage": "needs_review" if violations else "completed",
+                        "stage": "needs_review" if review_messages else "completed",
                         "progress": 100,
                         "article_id": article.id,
                         "word_count": word_count,
@@ -2201,7 +2222,7 @@ class AiGenerationService:
             )
             assert finished is not None
             if (
-                not violations and not fixing and not regenerating and not used_fallback
+                not review_messages and not fixing and not regenerating and not used_fallback
                 and cached_entry is None
                 and provider.response_caching_enabled
                 and result is not None
@@ -2225,7 +2246,7 @@ class AiGenerationService:
                     output_tokens=result.measured_output_tokens,
                     schema_version="article-v1",
                 )
-            if not violations and payload_meta.get("auto_publish_profile_id"):
+            if not review_messages and payload_meta.get("auto_publish_profile_id"):
                 self._queue_auto_publish_for_generated_article(
                     claimed=claimed,
                     article=current,

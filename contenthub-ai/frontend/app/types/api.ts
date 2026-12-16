@@ -393,6 +393,26 @@ export interface PlannedKeywordsMutationResponse {
   current_keyword_count: number
 }
 
+export interface GeneratedPlannedKeywordDetail {
+  keyword: string
+  category_id: number
+  category_name: string
+  topic: string
+  relevance_reason: string
+}
+
+export interface PlannedKeywordsGenerateResponse {
+  planned_keywords: string[]
+  added: string[]
+  generated: GeneratedPlannedKeywordDetail[]
+  rejected_count: number
+  rejected_sample: Array<Record<string, unknown>>
+  categories_used: string[]
+  current_keyword_count: number
+  inventory_warning: string | null
+  message: string
+}
+
 export interface KeywordUsageMatch {
   source: 'keyword_bank' | 'website_content' | 'editorial_article' | 'editorial_topic' | 'blog_slot'
   label: string

@@ -33,6 +33,7 @@ from app.services.ai.exceptions import AiError
 from app.services.ai.localai import LocalAiProvider
 from app.services.content_source import SUPPORTED_TYPES, ContentSourceService
 from app.services.content_source_extract import MANILA
+from app.services.match_eligibility import eligible_match, fresh_match_record, match_reference
 
 MAX_REFERENCES = 5
 MAX_CANDIDATES = 12
@@ -103,6 +104,8 @@ class BlogResearchResult:
     references: list[dict[str, Any]] = field(default_factory=list)
     missing_information: list[str] = field(default_factory=list)
     issues: list[str] = field(default_factory=list)
+    awaiting_source_update: bool = False
+    generation_instructions: str | None = None
 
 
 @dataclass(frozen=True)
@@ -314,6 +317,8 @@ class BlogResearchService:
         article_type: str,
         article_sources: list[EditorialArticleSource],
         localai_provider: Any | None,
+        publication_at: datetime | None = None,
+        article_id: int | None = None,
     ) -> BlogResearchResult:
         now = utc_now()
         required, sports = research_requirements(title, primary_keyword, article_type, now)
@@ -350,6 +355,7 @@ class BlogResearchService:
                 source.id
                 for source in configured
                 if source.source_url and source.source_type in SUPPORTED_TYPES
+                and not source.record_fetch_instructions and source.source_type != "sports_schedule"
             }
             if sources_to_refresh:
                 self.sources.refresh_for_website(website_id, source_ids=sources_to_refresh)
@@ -379,13 +385,21 @@ class BlogResearchService:
             references.extend(self._website_references(website_id, all_terms))
             if sports:
                 fixture, message = self._fixture_reference(
-                    configured, title, subject, now, recent_after
+                    configured, title, subject, now, publication_at,
+                    self.sources.repo.reserved_blog_matches(website_id, article_id)
+                    if article_id else set(),
                 )
                 if fixture:
+                    result.generation_instructions = next((
+                        source.instructions for source in configured
+                        if source.id == fixture.facts["source_id"]
+                    ), None)
                     subject_terms |= _terms(f"{fixture.facts['team_a']} {fixture.facts['team_b']}")
                 if message:
                     result.missing_information.append(message)
                     result.issues.append(message)
+                    result.awaiting_source_update = True
+                    return result
 
         candidates = self._shortlist(
             references,
@@ -467,7 +481,9 @@ class BlogResearchService:
     ) -> list[ContentSource]:
         leagues = _named_leagues(subject)
         sources = []
-        for source in self.sources.repo.list_sources(website_id, active_only=True):
+        for source in self.sources.repo.list_sources(
+            website_id, active_only=True, unrestricted_medium=True
+        ):
             modes = set(source.usage_modes or [])
             if source.source_type == "sports_schedule":
                 source_leagues = _named_leagues(f"{source.name} {source.source_url or ''}")
@@ -515,17 +531,23 @@ class BlogResearchService:
         title: str,
         subject: str,
         now: datetime,
-        recent_after: datetime,
+        publication_at: datetime | None,
+        reserved: set[int],
     ) -> tuple[_Reference | None, str | None]:
+        if publication_at is None:
+            return None, "Set a publication date to select a confirmed upcoming match."
         terms = _terms(subject)
         leagues = _named_leagues(subject)
+        league_only = bool(leagues) and not (
+            terms - leagues - {"basketball", "upcoming", "sports", "schedule", "games"}
+        )
         fixtures: dict[tuple[str, frozenset[str], datetime], _Reference] = {}
         incomplete = False
         for source in sources:
             if source.source_type != "sports_schedule":
                 continue
-            for match in self.sources.repo.list_matches(source.id, 200):
-                if not _teams_match(terms, match) or (
+            for match in self.sources.repo.upcoming_matches(source.id, publication_at, now):
+                if (not league_only and not _teams_match(terms, match)) or (
                     leagues and not leagues & _named_leagues(match.league)
                 ):
                     continue
@@ -534,27 +556,26 @@ class BlogResearchService:
                     incomplete = True
                     continue
                 if (
-                    starts_at <= now
-                    or match.status not in {"scheduled", "upcoming"}
-                    or not _date_matches(match, starts_at, title, now)
+                    not eligible_match(match, publication_at, now=now)
+                    or not _date_matches(match, starts_at, title, ensure_utc(publication_at))
                 ):
                     continue
                 original = self.sources.repo.item(source.id, match.identity_hash)
-                if original is None:
+                if original is None or original.id in reserved:
                     continue
                 retrieved = ensure_utc(original.retrieved_at)
-                last_check = ensure_utc(source.last_checked_at)
+                last_check = ensure_utc(source.last_success_at)
                 if (
                     original.retrieval_method != "manual"
                     and retrieved
                     and last_check
-                    and source.retrieval_status in {"ok", "partial"}
                     and retrieved < last_check
                 ):
                     continue
-                if not retrieved or retrieved < recent_after:
+                if not fresh_match_record(retrieved, now=now):
                     continue
                 facts = {
+                    **match_reference(original),
                     "team_a": _plain(match.team_a, 200),
                     "team_b": _plain(match.team_b, 200),
                     "league": _plain(match.league, 100),
@@ -583,14 +604,8 @@ class BlogResearchService:
                     existing = fixtures.get(key)
                     if existing is None or (not existing.facts["venue"] and facts["venue"]):
                         fixtures[key] = reference
-        if len(fixtures) == 1:
-            return next(iter(fixtures.values())), None
-        if len(fixtures) > 1:
-            return (
-                None,
-                "Multiple confirmed fixtures match this topic. "
-                "Include the match date in the title.",
-            )
+        if fixtures:
+            return min(fixtures.values(), key=lambda row: row.facts["starts_at_utc"]), None
         if incomplete:
             return (
                 None,
@@ -599,7 +614,7 @@ class BlogResearchService:
             )
         return None, (
             "No current schedule source confirms both participating teams, league, and an upcoming "
-            "match date and time for this topic. Verify the fixture in Content Sources."
+            "match on a later Manila date. Refresh the schedule in Content Sources."
         )
 
     @staticmethod

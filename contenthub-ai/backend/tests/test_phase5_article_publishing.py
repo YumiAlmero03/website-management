@@ -193,6 +193,40 @@ def _verified_profile(service: ArticlePublishingService, repo: _EditorialRepo):
     service.update_profile(7, repo.profile.id, {"enabled": True})
 
 
+def test_sports_schedule_stays_local_and_rechecks_before_publish() -> None:
+    repo = _EditorialRepo(platform="wordpress_com", credentials={})
+    service = _service(repo, httpx.MockTransport(lambda _: pytest.fail("Remote post attempted")))
+    repo.profile.enabled = True
+    repo.profile.connection_status = "connected"
+    repo.article.topic = repo.topic
+    repo.topic.article_type = "match_preview"
+    when = datetime.now(UTC) + timedelta(days=1)
+    facts = {
+        "source_id": 2, "source_item_id": 17, "content_hash": "first", "status": "scheduled",
+        "starts_at_utc": (when + timedelta(days=1)).isoformat(),
+    }
+    repo.article.blog_generation_json = {
+        "references": [{"source_kind": "sports_schedule", "facts": facts}]
+    }
+    repo.match_reference_is_current = lambda *_: True
+    with pytest.raises(ConflictError, match="Manila"):
+        service.enqueue_publication(
+            7, 3, 12, requested_status="schedule", available_at=when + timedelta(days=1),
+        )
+    assert repo.article.status == "needs_review"
+    repo.article.status = "approved"
+    queued = service.enqueue_publication(7, 3, 12, requested_status="schedule", available_at=when)
+    assert repo.jobs[queued.job.id].available_at == when.replace(tzinfo=None, microsecond=0)
+    assert queued.job.requested_status == "publish"
+    assert repo.records[0].publication_type == "scheduled"
+    repo.match_reference_is_current = lambda *_: False
+    blocked = service.execute_job(queued.job.id)
+    assert blocked.status == "failed"
+    assert blocked.result_json["code"] == "MATCH_REVIEW_REQUIRED"
+    assert repo.article.status == "needs_review"
+    assert repo.records[0].status == "failed"
+
+
 def test_wordpress_connection_and_publication_use_mocked_rest_responses() -> None:
     observed: list[httpx.Request] = []
 

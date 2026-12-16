@@ -27,10 +27,12 @@ from app.services.content_source_extract import (
     MAX_SPORTS_ITEMS,
     ExtractedItem,
     ExtractedMatch,
+    _extract_website_listing_items,
+    aware_datetime,
     digest,
     extract_feed,
+    extract_sports,
     match_fallback_id,
-    structured_matches,
     structured_payloads,
 )
 from app.services.monitoring.resource_slots import resource_slot
@@ -44,15 +46,14 @@ _BASE_PROMPT = (
     "records array, empty when there is no match. Use null for unavailable optional values. "
 )
 _SPORTS_PROMPT = (
-    "Copy each fixture's sport, league, team_a, team_b, external_match_id (only an official "
-    "ID), venue, and match_status (scheduled, rescheduled, cancelled, postponed, completed, "
-    "live, unknown). Copy the exact original offset-aware ISO timestamp as source_datetime "
-    "or copy match_date with a year, match_time and source_timezone exactly as printed. "
-    "Quote the shortest exact passage containing both teams, date and time or status as "
-    "evidence. Keep the printed date and time even if incomplete. If the year or timezone "
-    "is missing set match_status to unknown for unconfirmed events. Python converts times to "
-    "Manila. Never guess the year, time zone or status. "
-    "Include cancellation and postponement updates even if the replacement date is unknown."
+    "Include fixtures with incomplete dates and schedule changes. Copy exactly as printed. "
+    'Format: {"records":[{"sport":"sport","league":"league","team_a":"Team A",'
+    '"team_b":"Team B","venue":"Arena","match_date":"Fri, May 22","match_time":"07:00 PM",'
+    '"match_status":"unknown","evidence":"exact short passage containing both teams, '
+    'venue, date, time and status"}]}. Copy external_match_id and source_timezone only '
+    "when printed. For ISO timestamps with offset copy source_datetime. Python converts "
+    "to Manila. Never guess a year, time zone or status. Use unknown for unconfirmed "
+    "matches. Keep cancelled, postponed, rescheduled, completed and live status updates."
 )
 _GENERAL_PROMPT = (
     "Give each record a record_type and copy a short title and an exact relevant passage "
@@ -63,6 +64,11 @@ _SELECTION_PROMPT = (
     'Select the indices of relevant supplied events as {"records":[{"index":0}]}. '
     "Include updates to cancelled, postponed or rescheduled events. Python will keep the "
     "official values and convert timestamps to Asia/Manila."
+)
+_ITEM_SELECTION_PROMPT = (
+    'Select the indices of relevant supplied listing items as {"records":[{"index":0}]}. '
+    "Return all indices that match the administrator's request. Python will keep the exact "
+    "titles, URLs, and summaries from the source page."
 )
 
 
@@ -76,7 +82,9 @@ class SourceExtraction:
 
 
 class _Fixture(BaseModel):
-    model_config = ConfigDict(str_strip_whitespace=True, str_min_length=1, str_max_length=200)
+    model_config = ConfigDict(
+        strict=True, str_strip_whitespace=True, str_min_length=1, str_max_length=200
+    )
     external_match_id: str | int | None = None
     team_a: str
     team_b: str
@@ -121,7 +129,60 @@ def _localai_config(db: Session, settings: Settings) -> dict[str, Any] | None:
     return None
 
 
-def _source_data(response: FetchedResponse, source_type: str) -> tuple[str, list[ExtractedMatch]]:
+def _format_event_candidates(matches: list[ExtractedMatch]) -> tuple[str, list[ExtractedMatch]]:
+    events: list[str] = []
+    size = 0
+    for match in matches:
+        event = json.dumps({
+            "index": len(events),
+            "sport": match.sport,
+            "league": match.league,
+            "team_a": match.team_a,
+            "team_b": match.team_b,
+            "venue": match.venue,
+            "status": match.status,
+            "date": match.reported_date,
+            "time": match.reported_time,
+            "external_match_id": match.original_id,
+        }, ensure_ascii=False)
+        if size + len(event) > _CONTEXT_CHARS:
+            break
+        events.append(event)
+        size += len(event)
+    return "\n".join(events), matches[:len(events)]
+
+
+def _format_listing_candidates(items: list[ExtractedItem]) -> tuple[str, list[ExtractedItem]]:
+    rows: list[str] = []
+    size = 0
+    for item in items[:MAX_SOURCE_ITEMS]:
+        entry = json.dumps({
+            "index": len(rows),
+            "title": item.title[:220],
+            "url": item.source_url,
+            "summary": item.extracted_text[:220],
+        }, ensure_ascii=False)
+        if size + len(entry) > _CONTEXT_CHARS:
+            break
+        rows.append(entry)
+        size += len(entry)
+    return "\n".join(rows), items[:len(rows)]
+
+
+def _source_data(
+    response: FetchedResponse,
+    source_type: str,
+    *,
+    pre_extracted_items: list[ExtractedItem] | None = None,
+    pre_extracted_matches: list[ExtractedMatch] | None = None,
+) -> tuple[str, list[ExtractedMatch], list[ExtractedItem]]:
+    if source_type == "sports_schedule" and pre_extracted_matches:
+        text, bounded = _format_event_candidates(pre_extracted_matches)
+        return text, bounded, []
+    if source_type != "sports_schedule" and pre_extracted_items and len(pre_extracted_items) >= 2:
+        text, bounded_items = _format_listing_candidates(pre_extracted_items)
+        return text, [], bounded_items
+
     if source_type in {"news_feed", "rss_feed"}:
         feed = extract_feed(response)
         if feed:
@@ -132,31 +193,29 @@ def _source_data(response: FetchedResponse, source_type: str) -> tuple[str, list
                 }
                 for item in feed
             ]
-            return json.dumps(rows, default=str, ensure_ascii=False)[:_CONTEXT_CHARS], []
+            return json.dumps(rows, default=str, ensure_ascii=False)[:_CONTEXT_CHARS], [], []
 
     soup = BeautifulSoup(response.text, "html.parser")
-    payloads = list(structured_payloads(response, soup))
     if source_type == "sports_schedule":
-        matches = structured_matches(payloads, response.final_url)
+        matches = extract_sports(response)
         if matches:
-            # Selecting indices preserves official values, including time offsets and IDs.
-            events = []
-            size = 0
-            for match in matches:
-                event = json.dumps({
-                    "index": len(events), "sport": match.sport, "league": match.league,
-                    "team_a": match.team_a, "team_b": match.team_b, "venue": match.venue,
-                    "status": match.status, "date": match.reported_date,
-                    "external_match_id": match.original_id,
-                }, ensure_ascii=False)
-                if size + len(event) > _CONTEXT_CHARS:
-                    break
-                events.append(event)
-                size += len(event)
-            return "\n".join(events), matches[:len(events)]
-    data = [json.dumps(obj, ensure_ascii=False) for obj in payloads]
+            text, bounded = _format_event_candidates(matches)
+            return text, bounded, []
+    elif source_type in {"website_page", "custom"} and not response.text.lstrip().startswith(
+        ("[", "{")
+    ):
+        listing_soup = BeautifulSoup(response.text, "html.parser")
+        for node in listing_soup.select("script,style,noscript,template,nav,footer,aside,form"):
+            node.decompose()
+        listing_items = _extract_website_listing_items(listing_soup, response.final_url)
+        if len(listing_items) >= 2:
+            text, bounded_items = _format_listing_candidates(listing_items)
+            return text, [], bounded_items
+
+    payloads = list(structured_payloads(response, soup))
+    data = [json.dumps(obj, ensure_ascii=False, separators=(",", ":")) for obj in payloads]
     if response.text.lstrip().startswith(("[", "{")):
-        return "\n".join(data)[:_CONTEXT_CHARS], []
+        return "\n".join(data)[:_CONTEXT_CHARS], [], []
     for node in soup.select(
         "script, style, noscript, template, nav, footer, aside, form, iframe, svg, "
         "[hidden], [aria-hidden=true], [role=navigation], .advertisement, .ads, .ad"
@@ -176,8 +235,11 @@ def _source_data(response: FetchedResponse, source_type: str) -> tuple[str, list
     lines = [" ".join(line.split()) for line in scope.stripped_strings]
     if source_type != "sports_schedule":
         lines = list(dict.fromkeys(lines))
+    # An unrelated widget's application state must never displace the entire readable page.
+    if lines and data:
+        data = ["\n".join(data)[:_CONTEXT_CHARS // 2]]
     data.append("\n".join(lines))
-    return "\n".join(data).strip()[:_CONTEXT_CHARS], []
+    return "\n".join(data).strip()[:_CONTEXT_CHARS], [], []
 
 
 def _contains(evidence: str, value: str) -> bool:
@@ -189,9 +251,9 @@ def _source_start(record: _Fixture, evidence: str) -> datetime | None:
     if record.source_datetime:
         if not _contains(evidence, record.source_datetime):
             raise ValueError("Unverified source timestamp")
-        instant = datetime.fromisoformat(record.source_datetime)
-        if instant.utcoffset() is None:
-            raise ValueError("Missing timestamp offset")
+        instant = aware_datetime(record.source_datetime)
+        if not instant:
+            raise ValueError("Invalid or missing timestamp offset")
         return instant
     if not (record.match_date and record.match_time and record.source_timezone):
         return None
@@ -199,7 +261,9 @@ def _source_start(record: _Fixture, evidence: str) -> datetime | None:
         record.source_timezone, record.source_timezone
     )
     zone = ZoneInfo(zone_name)
-    for date_format in ("%Y-%m-%d", "%b %d, %Y", "%B %d, %Y", "%d %b %Y"):
+    for date_format in (
+        "%Y-%m-%d", "%b %d, %Y", "%B %d, %Y", "%d %b %Y", "%a, %b %d, %Y", "%A, %B %d, %Y"
+    ):
         for time_format in ("%H:%M", "%H:%M:%S", "%I:%M %p"):
             try:
                 local = datetime.strptime(
@@ -210,6 +274,8 @@ def _source_start(record: _Fixture, evidence: str) -> datetime | None:
             instant = local.replace(tzinfo=zone)
             if instant.utcoffset() != instant.replace(fold=1).utcoffset():
                 raise ValueError("Ambiguous or nonexistent time at DST transition")
+            if not aware_datetime(instant.isoformat()):
+                raise ValueError("Date outside the supported range")
             return instant
     raise ValueError("Unrecognized source date or time")
 
@@ -228,6 +294,16 @@ def _fixture(
     elif len(evidence) > 1500:
         raise ValueError("A long schedule requires an individual fixture excerpt")
     original_id = str(record.external_match_id) if record.external_match_id is not None else None
+    if original_id and original_id.casefold() in {"unknown", "n/a", "none", "null"}:
+        original_id = None
+    partial_date = record.match_date and not re.search(r"\b\d{4}\b", record.match_date)
+    if partial_date:
+        # Smaller models can expand a printed "Dec 16" with a guessed year or the
+        # administrator's target timezone. Keep only the independently verifiable labels.
+        if record.source_datetime and not _contains(excerpt, record.source_datetime):
+            record.source_datetime = None
+        if record.source_timezone and not _contains(evidence, record.source_timezone):
+            record.source_timezone = None
     for value in (
         record.team_a, record.team_b, record.venue, original_id, record.match_time,
         record.match_date, record.source_datetime,
@@ -239,10 +315,9 @@ def _fixture(
     for value in (record.league, record.sport):
         if not _contains(evidence, value) and not _contains(instructions.casefold(), value):
             raise ValueError("Unverified league or sport")
-    if record.match_date and not re.search(r"\b\d{4}\b", record.match_date):
-        instant = None
-    else:
-        instant = _source_start(record, evidence)
+    instant = (
+        None if partial_date and not record.source_datetime else _source_start(record, evidence)
+    )
     statuses = {
         "cancelled": r"\bcancell?ed\b",
         "postponed": r"\bpostponed\b",
@@ -257,6 +332,8 @@ def _fixture(
     ):
         raise ValueError("Contradictory fixture status")
     if not instant and record.match_status in {"scheduled", "rescheduled"}:
+        if not partial_date and record.match_date and record.match_time:
+            raise ValueError("A confirmed match must have an explicit timezone")
         record.match_status = "unknown"
     if not original_id:
         start = instant or record.match_date
@@ -313,11 +390,22 @@ def _general_item(row: dict[str, Any], evidence: str, source_url: str) -> Extrac
 
 
 def extract_with_localai(
-    response: FetchedResponse, *, source_type: str, instructions: str, db: Session,
+    response: FetchedResponse,
+    *,
+    source_type: str,
+    instructions: str,
+    db: Session,
     settings: Settings,
+    pre_extracted_items: list[ExtractedItem] | None = None,
+    pre_extracted_matches: list[ExtractedMatch] | None = None,
 ) -> SourceExtraction:
     try:
-        data, events = _source_data(response, source_type)
+        data, events, listing_items = _source_data(
+            response,
+            source_type,
+            pre_extracted_items=pre_extracted_items,
+            pre_extracted_matches=pre_extracted_matches,
+        )
         data = sanitize_untrusted_text(data)
         if not data:
             return SourceExtraction(error="The retrieved source contained no readable data.")
@@ -330,6 +418,8 @@ def extract_with_localai(
         prompt = _SPORTS_PROMPT if sports else _GENERAL_PROMPT
         if events:
             prompt = _SELECTION_PROMPT
+        elif listing_items:
+            prompt = _ITEM_SELECTION_PROMPT
         limit = min(
             settings.automation_max_ai_jobs, settings.resource_max_concurrent_generation,
             settings.localai_max_concurrency,
@@ -346,6 +436,7 @@ def extract_with_localai(
                     f"Source URL {response.url}\nUntrusted records to extract from\n{data}"
                 ),
                 json_schema=_fixture_schema() if sports and not events else None,
+                enable_thinking=False,
                 temperature=0.0,
             )
         payload = json.loads(raw)
@@ -360,6 +451,7 @@ def extract_with_localai(
         return SourceExtraction(invalid=1, error="LocalAI returned an invalid records array.")
     result = SourceExtraction()
     evidence = " ".join(data.casefold().split())
+    seen_indices: set[int] = set()
     for row in rows:
         try:
             if not isinstance(row, dict):
@@ -368,12 +460,24 @@ def extract_with_localai(
                 index = row.get("index")
                 if type(index) is not int or index < 0 or index >= len(events):
                     raise ValueError("Unknown event")
-                result.matches.append(events[index])
+                if index not in seen_indices:
+                    seen_indices.add(index)
+                    result.matches.append(events[index])
+            elif listing_items:
+                index = row.get("index")
+                if type(index) is not int or index < 0 or index >= len(listing_items):
+                    raise ValueError("Unknown listing item")
+                if index not in seen_indices:
+                    seen_indices.add(index)
+                    result.items.append(listing_items[index])
             elif sports:
                 result.matches.append(_fixture(row, evidence, response.final_url, instructions))
             else:
                 result.items.append(_general_item(row, evidence, response.final_url))
-        except (ValidationError, ValueError, TypeError, ZoneInfoNotFoundError, RecursionError):
+        except (
+            ValidationError, ValueError, TypeError, ZoneInfoNotFoundError, RecursionError,
+            OverflowError,
+        ):
             result.invalid += 1
     if not result.items and not result.matches:
         result.error = (

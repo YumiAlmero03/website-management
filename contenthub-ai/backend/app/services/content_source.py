@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import re
 from collections import Counter
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from typing import Any
+from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 
+from bs4 import BeautifulSoup
 from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -39,6 +43,7 @@ from app.services.content_source_extract import (
     extract_feed,
     extract_sports,
     extract_website,
+    listing_pagination_urls,
 )
 from app.services.monitoring.health_service import HealthService
 from app.services.scanner.browser import PlaywrightFallbackAdapter
@@ -59,6 +64,14 @@ NO_ADAPTER = f"No authorized automatic adapter is configured. {MANUAL_FALLBACK}"
 REDIRECT_CODES = {301, 302, 303, 307, 308}
 MAX_SOURCES_PER_RUN = 10
 FETCH_LEASE = timedelta(minutes=10)
+NBA_EASTERN = ZoneInfo("America/New_York")
+
+
+def _is_nba_schedule_url(url: str) -> bool:
+    parsed = urlsplit(url)
+    host = (parsed.hostname or "").lower()
+    path = parsed.path.rstrip("/").lower()
+    return host in {"nba.com", "www.nba.com"} and path in {"/schedule", "/games"}
 
 
 def _supported(source: ContentSource) -> bool:
@@ -70,12 +83,34 @@ def _supported(source: ContentSource) -> bool:
 
 
 def _generated_id(value: str) -> bool:
-    return value.startswith(("event:", "pba:", "http://", "https://"))
+    return value.startswith(("event:", "pba:"))
+
+
+def _schedule_needs_render(html: str) -> bool:
+    if "<script" not in html.casefold():
+        return False
+    if re.search(r'SportsEvent|"(?:startDate|gameDateTimeUTC|match_datetime_utc)"', html, re.I):
+        return False
+    page = BeautifulSoup(html, "html.parser")
+    if page.select_one("time[datetime]"):
+        return False
+    for node in page.select("nav, footer, header, aside, script, style"):
+        node.decompose()
+    return not re.search(
+        r"\b(?:[0-2]?\d:[0-5]\d|20\d\d[-/]\d{1,2}[-/]\d{1,2})\b",
+        page.get_text(" ", strip=True),
+    )
 
 
 def _pair(match: ExtractedMatch | SportsScheduleItem) -> tuple[str, tuple[str, ...]]:
     names = (" ".join(name.casefold().split()) for name in (match.team_a, match.team_b))
     return match.league.casefold().strip(), tuple(sorted(names))
+
+
+def _reported_day(row: ExtractedMatch | SportsScheduleItem) -> str:
+    # Compare partial labels without ever inferring a year, timezone or kickoff.
+    label = " ".join((row.reported_date or "").casefold().split())
+    return re.sub(r"^(?:mon|tue|wed|thu|fri|sat|sun)\w*,?\s+", "", label)
 
 
 def _match_record(
@@ -285,7 +320,9 @@ class ContentSourceService:
                 "starts_at": starts,
                 "starts_at_manila": starts.astimezone(MANILA) if starts else None,
                 "updated_at": ensure_utc(row.updated_at),
-                "structured_data": _match_record(row, item.retrieved_at if item else row.updated_at),
+                "structured_data": _match_record(
+                    row, item.retrieved_at if item else row.updated_at
+                ),
             }
         )
 
@@ -302,6 +339,11 @@ class ContentSourceService:
         identity = digest(item.original_id or item.source_url)
         values = asdict(item)
         values["published_at"] = _naive_utc(item.published_at)
+        if item.structured_data is not None:
+            values["structured_data"] = {
+                **item.structured_data, "source_url": item.source_url,
+                "retrieved_at": ensure_utc(now).isoformat(),
+            }
         stable = dict(values)
         structured = stable.pop("structured_data", None)
         if structured:
@@ -315,7 +357,7 @@ class ContentSourceService:
             return row, False
         if row and row.content_hash == content_hash:
             row.retrieved_at = now
-            row.structured_data = item.structured_data
+            row.structured_data = values["structured_data"]
             if counts is not None:
                 counts["skipped"] += 1
             return row, False
@@ -538,6 +580,8 @@ class ContentSourceService:
         fetcher: SafeHttpFetcher,
         robots: RobotsPolicyChecker,
         requests: Counter[str],
+        *,
+        schedule: bool = False,
     ) -> FetchedResponse:
         target = url
         for hop in range(self.settings.scanner_max_redirects + 1):
@@ -556,9 +600,14 @@ class ContentSourceService:
             if response.status_code == 200 and (
                 "html" in response.headers.get("content-type", "").lower()
                 or b"<html" in response.content[:1000].lower()
-            ) and is_javascript_shell(response.text):
+            ) and not (schedule and _is_nba_schedule_url(response.final_url)) and (
+                is_javascript_shell(response.text)
+                or (schedule and _schedule_needs_render(response.text))
+            ):
                 browser = PlaywrightFallbackAdapter(
-                    settings=self.settings.model_copy(update={"scanner_trusted_internal_hosts": ""}),
+                    settings=self.settings.model_copy(
+                        update={"scanner_trusted_internal_hosts": ""}
+                    ),
                     fetcher=fetcher,
                 )
                 html = browser.render_html(
@@ -574,6 +623,72 @@ class ContentSourceService:
             target = response.final_url
         raise ScannerError("The public source exceeded the redirect limit.")
 
+    def _fetch_nba_ssr_matches(
+        self,
+        fetcher: SafeHttpFetcher,
+        robots: RobotsPolicyChecker,
+        requests: Counter[str],
+    ) -> list[ExtractedMatch]:
+        """Fetch official server-rendered NBA game cards across today and upcoming days."""
+        today_et = datetime.now(NBA_EASTERN).date()
+        # Cover a week planned on Monday through the following Monday's games.
+        urls = [
+            f"https://www.nba.com/games?date={(today_et + timedelta(days=offset)).isoformat()}"
+            for offset in range(8)
+        ]
+        by_id: dict[str, ExtractedMatch] = {}
+        for target_url in urls:
+            resp = self._fetch_source(
+                target_url, None, None, fetcher, robots, requests, schedule=True
+            )
+            if resp.status_code == 429:
+                raise RobotsRateLimitedError(resp.headers.get("retry-after"))
+            if resp.status_code != 200:
+                raise ScannerError(f"NBA game data returned HTTP {resp.status_code}.")
+            for match in extract_sports(resp):
+                by_id[match.original_id] = match
+        return sorted(by_id.values(), key=lambda row: (
+            row.status not in {"scheduled", "rescheduled"},
+            _naive_utc(row.starts_at) or datetime.max,
+        ))
+
+    def _collect_website_listing_items(
+        self,
+        response: FetchedResponse,
+        fetcher: SafeHttpFetcher,
+        robots: RobotsPolicyChecker,
+        requests: Counter[str],
+        *,
+        target_min: int = 12,
+    ) -> list[ExtractedItem]:
+        items = extract_website(response)
+        if not (2 <= len(items) < target_min):
+            return items
+        soup = BeautifulSoup(response.text, "html.parser")
+        next_urls = listing_pagination_urls(soup, response.final_url, max_pages=2)
+        if not next_urls:
+            return items
+        seen_urls = {item.source_url for item in items}
+        combined = list(items)
+        for next_url in next_urls:
+            if len(combined) >= target_min:
+                break
+            page_resp = self._fetch_source(next_url, None, None, fetcher, robots, requests)
+            if page_resp.status_code == 429:
+                raise RobotsRateLimitedError(page_resp.headers.get("retry-after"))
+            if page_resp.status_code != 200:
+                continue
+            page_items = extract_website(page_resp)
+            added_here = 0
+            for entry in page_items:
+                if entry.source_url not in seen_urls:
+                    seen_urls.add(entry.source_url)
+                    combined.append(entry)
+                    added_here += 1
+            if added_here == 0:
+                break
+        return combined
+
     def _reconcile(
         self, source_id: int, matches: list[ExtractedMatch]
     ) -> list[ExtractedMatch]:
@@ -583,16 +698,29 @@ class ContentSourceService:
             for row in self.repo.matching_teams(source_id, league):
                 existing.setdefault(_pair(row), []).append(row)
         incoming = {match.original_id for match in matches}
+        known = {row.original_id for rows in existing.values() for row in rows}
         counts = Counter(_pair(match) for match in matches)
         result = []
         for match in matches:
+            if match.original_id in known:
+                result.append(match)
+                continue
             pair = _pair(match)
             candidates = [
                 row for row in existing.get(pair, [])
                 if row.original_id not in incoming
                 and (_generated_id(row.original_id) or _generated_id(match.original_id))
             ]
-            exact = [r for r in candidates if r.starts_at == _naive_utc(match.starts_at)]
+            exact = [
+                r for r in candidates if (
+                    match.starts_at and r.starts_at == _naive_utc(match.starts_at)
+                ) or (
+                    (not match.starts_at or not r.starts_at)
+                    and _reported_day(match) and _reported_day(match) == _reported_day(r)
+                )
+            ]
+            if len(exact) > 1 and match.reported_time:
+                exact = [r for r in exact if r.reported_time == match.reported_time]
             if exact:
                 candidates = exact
             elif counts[pair] == 1:
@@ -611,6 +739,7 @@ class ContentSourceService:
                 candidates = []
             if len(candidates) == 1:
                 prior = candidates[0]
+                incoming.add(prior.original_id)
                 item = self.repo.item(source_id, prior.identity_hash)
                 if _generated_id(match.original_id) or (item and item.retrieval_method == "manual"):
                     match = replace(match, original_id=prior.original_id)
@@ -631,6 +760,14 @@ class ContentSourceService:
     ) -> None:
         by_id = {entry.original_id or entry.source_url: entry for entry in entries}
         fixtures = {match.original_id: match for match in matches}
+        official = {
+            (_pair(row), row.starts_at) for row in fixtures.values()
+            if row.starts_at and not _generated_id(row.original_id)
+        }
+        fixtures = {
+            key: row for key, row in fixtures.items()
+            if not _generated_id(key) or (_pair(row), row.starts_at) not in official
+        }
         counts["retrieved"] = len(entries) + len(matches) + counts["invalid"]
         counts["skipped"] = len(entries) + len(matches) - len(by_id) - len(fixtures)
         for entry in by_id.values():
@@ -653,7 +790,7 @@ class ContentSourceService:
     ) -> dict[str, Any]:
         checked_at, source_type, url, etag, last_modified, *extra = claim
         instructions = extra[0] if extra else None
-        ai_requested = bool(instructions or use_localai)
+        ai_requested = bool(instructions or use_localai or source_type == "sports_schedule")
         counts = Counter(dict.fromkeys(("retrieved", "added", "updated", "skipped", "invalid"), 0))
         status = "manual_required"
         message = NO_ADAPTER
@@ -666,7 +803,10 @@ class ContentSourceService:
             source_type in SUPPORTED_TYPES or instructions
         ):
             try:
-                response = self._fetch_source(url, etag, last_modified, fetcher, robots, requests)
+                response = self._fetch_source(
+                    url, etag, last_modified, fetcher, robots, requests,
+                    schedule=source_type == "sports_schedule",
+                )
                 status, message = (
                     "manual_required",
                     f"No supported public content was found. {MANUAL_FALLBACK}",
@@ -699,40 +839,66 @@ class ContentSourceService:
                         f"The source returned HTTP {response.status_code}.",
                     )
                 elif ai_requested:
+                    pre_matches: list[ExtractedMatch] = []
+                    pre_items: list[ExtractedItem] = []
+                    if source_type == "sports_schedule":
+                        pre_matches = extract_sports(response)
+                        if not pre_matches and _is_nba_schedule_url(response.final_url):
+                            pre_matches = self._fetch_nba_ssr_matches(fetcher, robots, requests)
+                            # The schedule shell's validators don't cover the dated pages.
+                            response = replace(response, etag=None, last_modified=None)
+                    elif source_type in {"website_page", "custom"} and not (
+                        response.text.lstrip().startswith(("[", "{"))
+                    ):
+                        collected = self._collect_website_listing_items(
+                            response, fetcher, robots, requests
+                        )
+                        if len(collected) >= 2:
+                            pre_items = collected
+                            if requests["content"] > 1:
+                                response = replace(response, etag=None, last_modified=None)
+
                     default = (
                         "Extract confirmed fixtures and any changes to existing match schedules."
                         if source_type == "sports_schedule" else
                         "Extract distinct records with their titles, links and readable content."
                     )
+                    request = instructions or default
+                    if source_type == "sports_schedule":
+                        # Supply the public league identity separately from the page. Neither
+                        # a season, a kickoff timezone nor the match status follows from this.
+                        league = {
+                            "nba.com": "NBA", "pba.ph": "PBA",
+                        }.get((urlsplit(response.final_url).hostname or "").removeprefix("www."))
+                        if league:
+                            request += f"\nSource league: {league}. Sport: Basketball."
                     extracted = extract_with_localai(
-                        response, source_type=source_type, instructions=instructions or default,
-                        db=self.db, settings=self.settings,
+                        response,
+                        source_type=source_type,
+                        instructions=request,
+                        db=self.db,
+                        settings=self.settings,
+                        pre_extracted_items=pre_items or None,
+                        pre_extracted_matches=pre_matches or None,
                     )
                     counts["invalid"] = extracted.invalid
+                    # The candidates aren't approved records until LocalAI applies the
+                    # administrator's selection. Keep the existing cache on failure.
                     if extracted.error or not (extracted.items or extracted.matches):
                         status = "extraction_error"
                         message = extracted.error or "No valid records found in the supplied data."
                         delay = extracted.retry_after_seconds
                     else:
                         entries, matches = extracted.items, extracted.matches
-                        status = "partial" if extracted.invalid else "ok"
+                        incomplete = any(
+                            row.starts_at is None or row.status == "unknown" for row in matches
+                        )
+                        status = "partial" if extracted.invalid or incomplete else "ok"
                         message = "Saved validated LocalAI records."
+                        if incomplete:
+                            message += " Verify incomplete dates or statuses before planning."
                         if extracted.invalid:
                             message += f" Rejected {extracted.invalid} invalid records."
-                elif source_type == "sports_schedule":
-                    matches = extract_sports(response)
-                    if matches:
-                        partial = any(
-                            match.starts_at is None or match.status == "unknown"
-                            for match in matches
-                        )
-                        status = "partial" if partial else "ok"
-                        message = (
-                            "Saved public match facts. Verify incomplete dates or statuses "
-                            "before planning posts."
-                            if partial
-                            else "Refreshed verified public schedule records."
-                        )
                 else:
                     if source_type in {"rss_feed", "news_feed"}:
                         entries = extract_feed(response)
@@ -741,7 +907,9 @@ class ContentSourceService:
                         and not entries
                         and "html" in response.headers.get("content-type", "")
                     ):
-                        entries = extract_website(response)
+                        entries = self._collect_website_listing_items(
+                            response, fetcher, robots, requests
+                        )
                     if entries:
                         status, message = "ok", "Refreshed cached source references."
             except RobotsRateLimitedError as exc:
@@ -803,7 +971,7 @@ class ContentSourceService:
             if status != "not_modified":
                 self._save_records(
                     source, checked_at, entries, matches, counts,
-                    "localai_schedule" if ai_requested else "http_schedule",
+                    "localai_schedule",
                 )
             source.last_refresh_counts = dict(counts)
             self.db.commit()

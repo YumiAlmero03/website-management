@@ -18,6 +18,7 @@ export type AutomationKind =
   | 'article_publish'
   | 'website_blog_prepare'
   | 'website_blog_publish'
+  | 'planned_keywords_generate'
   | 'daily_report'
   | 'content_source_refresh'
   | 'sports_schedule_sync'

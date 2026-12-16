@@ -58,6 +58,7 @@ describe('Automation management', () => {
     expect(automationLabels.backlink_indexnow).toBe('IndexNow submission')
     expect(automationLabels.backlink_google_inspect).toBe('Backlink Google inspection')
     expect(automationLabels.backlink_index_recheck).toBe('Backlink index rechecks')
+    expect(automationLabels.planned_keywords_generate).toBe('Planned keyword generation')
   })
 })
 

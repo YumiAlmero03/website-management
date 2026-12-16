@@ -340,6 +340,22 @@ class FacebookPagesAdapter(BasePublisherAdapter):
             metadata={"category": page_data.get("category")},
         )
 
+    def _resolve_page_token(self, *, page_id: str, token: str) -> str:
+        """Resolve a Page Access Token when a User Access Token was stored."""
+        try:
+            resp = self.http.request(
+                "GET",
+                f"https://graph.facebook.com/{self.api_version}/{page_id}",
+                params={"fields": "access_token", "access_token": token},
+            )
+        except PublisherError:
+            return token
+        if resp.status_code == 200 and resp.content:
+            page_token = str((resp.json() or {}).get("access_token") or "").strip()
+            if page_token:
+                return page_token
+        return token
+
     def publish_post(self, request: PublishRequest) -> PublishResult:
         self.validate_credentials(request.credentials)
         token = (request.credentials.get("access_token") or "").strip()
@@ -350,6 +366,7 @@ class FacebookPagesAdapter(BasePublisherAdapter):
                 error_category="unsupported_account",
                 code="FB_PAGE_ID_MISSING",
             )
+        token = self._resolve_page_token(page_id=page_id, token=token)
 
         message = request.assembled_content.strip()
         if request.media:

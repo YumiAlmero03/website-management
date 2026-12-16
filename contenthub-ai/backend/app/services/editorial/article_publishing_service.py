@@ -28,6 +28,7 @@ from app.schemas.editorial import (
 )
 from app.services.editorial.editorial_service import sanitize_article_html
 from app.services.editorial.telegraph import TELEGRAPH_API, page_content
+from app.services.match_eligibility import MATCH_REVIEW_MESSAGE
 from app.services.publishers.base import classify_http_failure
 from app.services.publishers.exceptions import PublisherError, VerificationRequiredError
 from app.services.scanner.security import _build_pinned_url, validate_outbound_url
@@ -964,13 +965,28 @@ class ArticlePublishingService:
             not scheduling_later or not self.is_website_blog_profile_ready(website_id, profile_id)
         ):
             raise ValidationAppError("Select a future time and a verified website integration.")
-        self._validate_medium_publication(
-            article,
-            profile,
-            requested_status,
-            publish_at=target_available,
-            require_due=not scheduling_later,
+        try:
+            self._validate_medium_publication(
+                article, profile, requested_status, publish_at=target_available,
+                require_due=not scheduling_later,
+            )
+        except ConflictError as exc:
+            if exc.code == "MATCH_REVIEW_REQUIRED" and not managed:
+                self._flag_match_review(article, commit=True)
+            raise
+        # Keep match-backed work local until it is due so the latest schedule can
+        # still stop a cancellation, date change or stale confirmation.
+        from app.services.editorial.website_blog_publication import has_match_reference
+
+        topic = getattr(article, "topic", None)
+        match_schedule = scheduling_later and (
+            bool((getattr(topic, "brief_json", None) or {}).get("match_content_hash"))
+            or has_match_reference(article)
         )
+        if native_schedule and match_schedule:
+            native_schedule = False
+            requested_status = "publish"
+        scheduled = native_schedule or managed or match_schedule
         records = self.editorial_repo.list_publication_records(article_id)
         if any(
             record.profile_id == profile_id and record.status == "reconciliation_required"
@@ -1008,7 +1024,7 @@ class ArticlePublishingService:
                     "revision": revision,
                     "requested_status": requested_status,
                     "scheduled_at": target_available.isoformat()
-                    if native_schedule or managed else None,
+                    if scheduled else None,
                     "approval_revision_id": website_blog_slot.approved_revision_id
                     if website_blog_slot else None,
                     "featured_image_id": featured_image_id,
@@ -1041,7 +1057,7 @@ class ArticlePublishingService:
                         "article_id": article.id,
                         "revision": revision,
                         "scheduled_at": target_available.isoformat()
-                        if native_schedule or managed else None,
+                        if scheduled else None,
                         **({
                             "website_blog": True,
                             "approved_revision_id": website_blog_slot.approved_revision_id,
@@ -1073,12 +1089,12 @@ class ArticlePublishingService:
                     ),
                     "publication_type": (
                         "scheduled"
-                        if native_schedule or managed
+                        if scheduled
                         else "immediate"
                         if requested_status == "publish"
                         else "draft"
                     ),
-                    "scheduled_at": target_available if native_schedule or managed else None,
+                    "scheduled_at": target_available if scheduled else None,
                     "retry_count": 0,
                     "error_message": None,
                     "response_json": {},
@@ -1139,6 +1155,18 @@ class ArticlePublishingService:
             ])
         return hashlib.sha256(json.dumps(fields, ensure_ascii=True).encode()).hexdigest()
 
+    def _flag_match_review(self, article: Any, *, commit: bool) -> None:
+        slot = getattr(article, "website_blog_slot", None)
+        if slot:
+            slot.approved_revision_id = None
+            slot.publication_job_id = None
+            slot.error_message = MATCH_REVIEW_MESSAGE
+            slot.reservation_status = "needs_review"
+        self.editorial_repo.save_article(
+            article, {"status": "needs_review"}, user_id=None, commit=commit,
+            change_note=MATCH_REVIEW_MESSAGE,
+        )
+
     def _validate_medium_publication(
         self,
         article: Any,
@@ -1165,6 +1193,14 @@ class ArticlePublishingService:
                     "Website blog articles cannot be published to an editorial medium profile. "
                     "Use a website CMS profile instead."
                 )
+            if topic and not is_website_blog_topic(topic):
+                from app.services.editorial.website_blog_publication import reference_issues
+
+                if MATCH_REVIEW_MESSAGE in reference_issues(
+                    article, getattr(article, "blog_generation_json", None) or {},
+                    as_of=publish_at or utc_now_naive(), repository=self.editorial_repo,
+                ):
+                    raise ConflictError(MATCH_REVIEW_MESSAGE, code="MATCH_REVIEW_REQUIRED")
             return None
         if medium_id is None:
             raise ConflictError(
@@ -1173,7 +1209,12 @@ class ArticlePublishingService:
             )
         if topic.medium_id != medium_id or topic.status in {"archived", "rejected"}:
             raise ConflictError("Use the approved topic's assigned editorial medium.")
-        if not self.editorial_repo.topic_reference_is_current(topic):
+        match_backed = bool((getattr(topic, "brief_json", None) or {}).get("match_content_hash"))
+        if not self.editorial_repo.topic_reference_is_current(
+            topic, **({"publication_at": publish_at or utc_now_naive()} if match_backed else {})
+        ):
+            if match_backed:
+                raise ConflictError(MATCH_REVIEW_MESSAGE, code="MATCH_REVIEW_REQUIRED")
             raise ConflictError(
                 "Review the source or approved backlink before sending this article."
             )
@@ -1596,6 +1637,8 @@ class ArticlePublishingService:
             )
         except (ConflictError, ValidationAppError) as exc:
             safe_error = redact_text(str(exc))[:500]
+            if exc.code == "MATCH_REVIEW_REQUIRED":
+                self._flag_match_review(article, commit=False)
             self._update_publication_history(
                 claimed,
                 {
@@ -1669,6 +1712,11 @@ class ArticlePublishingService:
         }
         if managed:
             return self._complete_website_blog(article, claimed, history_data, result, now)
+        if result["status"] == "publish" and (claimed.result_json or {}).get("scheduled_at"):
+            history_data["publication_type"] = "scheduled"
+            history_data["scheduled_at"] = datetime.fromisoformat(
+                claimed.result_json["scheduled_at"]
+            )
         self._update_publication_history(claimed, history_data)
         if result["status"] in {"publish", "schedule"}:
             self.editorial_repo.save_article(

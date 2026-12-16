@@ -12,6 +12,7 @@ import {
   RotateCcw,
   Save,
   SearchCheck,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-vue-next'
@@ -21,6 +22,7 @@ import type {
   GoogleSubmissionSummary,
   IndexingAccountTestResult,
   IndexingStatus,
+  PlannedKeywordsGenerateResponse,
   PlannedKeywordsMutationResponse,
   PlannedKeywordsResponse,
   ScanItem,
@@ -65,6 +67,7 @@ const keywordBank = shallowRef<string[]>([])
 const plannedKeywords = ref<string[]>([])
 const plannedKeywordsInput = ref('')
 const addingPlannedKeywords = ref(false)
+const generatingPlannedKeywords = ref(false)
 const removingPlannedKeyword = ref<string | null>(null)
 const plannedKeywordsFeedback = ref<{
   type: 'warning' | 'error' | 'success'
@@ -629,6 +632,59 @@ async function addPlannedKeywords() {
   }
   finally {
     addingPlannedKeywords.value = false
+  }
+}
+
+async function generatePlannedKeywords(count = 10) {
+  if (generatingPlannedKeywords.value) return
+  plannedKeywordsFeedback.value = null
+  generatingPlannedKeywords.value = true
+  try {
+    const res = await request<PlannedKeywordsGenerateResponse>(
+      `/api/v1/websites/${websiteId.value}/planned-keywords/generate`,
+      {
+        method: 'POST',
+        body: { count },
+      },
+    )
+    plannedKeywords.value = res.planned_keywords
+    if (website.value) {
+      website.value.planned_keyword_bank = [...res.planned_keywords]
+    }
+    const extraNotes: string[] = []
+    if (res.categories_used.length) {
+      extraNotes.push(`Categories: ${res.categories_used.join(', ')}`)
+    }
+    if (res.rejected_count > 0) {
+      extraNotes.push(`${res.rejected_count} duplicate/used candidate(s) filtered out`)
+    }
+    if (res.inventory_warning) {
+      extraNotes.push(res.inventory_warning)
+    }
+    const fullMessage = [res.message, ...extraNotes].filter(Boolean).join(' · ')
+    plannedKeywordsFeedback.value = {
+      type: res.added.length ? (res.inventory_warning ? 'warning' : 'success') : 'warning',
+      message: fullMessage,
+    }
+    toast.add({
+      title: res.added.length
+        ? `Generated ${res.added.length} planned keyword(s)`
+        : 'No new unused planned keywords generated',
+      description: fullMessage,
+      color: res.added.length ? 'success' : 'warning',
+    })
+  }
+  catch (err) {
+    const msg = extractErrorMessage(err, 'Could not generate planned keywords with LocalAI.')
+    plannedKeywordsFeedback.value = { type: 'error', message: msg }
+    toast.add({
+      title: 'Could not generate planned keywords',
+      description: msg,
+      color: 'error',
+    })
+  }
+  finally {
+    generatingPlannedKeywords.value = false
   }
 }
 
@@ -1598,8 +1654,28 @@ onUnmounted(() => {
                 </UBadge>
               </div>
               <p class="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                When content or blog generation runs for this website, it picks from Planned Keywords first. Keywords that already exist in the Current Keyword Bank are blocked.
+                Future weekly blogs pick from Planned Keywords first (matched to your active Blog Categories). Keywords already used on any page, draft, or slot are blocked.
               </p>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <UButton
+                color="primary"
+                variant="soft"
+                size="sm"
+                :loading="generatingPlannedKeywords"
+                @click="generatePlannedKeywords(10)"
+              >
+                <Sparkles class="mr-1 h-3.5 w-3.5" />
+                Generate 10 Keywords (LocalAI)
+              </UButton>
+              <UButton
+                color="neutral"
+                variant="ghost"
+                size="xs"
+                to="/automation"
+              >
+                Schedule Automation
+              </UButton>
             </div>
           </div>
 

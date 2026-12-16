@@ -17,6 +17,7 @@ EditorialStatus = Literal[
     "draft",
     "pending_review",
     "needs_review",
+    "awaiting_source_update",
     "approved",
     "scheduled",
     "published",
@@ -318,7 +319,9 @@ class ArticleSaveRequest(BaseModel):
     meta_description: str = Field(default="", max_length=500)
     body_html: str = Field(default="", max_length=500_000)
     body_markdown: str = Field(default="", max_length=500_000)
-    status: Literal["draft", "pending_review", "needs_review", "archived"] = "draft"
+    status: Literal[
+        "draft", "pending_review", "needs_review", "awaiting_source_update", "archived"
+    ] = "draft"
     featured_media_id: int | None = Field(default=None, ge=1)
     change_note: str | None = Field(default=None, max_length=500)
 

@@ -1167,3 +1167,166 @@ def test_blog_category_api_endpoints_crud_and_validation() -> None:
     del_resp = client.delete(f"/api/v1/blog-generation/1/categories/{created.id}")
     assert del_resp.status_code == 204
     assert client.get("/api/v1/blog-generation/1/categories").json() == []
+
+
+# ---------------------------------------------------------------------------
+# 8. Generate 10 Planned Keywords (LocalAI + Categories + Unused Enforcement)
+# ---------------------------------------------------------------------------
+def test_generate_10_planned_keywords_uses_localai_categories_and_blocks_used_pages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    site = _make_site(
+        1,
+        target_keywords=["existing target kw"],
+        keyword_bank=["existing bank kw"],
+        planned_keyword_bank=["already queued kw"],
+    )
+    cats = [
+        _make_category(10, 1, "Casino"),
+        _make_category(11, 1, "Slots"),
+    ]
+
+    # Gemini must NEVER be called
+    def forbid_gemini(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("Gemini must NEVER be called for planned keyword generation!")
+
+    monkeypatch.setattr(
+        "app.services.ai.gemini.GeminiSdkProvider.generate", forbid_gemini, raising=False,
+    )
+
+    class _FakeDb:
+        def __init__(self) -> None:
+            self.activities: list[Any] = []
+
+        def get(self, model: Any, pk: int, **_kw: Any) -> Any:
+            return site if model is Website and pk == 1 else None
+
+        def add(self, obj: Any) -> None:
+            self.activities.append(obj)
+
+        def flush(self) -> None:
+            pass
+
+        def commit(self) -> None:
+            pass
+
+        def rollback(self) -> None:
+            pass
+
+    db = _FakeDb()
+    svc = BlogKeywordResearchService(db, _settings())  # type: ignore[arg-type]
+
+    monkeypatch.setattr(
+        "app.services.editorial.blog_keyword_research.BlogCategoryService.list_active_approved",
+        lambda _self, _wid: cats,
+    )
+    monkeypatch.setattr(
+        "app.services.editorial.blog_keyword_research.SQLAlchemyBannedWordRepository.list_active_phrases",
+        lambda _self: ["guaranteed win"],
+    )
+    monkeypatch.setattr(
+        "app.services.editorial.blog_keyword_research.SQLAlchemyActivityLogRepository.create",
+        lambda _self, **_kw: None,
+    )
+
+    def fake_inventory(_db: Any, _site: Any, **_kw: Any) -> WebsiteKeywordInventory:
+        inv = WebsiteKeywordInventory(website_id=1)
+        inv.register_blocked("existing page kw", "Existing game page focus keyphrase")
+        inv.register_blocked("existing target kw", "Website target keyword")
+        inv.register_blocked("existing bank kw", "Website keyword bank")
+        return inv
+
+    monkeypatch.setattr(
+        "app.services.editorial.blog_keyword_research.build_website_keyword_inventory",
+        fake_inventory,
+    )
+
+    casino_pool = [
+        _make_candidate(10, "existing page kw"),          # MUST BE REJECTED (used on another page!)
+        _make_candidate(10, "already queued kw"),         # MUST BE REJECTED (already in planned!)
+        _make_candidate(10, "baccarat guaranteed win"),   # MUST BE REJECTED (banned word!)
+        _make_candidate(10, "baccarat third card rule"),
+        _make_candidate(10, "live blackjack split pairs"),
+        _make_candidate(10, "european roulette call bets"),
+        _make_candidate(10, "sic bo triple payout odds"),
+        _make_candidate(10, "dragon tiger tie bet house edge"),
+    ]
+    slots_pool = [
+        _make_candidate(11, "existing target kw"),        # MUST BE REJECTED (target keyword!)
+        _make_candidate(11, "slot hit frequency explained"),
+        _make_candidate(11, "megaways reel mechanics guide"),
+        _make_candidate(11, "cascading reels slot feature"),
+        _make_candidate(11, "progressive jackpot seed value"),
+        _make_candidate(11, "cluster pays slot grid rules"),
+    ]
+
+    def fake_research(**kwargs: Any) -> tuple[list[LocalAiKeywordCandidate], str | None]:
+        cat = kwargs["category"]
+        return (list(casino_pool) if cat.id == 10 else list(slots_pool), None)
+
+    monkeypatch.setattr(svc, "research_for_category", fake_research)
+    monkeypatch.setattr(svc, "_resolve_localai_config", lambda: ("http://localai", "", "m", 60))
+
+    result = svc.generate_planned_keywords(1, count=10, user_id=1)
+    assert len(result.added) == 10
+    assert result.rejected_count >= 4
+    assert set(result.categories_used) == {"Casino", "Slots"}
+    # Existing planned keyword preserved + 10 brand new unused keywords appended
+    assert len(result.planned_keywords) == 11
+    assert result.planned_keywords[0] == "already queued kw"
+    assert site.planned_keyword_bank == result.planned_keywords
+    for forbidden in ("existing page kw", "existing target kw", "baccarat guaranteed win"):
+        assert forbidden not in result.added
+
+
+def test_weekly_blog_plan_consumes_queued_planned_keywords_first() -> None:
+    site = _make_site(
+        1,
+        planned_keyword_bank=["baccarat shoe cutting rules", "slot volatility rating"],
+    )
+    cats = {1: [_make_category(10, 1, "Casino"), _make_category(11, 1, "Slots")]}
+    monday = monday_for(datetime.now(MANILA).date()) + timedelta(days=7)
+
+    def inv_factory(s: Any, active: list[WebsiteBlogSlot]) -> WebsiteKeywordInventory:
+        inv = WebsiteKeywordInventory(website_id=s.id)
+        for slot in active:
+            if slot.active_keyword_hash is not None or slot.reservation_status == "used":
+                inv.register_blocked(slot.keyword, "Reserved slot")
+        return inv
+
+    category_research_calls = 0
+
+    def research_fn(**_kwargs: Any) -> tuple[list[LocalAiKeywordCandidate], str | None]:
+        nonlocal category_research_calls
+        category_research_calls += 1
+        return ([], None)
+
+    svc, repo = _make_weekly_service({1: site}, cats, inv_factory, research_fn)
+    svc._prepare_planned_candidates = lambda **_kw: [  # type: ignore[method-assign]
+        _make_candidate(10, "baccarat shoe cutting rules"),
+        _make_candidate(11, "slot volatility rating"),
+    ]
+    repo.settings_rows[1] = BlogGenerationSettings(
+        posts=2, frequency="weekly", publication_time=time(9),
+    )
+
+    week = svc.generate_week(1, monday)
+    assert week.planned_article_count == 2
+    assert week.shortage_count == 0
+    # Consumed both queued planned keywords without even needing live category research
+    assert category_research_calls == 0
+    assert site.planned_keyword_bank == []
+    assert {row.primary_keyword for row in week.articles} == {
+        "baccarat shoe cutting rules",
+        "slot volatility rating",
+    }
+    assert {row.category_name for row in week.articles} == {"Casino", "Slots"}
+
+
+def test_automation_planned_keywords_generate_registered() -> None:
+    from app.services.automation import AI_KINDS, REPLAY_SAFE
+    from app.services.automation_handlers import HANDLER_CATALOG
+
+    assert "planned_keywords_generate" in HANDLER_CATALOG
+    assert "planned_keywords_generate" in AI_KINDS
+    assert "planned_keywords_generate" in REPLAY_SAFE

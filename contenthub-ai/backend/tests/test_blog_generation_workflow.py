@@ -1,4 +1,5 @@
 import json
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -108,6 +109,31 @@ def _enqueue_fix(service: AiGenerationService):
         7, 3, provider_id=None, user_id=11, ip_address="127.0.0.1",
         dispatch=False, fix_with_ai=True,
     )
+
+
+def test_missing_match_waits_without_gemini_and_allows_explicit_retry(strict_blog) -> None:
+    service, _, repo, provider, _, research = strict_blog
+    repo.topic.target_publish_at = datetime(2026, 12, 18, 1)
+    research.return_value = BlogResearchResult(
+        required=True, sports=True, issues=["Refresh schedule."], awaiting_source_update=True,
+    )
+    first = service.execute_job(_enqueue(service).id)
+    assert research.call_args.kwargs["publication_at"] == repo.topic.target_publish_at
+    assert repo.article.status == repo.topic.status == "awaiting_source_update"
+    assert first.result_summary["stage"] == "awaiting_source_update"
+    assert first.result_summary["gemini_requests"] == provider.calls == 0
+    with pytest.raises(ConflictError):
+        service.enqueue_article_generation(
+            7, 3, provider_id=None, user_id=None, ip_address=None, dispatch=False,
+            trigger_type="automation",
+        )
+    research.return_value = BlogResearchResult(required=False, sports=False)
+    retry = _enqueue(service)
+    assert retry.id != first.id
+    assert service.execute_job(retry.id).status == "completed"
+    assert provider.calls == 1
+    assert repo.article.status == "draft"
+    assert repo.topic.status == "approved"
 
 
 def test_blog_generation_uses_one_complete_request_and_reuses_draft(strict_blog) -> None:

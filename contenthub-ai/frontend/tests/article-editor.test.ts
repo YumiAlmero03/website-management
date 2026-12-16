@@ -4,6 +4,7 @@ import {
   analyzeArticleStructure,
   articleEditorExtensions,
   canRegenerateArticle,
+  canRetrySourceGeneration,
   hasArticleBody,
   hydrateArticleEditor,
   isSafeHttpUrl,
@@ -133,6 +134,18 @@ describe('Article editor persistence', () => {
     expect(html).toContain('<h2>Section Heading</h2>')
     expect(html).toContain('href="https://bygame.ph/"')
     expect(html).toContain('ByGame Homepage')
+  })
+
+  it('offers a source retry only for empty waiting blog drafts', () => {
+    const waiting = { status: 'awaiting_source_update', body_html: '<p></p>', body_markdown: '', blog_planner: true }
+    expect(canRetrySourceGeneration(null)).toBe(false)
+    expect(canRetrySourceGeneration(waiting)).toBe(true)
+    expect(canRetrySourceGeneration({ ...waiting, blog_planner: false })).toBe(false)
+    expect(canRetrySourceGeneration({ ...waiting, blog_planner: false, website_blog: { status: waiting.status } })).toBe(true)
+    expect(canRetrySourceGeneration({ ...waiting, website_blog: { status: 'cancelled' } })).toBe(false)
+    expect(canRetrySourceGeneration({ ...waiting, status: 'needs_review' })).toBe(false)
+    expect(canRetrySourceGeneration({ ...waiting, body_markdown: 'Saved match preview' })).toBe(false)
+    expect(canRetrySourceGeneration({ ...waiting, body_html: '<p>Saved match preview</p>' })).toBe(false)
   })
 
   it('enables article regeneration only for non-empty non-published articles', () => {

@@ -5,6 +5,7 @@ from datetime import datetime
 from sqlalchemy import ColumnElement, or_, select
 from sqlalchemy.orm import Session
 
+from app.models.base import ensure_utc
 from app.models.content_source import (
     ContentSource,
     ContentSourceItem,
@@ -12,8 +13,10 @@ from app.models.content_source import (
     ContentSourceWebsite,
     SportsScheduleItem,
 )
+from app.models.editorial import EditorialArticle
 from app.models.medium import Medium
 from app.models.website import Website
+from app.services.match_eligibility import ELIGIBLE_STATUSES, first_eligible_start
 
 
 def source_for_website(website_id: int) -> ColumnElement[bool]:
@@ -183,6 +186,40 @@ class SQLAlchemyContentSourceRepository:
                 .limit(limit)
             )
         )
+
+    def upcoming_matches(
+        self, source_id: int, publication_at: datetime, now: datetime
+    ) -> list[SportsScheduleItem]:
+        # Include undated rows last for an actionable diagnostic if nothing is confirmed.
+        return list(self.db.scalars(
+            select(SportsScheduleItem).where(
+                SportsScheduleItem.source_id == source_id,
+                or_(
+                    SportsScheduleItem.starts_at.is_(None),
+                    (SportsScheduleItem.starts_at >= first_eligible_start(publication_at))
+                    & (SportsScheduleItem.starts_at > ensure_utc(now).replace(tzinfo=None))
+                    & SportsScheduleItem.status.in_(ELIGIBLE_STATUSES),
+                ),
+            ).order_by(
+                SportsScheduleItem.starts_at.is_(None), SportsScheduleItem.starts_at,
+                SportsScheduleItem.id,
+            ).limit(200)
+        ))
+
+    def reserved_blog_matches(self, website_id: int, article_id: int) -> set[int]:
+        # Research always places its verified fixture first. An explicit retry may
+        # reuse this article's own fixture, but never another active article's.
+        item_id = EditorialArticle.blog_generation_json[
+            "references"
+        ][0]["facts"]["source_item_id"].as_integer()
+        return set(self.db.scalars(
+            select(item_id).where(
+                EditorialArticle.website_id == website_id,
+                EditorialArticle.id != article_id,
+                EditorialArticle.status.not_in(("archived", "rejected", "cancelled")),
+                item_id.is_not(None),
+            )
+        ))
 
     def item(self, source_id: int, identity: str) -> ContentSourceItem | None:
         return self.db.scalar(

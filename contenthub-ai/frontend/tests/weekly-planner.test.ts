@@ -97,6 +97,21 @@ describe('Weekly Planner utilities', () => {
         approvable: false,
       })
     }
+    for (const status of ['approved', 'awaiting_source_update']) {
+      const card = mapTopicToPlannerCard(
+        { ...topic, status },
+        websites[0]!,
+        websites,
+        mediums,
+        new Map([[topic.id, { ...article, status: 'awaiting_source_update' }]]),
+      )
+      expect(card).toMatchObject({
+        articleId: article.id,
+        rawStatus: 'awaiting_source_update',
+        statusLabel: 'Awaiting Source Update',
+        approvable: false,
+      })
+    }
   })
 
   it('computes Monday-to-Sunday bounds with M | T | W | Thu | F | Sat | Sun headers in Asia/Manila', () => {

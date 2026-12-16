@@ -53,6 +53,7 @@ from app.services.editorial.blog_validation import (
     validate_blog_article,
     validate_blog_titles,
 )
+from app.services.match_eligibility import MATCH_REVIEW_MESSAGE
 from app.services.publishers.media import editorial_media_url
 from app.services.scanner.url_normalizer import is_same_site
 
@@ -113,6 +114,7 @@ class BlogGenerationWorkflow:
                     topic.estimated_word_count,
                     getattr(topic, "target_content_id", None),
                     getattr(topic, "target_url", None),
+                    str(getattr(topic, "target_publish_at", None)),
                 ],
             }
         )
@@ -461,6 +463,7 @@ class BlogGenerationWorkflow:
         state["link_policy_version"] = 3 if website_blog else 2
         if manual_ids is not None:
             state["manual_content_ids"] = manual_ids
+        slot = getattr(article, "website_blog_slot", None) if website_blog else None
         research = BlogResearchService(
             getattr(self.editorial_repo, "db", None),
             self.settings,
@@ -474,11 +477,19 @@ class BlogGenerationWorkflow:
             article_type=topic.article_type,
             article_sources=self.editorial_repo.list_sources(article.id),
             localai_provider=self.service._localai_fallback_provider(),
+            publication_at=(
+                (slot.scheduled_at or slot.planned_at) if slot
+                else getattr(topic, "target_publish_at", None)
+            ),
+            article_id=article.id,
         )
         state["references"] = research.references
         state["missing_information"] = research.missing_information
         if research.issues:
-            return self._finish(job, article, topic, state, research.issues, preflight=True)
+            return self._finish(
+                job, article, topic, state, research.issues, preflight=True,
+                awaiting_source_update=research.awaiting_source_update,
+            )
 
         try:
             provider, api_key = self.service._resolve_provider_and_key(job.ai_provider_id)
@@ -531,6 +542,7 @@ class BlogGenerationWorkflow:
             "selected_ending": ENDING_HEADINGS[ending],
             "approved_internal_links": state["links"],
             "research_references": research.references,
+            "source_generation_instructions": research.generation_instructions,
             "missing_research_information": research.missing_information,
         }
         if website_blog:
@@ -980,8 +992,9 @@ class BlogGenerationWorkflow:
             } and topic.status in {"approved", "needs_review"}
         else:
             eligible = (
-                article.status == "draft"
-                and topic.status == "approved"
+                (article.status, topic.status) in {
+                    ("draft", "approved"), ("awaiting_source_update", "awaiting_source_update")
+                }
                 and not self.service._article_has_body(article)
             )
         if not eligible:
@@ -1033,6 +1046,7 @@ class BlogGenerationWorkflow:
         issues: list[str],
         *,
         preflight: bool = False,
+        awaiting_source_update: bool = False,
         requests: int = 0,
         generated: BlogArticleOutput | None = None,
         usage: dict[str, Any] | None = None,
@@ -1055,13 +1069,33 @@ class BlogGenerationWorkflow:
         ):
             return self._changed(job)
 
+        if generated is not None and any(
+            row.get("source_kind") == "sports_schedule" for row in state.get("references", [])
+        ):
+            from app.services.editorial.website_blog_publication import reference_issues
+
+            slot = getattr(current_article, "website_blog_slot", None)
+            when = (
+                (slot.scheduled_at or slot.planned_at) if slot else current_topic.target_publish_at
+            )
+            if not when or reference_issues(
+                current_article, state, as_of=when, repository=self.editorial_repo
+            ):
+                issues.append(MATCH_REVIEW_MESSAGE)
         issues = list(dict.fromkeys(issues))
         review_messages = issues + banned_word_messages(violations or [])
         state["issues"] = issues
+        # An existing article needs human review, never an automatic replacement.
+        waiting = awaiting_source_update and not self.service._article_has_body(current_article)
+        review_status = "awaiting_source_update" if waiting else "needs_review"
         updates = {
             "blog_generation_json": state,
-            "status": "needs_review" if review_messages else "draft",
+            "status": review_status if review_messages else "draft",
         }
+        slot = getattr(current_article, "website_blog_slot", None)
+        if slot and is_website_blog_topic(current_topic):
+            slot.error_message = review_messages[0][:500] if review_messages else None
+            slot.reservation_status = "needs_review" if review_messages else "in_progress"
         prior_body = self.service._article_has_body(current_article)
         if (
             generated is not None
@@ -1090,6 +1124,11 @@ class BlogGenerationWorkflow:
                 for url in dict.fromkeys(generated.references_used)
                 if url in {reference["url"] for reference in state["references"]}
             ]
+        elif prior_body:
+            # Never bind retained text to new research from an unsuccessful regeneration.
+            original = current_article.blog_generation_json or {}
+            state["references"] = original.get("references", [])
+            state["references_used"] = original.get("references_used", [])
         if violations is not None:
             if generated is None or "body_markdown" in updates:
                 updates["banned_word_violations_json"] = violations
@@ -1144,7 +1183,7 @@ class BlogGenerationWorkflow:
             self.editorial_repo.update_topic(
                 current_topic,
                 {
-                    "status": "needs_review" if preflight else "approved",
+                    "status": review_status if preflight else "approved",
                     "brief_json": brief,
                 },
                 commit=False,
@@ -1154,10 +1193,12 @@ class BlogGenerationWorkflow:
             {
                 "status": "failed" if review_messages else "completed",
                 "completed_at": utc_now_naive(),
-                "error_code": "BLOG_NEEDS_REVIEW" if review_messages else None,
+                "error_code": "AWAITING_SOURCE_UPDATE" if waiting else (
+                    "BLOG_NEEDS_REVIEW" if review_messages else None
+                ),
                 "error_message": review_messages[0][:500] if review_messages else None,
                 "result_summary_json": {
-                    "stage": "needs_review" if review_messages else "completed",
+                    "stage": review_status if review_messages else "completed",
                     "progress": 100,
                     "gemini_requests": requests,
                     "image_requests": image_requests,

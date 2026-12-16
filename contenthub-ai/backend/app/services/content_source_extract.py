@@ -95,7 +95,7 @@ def _clean_url(value: Any, base: str, *, fallback: bool = True) -> str | None:
 def _original_id(value: Any) -> str | None:
     if isinstance(value, dict):
         value = value.get("value")
-    if isinstance(value, int):
+    if type(value) is int:
         value = str(value)
     if not isinstance(value, str) or not value.strip():
         return None
@@ -103,14 +103,19 @@ def _original_id(value: Any) -> str | None:
     return value if len(value) <= 255 else f"sha256:{digest(value)}"
 
 
-def _aware_datetime(value: Any) -> datetime | None:
+def aware_datetime(value: Any) -> datetime | None:
     if not isinstance(value, str):
         return None
     try:
         result = datetime.fromisoformat(value.strip())
-    except ValueError:
+        if result.utcoffset() is None:
+            return None
+        # Both conversions must fit in the range of dates we can represent and store.
+        if min(result.astimezone(UTC).year, result.astimezone(MANILA).year) < 1000:
+            return None
+    except (ValueError, OverflowError):
         return None
-    return result if result.utcoffset() is not None else None
+    return result
 
 
 def extract_feed(response: FetchedResponse) -> list[ExtractedItem]:
@@ -166,21 +171,34 @@ def _card_link_url(heading: Tag, base: str, base_host: str) -> str | None:
     anchor = heading.find("a", href=True) or heading.find_parent("a", href=True)
     if isinstance(anchor, Tag) and isinstance(anchor.get("href"), str):
         candidates.append(anchor["href"])
-    parent = heading.parent if isinstance(heading.parent, Tag) else None
-    grandparent = parent.parent if parent and isinstance(parent.parent, Tag) else None
-    for container in (heading, parent, grandparent):
-        if container is None:
-            continue
-        onclick = container.get("onclick")
+
+    # Walk up at most 3 enclosing card wrappers without crossing into a multi-card grid.
+    heading_tag = heading.name
+    container = heading.parent if isinstance(heading.parent, Tag) else None
+    ancestors: list[Tag] = [heading]
+    for _ in range(3):
+        if container is None or container.name in {"body", "main", "section", "html"}:
+            break
+        if len(container.find_all(heading_tag, limit=2)) > 1:
+            break
+        if len(container.find_all("article", limit=2)) > 1:
+            break
+        ancestors.append(container)
+        container = container.parent if isinstance(container.parent, Tag) else None
+
+    for node in ancestors:
+        onclick = node.get("onclick")
         if isinstance(onclick, str):
             for match in _ONCLICK_URL_RE.findall(onclick):
                 candidates.append(match)
-        if not candidates and container is parent:
-            for a_tag in container.find_all("a", href=True, limit=3):
+        if not candidates and node is not heading:
+            for a_tag in node.find_all("a", href=True, limit=5):
                 href = a_tag.get("href")
                 if isinstance(href, str):
                     candidates.append(href)
+
     base_clean = base.rstrip("/")
+    valid: list[str] = []
     for raw in candidates:
         cleaned = _clean_url(raw, base, fallback=False)
         if not cleaned or cleaned.rstrip("/") == base_clean:
@@ -190,8 +208,31 @@ def _card_link_url(heading: Tag, base: str, base_host: str) -> str | None:
             continue
         if parts.path.strip("/") == "":
             continue
-        return cleaned
-    return None
+        if cleaned not in valid:
+            valid.append(cleaned)
+    if not valid:
+        return None
+    # Prefer direct detail article paths over category/filter query links.
+    non_query = [u for u in valid if not urlsplit(u).query]
+    return non_query[0] if non_query else valid[0]
+
+
+def _card_container(heading: Tag) -> Tag:
+    article = heading.find_parent("article")
+    if isinstance(article, Tag):
+        return article
+    heading_tag = heading.name
+    cur = heading.parent if isinstance(heading.parent, Tag) else heading
+    for _ in range(2):
+        parent = cur.parent if isinstance(cur.parent, Tag) else None
+        if (
+            parent is None
+            or parent.name in {"body", "main", "section", "html"}
+            or len(parent.find_all(heading_tag, limit=2)) > 1
+        ):
+            break
+        cur = parent
+    return cur
 
 
 def _extract_website_listing_items(soup: BeautifulSoup, base: str) -> list[ExtractedItem]:
@@ -211,18 +252,83 @@ def _extract_website_listing_items(soup: BeautifulSoup, base: str) -> list[Extra
         if not link or link in seen_urls:
             continue
         seen_urls.add(link)
-        card = heading.find_parent("article") or heading.parent
+        card = _card_container(heading)
         snippet_parts: list[str] = []
+        published_at: datetime | None = None
         if isinstance(card, Tag):
+            time_el = card.find("time", attrs={"datetime": True})
+            if isinstance(time_el, Tag):
+                published_at = aware_datetime(time_el.get("datetime"))
             for p_tag in card.find_all("p", limit=3):
                 p_text = _plain(p_tag.get_text(" ", strip=True), 600)
                 if p_text and p_text.casefold() != title.casefold():
                     snippet_parts.append(p_text)
-        extracted_text = " ".join(snippet_parts)[:4000] or title
-        items.append(ExtractedItem(link, None, title, extracted_text, None, "http_html"))
+            if not snippet_parts:
+                for badge in card.find_all("span", limit=4):
+                    b_text = _plain(badge.get_text(" ", strip=True), 120)
+                    if (
+                        b_text
+                        and 2 <= len(b_text) <= 80
+                        and b_text.casefold() not in {title.casefold(), "read more"}
+                        and b_text not in snippet_parts
+                    ):
+                        snippet_parts.append(b_text)
+        extracted_text = " — ".join(snippet_parts)[:4000] if snippet_parts else title
+        if snippet_parts and title.casefold() not in extracted_text.casefold():
+            extracted_text = f"{title} ({extracted_text})"[:4000]
+        items.append(
+            ExtractedItem(link, None, title, extracted_text, published_at, "http_html")
+        )
         if len(items) >= MAX_SOURCE_ITEMS:
             break
     return items if len(items) >= 2 else []
+
+
+def listing_pagination_urls(
+    soup: BeautifulSoup, base: str, *, max_pages: int = 2
+) -> list[str]:
+    """Return polite next-page URLs for paginated listing pages (same host only)."""
+    parsed = urlsplit(base)
+    base_host = (parsed.hostname or "").lower()
+    if not base_host:
+        return []
+    found: list[str] = []
+
+    def add_url(raw: str) -> None:
+        cleaned = _clean_url(raw, base, fallback=False)
+        if not cleaned or cleaned.rstrip("/") == base.rstrip("/"):
+            return
+        parts = urlsplit(cleaned)
+        if (parts.hostname or "").lower() != base_host:
+            return
+        if cleaned not in found:
+            found.append(cleaned)
+
+    # 1. Explicit <a rel="next"> or links with ?page=N / /page/N
+    for a_tag in soup.find_all("a", href=True):
+        rel = a_tag.get("rel") or []
+        rel_vals = [str(r).lower() for r in (rel if isinstance(rel, list) else [rel])]
+        href = str(a_tag.get("href") or "")
+        text = " ".join(a_tag.get_text(" ", strip=True).split()).lower()
+        if (
+            "next" in rel_vals
+            or re.search(r"[?&]page=[2-9]\b|/page/[2-9]\b", href)
+            or (text in {"2", "3", "next", "next page"} and href and not href.startswith("#"))
+        ):
+            add_url(href)
+
+    # 2. SPA / SSR pagination buttons (e.g., <button>2</button> without href) -> ?page=2
+    if not found and "page=" not in (parsed.query or "").lower():
+        button_nums = {
+            " ".join(btn.get_text(" ", strip=True).split())
+            for btn in soup.find_all("button")
+        }
+        for page_num in range(2, 2 + max_pages):
+            if str(page_num) in button_nums:
+                sep = "&" if parsed.query else "?"
+                add_url(f"{base}{sep}page={page_num}")
+
+    return found[:max_pages]
 
 
 def extract_website(response: FetchedResponse) -> list[ExtractedItem]:
@@ -243,7 +349,7 @@ def extract_website(response: FetchedResponse) -> list[ExtractedItem]:
     if name.casefold() in _BLOCKED_TITLES and len(text) < 200:
         return []
     published = soup.select_one('meta[property="article:published_time"]')
-    date = _aware_datetime(published.get("content")) if published else None
+    date = aware_datetime(published.get("content")) if published else None
     return [ExtractedItem(response.final_url, None, name, text, date, "http_html")]
 
 
@@ -254,13 +360,14 @@ def _event_nodes(value: Any) -> Iterator[dict[str, Any]]:
     elif isinstance(value, dict):
         types = value.get("@type")
         types = types if isinstance(types, list) else [types]
-        if any(str(kind).rsplit("/", 1)[-1] == "SportsEvent" for kind in types):
+        if (
+            any(str(kind).rsplit("/", 1)[-1] == "SportsEvent" for kind in types)
+            or {"homeTeam", "awayTeam", "startDate", "sport", "league"} <= value.keys()
+        ):
             yield value
-        elif "@graph" in value:
-            yield from _event_nodes(value["@graph"])
-        for field in ("itemListElement", "item", "subEvent", "mainEntity"):
-            if field in value:
-                yield from _event_nodes(value[field])
+        for child in value.values():
+            if isinstance(child, dict | list):
+                yield from _event_nodes(child)
 
 
 def _schema_name(value: Any, limit: int) -> str:
@@ -278,7 +385,8 @@ def _schema_status(value: Any) -> SportsStatus:
         "EventCompleted": "completed",
         "EventInProgress": "live",
     }
-    return statuses.get(key, "unknown")
+    normalized = {status: status for status in statuses.values()}
+    return statuses.get(key, normalized.get(key.lower(), "unknown"))
 
 
 def _schema_event(event: dict[str, Any], base: str) -> ExtractedMatch | None:
@@ -292,14 +400,32 @@ def _schema_event(event: dict[str, Any], base: str) -> ExtractedMatch | None:
     ):
         return None
     url = _clean_url(event.get("url"), base, fallback=False)
-    original_id = _original_id(event.get("identifier") or event.get("@id"))
-    date = event.get("startDate")
-    starts_at = _aware_datetime(date)
+    original_id = (
+        _original_id(event.get("identifier"))
+        or _original_id(event.get("@id"))
+        or _original_id(event.get("id"))
+    )
+    raw_date = event.get("startDate")
+    if raw_date is not None and not isinstance(raw_date, str):
+        return None
+    date = _plain(raw_date, 100) or None
+    starts_at = aware_datetime(date)
+    if not starts_at and date and re.match(r"^\d{4}-\d{2}-\d{2}", date):
+        # An incomplete ISO label may be displayed, but a malformed instant is invalid.
+        try:
+            local = datetime.fromisoformat(date)
+        except ValueError:
+            return None
+        if local.utcoffset() is not None or local.year < 1000:
+            return None
     if not original_id:
         if not date:
             return None
         original_id = match_fallback_id(league, away_team, home_team, starts_at or date)
     timezone = starts_at.tzname() if starts_at else None
+    status = _schema_status(event.get("eventStatus") or event.get("status"))
+    if starts_at is None and status in {"scheduled", "rescheduled"}:
+        status = "unknown"
     return ExtractedMatch(
         url or base,
         original_id,
@@ -309,9 +435,9 @@ def _schema_event(event: dict[str, Any], base: str) -> ExtractedMatch | None:
         home_team,
         starts_at,
         timezone,
-        _schema_status(event.get("eventStatus")),
+        status,
         _schema_name(event.get("location"), 255) or None,
-        reported_date=_plain(date, 100) or None,
+        reported_date=date,
     )
 
 
@@ -373,28 +499,152 @@ def _pba_matches(soup: BeautifulSoup, base: str) -> Iterator[ExtractedMatch]:
             )
 
 
+_NON_RECORD_FIELD = re.compile(
+    r"password|secret|cookie|token|api[_-]?key|credential|csrf|session|authorization|"
+    r"^(?:auth|user|account|config|runtimeConfig|navigation|nav|menu|ads|advertisements|"
+    r"analytics|tracking|styles?|scripts?|footer|header)$",
+    re.IGNORECASE,
+)
+
+
+def _public_data(value: Any, depth: int = 0) -> Any:
+    """Drop application configuration and unrelated state before supplying JSON to LocalAI."""
+    if depth > 20:
+        return None
+    if isinstance(value, dict):
+        return {
+            key: _public_data(child, depth + 1)
+            for key, child in value.items()
+            if not _NON_RECORD_FIELD.search(key)
+        }
+    if isinstance(value, list):
+        return [_public_data(child, depth + 1) for child in value]
+    if isinstance(value, str) and "<" in value:
+        return _plain(value, 12_000)
+    return value
+
+
 def structured_payloads(response: FetchedResponse, soup: BeautifulSoup) -> Iterator[Any]:
     """Read public JSON documents and structured data, never executable script bodies."""
     if response.text.lstrip().startswith(("[", "{")):
         with suppress(ValueError, RecursionError):
-            yield json.loads(response.text)
+            yield _public_data(json.loads(response.text))
         return
-    for script in soup.select('script[type="application/ld+json"]')[:40]:
+    seen: set[str] = set()
+    for script in soup.select("script[type]"):
+        media_type = script["type"].partition(";")[0].strip().lower()
+        if media_type not in {"application/ld+json", "application/json"}:
+            continue
+        raw = (script.string or "").strip()
+        if not raw or raw in seen:
+            continue
+        seen.add(raw)
         try:
-            yield json.loads(script.string or "")
+            payload = _public_data(json.loads(raw))
         except (ValueError, RecursionError):
             continue
+        if payload and isinstance(payload, dict | list):
+            yield payload
+        if len(seen) >= 40:
+            break
+
+
+def _nba_game_nodes(value: Any) -> Iterator[dict[str, Any]]:
+    """Yield official NBA gameCardFeed / leagueSchedule game dicts from __NEXT_DATA__."""
+    if isinstance(value, list):
+        for child in value:
+            yield from _nba_game_nodes(child)
+    elif isinstance(value, dict):
+        if (
+            value.get("gameId")
+            and isinstance(value.get("homeTeam"), dict)
+            and isinstance(value.get("awayTeam"), dict)
+            and (value.get("gameTimeUtc") or value.get("gameDateTimeUTC"))
+        ):
+            yield value
+        for child in value.values():
+            if isinstance(child, dict | list):
+                yield from _nba_game_nodes(child)
+
+
+def _nba_status(raw_status: Any, status_text: str) -> SportsStatus:
+    text_low = status_text.lower()
+    if "postponed" in text_low or "ppd" in text_low:
+        return "postponed"
+    if "cancel" in text_low:
+        return "cancelled"
+    if "resched" in text_low:
+        return "rescheduled"
+    if raw_status == 1 or str(raw_status) == "1":
+        return "scheduled"
+    if raw_status == 2 or str(raw_status) == "2":
+        return "live"
+    if raw_status == 3 or str(raw_status) == "3" or "final" in text_low:
+        return "completed"
+    return "unknown"
+
+
+def _nba_team_label(team: dict[str, Any]) -> str:
+    city = _plain(team.get("teamCity"), 80)
+    name = _plain(team.get("teamName"), 120)
+    if city and name and city.casefold() not in name.casefold():
+        return f"{city} {name}"[:200]
+    return name or city
+
+
+def _nba_card_event(game: dict[str, Any], base: str) -> ExtractedMatch | None:
+    away = _nba_team_label(game["awayTeam"])
+    home = _nba_team_label(game["homeTeam"])
+    if not away or not home or away.casefold() == home.casefold():
+        return None
+    original_id = _original_id(game.get("gameId"))
+    if not original_id:
+        return None
+    raw_utc = _plain(game.get("gameTimeUtc") or game.get("gameDateTimeUTC"), 100)
+    starts_at = aware_datetime(raw_utc)
+    status_text = _plain(game.get("gameStatusText"), 80)
+    status = _nba_status(game.get("gameStatus"), status_text)
+    if starts_at is None and status in {"scheduled", "rescheduled"}:
+        status = "unknown"
+    venue = _plain(game.get("arenaName"), 255) or None
+    share_url = _clean_url(game.get("shareUrl"), base, fallback=False) or base
+    return ExtractedMatch(
+        share_url,
+        original_id,
+        "Basketball",
+        "NBA",
+        away,
+        home,
+        starts_at,
+        "UTC" if starts_at else None,
+        status,
+        venue,
+        reported_date=raw_utc or None,
+        reported_time=status_text or None,
+    )
 
 
 def structured_matches(payloads: list[Any], url: str) -> list[ExtractedMatch]:
-    events = []
+    now = datetime.now(UTC)
+    events: dict[str, ExtractedMatch] = {}
     for payload in payloads:
         for event in _event_nodes(payload):
             if match := _schema_event(event, url):
-                events.append(match)
-                if len(events) >= MAX_SPORTS_ITEMS:
-                    return events
-    return events
+                events[match.original_id] = match
+        for game in _nba_game_nodes(payload):
+            if match := _nba_card_event(game, url):
+                events.setdefault(match.original_id, match)
+
+    def priority(match: ExtractedMatch) -> tuple[int, float]:
+        # Cap only after sorting. An archive can precede the entire upcoming schedule.
+        if not match.starts_at:
+            return (2, 0)
+        if match.starts_at < now:
+            return (3, -match.starts_at.timestamp())
+        upcoming = match.status in {"scheduled", "rescheduled"}
+        return (0 if upcoming else 1, match.starts_at.timestamp())
+
+    return sorted(events.values(), key=priority)[:MAX_SPORTS_ITEMS]
 
 
 def extract_sports(response: FetchedResponse) -> list[ExtractedMatch]:

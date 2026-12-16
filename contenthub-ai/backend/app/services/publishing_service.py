@@ -223,6 +223,12 @@ class PublishingService:
         medium = mediums.resolve_social_medium(profile.medium_id)
         if medium is None:
             return None
+        # Weekly planning reserves the post's quota before it has a database ID.
+        # Exclude that one slot as well as any schedule already owned by the post.
+        weekly = (
+            mediums.repo.reservation_by_key(medium.id, f"weekly_social:{post.dedupe_key}")
+            if post.dedupe_key else None
+        )
         try:
             mediums.check_quota(
                 medium.id,
@@ -230,6 +236,9 @@ class PublishingService:
                 self._social_post_type(post),
                 check_at,
                 exclude_key_prefix=f"social:{post.id}:",
+                exclude_reservation_id=(
+                    weekly.id if weekly and weekly.status in {"planned", "reserved"} else None
+                ),
             )
         except (ConflictError, ValidationAppError) as exc:
             return exc.detail
@@ -258,6 +267,10 @@ class PublishingService:
         when_aware = ensure_utc(scheduled_at) or utc_now()
         prefix = f"social:{post.id}:"
         mediums.cancel_reservations_for_prefix(medium.id, prefix, commit=False)
+        if post.dedupe_key:
+            mediums.cancel_reservations_for_prefix(
+                medium.id, f"weekly_social:{post.dedupe_key}", commit=False
+            )
         reservation = mediums.reserve(
             medium.id,
             post.website_id,

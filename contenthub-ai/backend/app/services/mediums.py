@@ -670,6 +670,7 @@ class MediumService:
         scheduled_at: datetime,
         *,
         exclude_key_prefix: str | None = None,
+        exclude_reservation_id: int | None = None,
     ) -> None:
         if post_type not in POST_TYPES:
             raise ValidationAppError("Choose a backlink or random posting type.")
@@ -683,7 +684,9 @@ class MediumService:
         bounds = _bounds(day)
         win_start, win_end = _reservation_window(bounds)
         rows = self.repo.reservations_for_window(
-            medium_id, win_start, win_end, exclude_key_prefix=exclude_key_prefix
+            medium_id, win_start, win_end,
+            exclude_key_prefix=exclude_key_prefix,
+            exclude_reservation_id=exclude_reservation_id,
         )
         self._ensure_quota_available(
             medium=medium,

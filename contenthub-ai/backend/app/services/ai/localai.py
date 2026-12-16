@@ -438,6 +438,7 @@ class LocalAiProvider:
         timeout_seconds: int = 30,
         json_schema: dict[str, Any] | None = None,
         schema_name: str = "structured_response",
+        enable_thinking: bool | None = None,
     ) -> tuple[str, ProviderGenerationResult]:
         headers = {"Content-Type": "application/json"}
         if api_key:
@@ -471,6 +472,8 @@ class LocalAiProvider:
             **base_payload,
             "response_format": {"type": "json_object"},
         }
+        if enable_thinking is not None:
+            payload["chat_template_kwargs"] = {"enable_thinking": enable_thinking}
         started = time.monotonic()
         try:
             try:
@@ -483,7 +486,10 @@ class LocalAiProvider:
                     timeout_seconds=timeout_seconds,
                 )
             except httpx.HTTPStatusError as exc:
-                if json_schema is None or exc.response.status_code not in {400, 422}:
+                if (
+                    (json_schema is None and enable_thinking is None)
+                    or exc.response.status_code not in {400, 422}
+                ):
                     raise
                 response = self._request(
                     base_url,
@@ -555,6 +561,7 @@ class LocalAiProvider:
         timeout_seconds: int = 30,
         json_schema: dict[str, Any] | None = None,
         schema_name: str = "structured_response",
+        enable_thinking: bool | None = None,
     ) -> str:
         raw, _ = self._chat_json_with_result(
             base_url=base_url,
@@ -567,6 +574,7 @@ class LocalAiProvider:
             timeout_seconds=timeout_seconds,
             json_schema=json_schema,
             schema_name=schema_name,
+            enable_thinking=enable_thinking,
         )
         return raw
 

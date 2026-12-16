@@ -1003,6 +1003,15 @@ class WordPressComService:
             get_topic = getattr(self.editorial_repo, "get_topic", None)
             topic = get_topic(article.website_id, article.topic_id) if get_topic else None
         if (
+            topic and (getattr(topic, "brief_json", None) or {}).get("match_content_hash")
+            and not self.editorial_repo.topic_reference_is_current(
+                topic, publication_at=scheduled_utc
+            )
+        ):
+            from app.services.match_eligibility import MATCH_REVIEW_MESSAGE
+
+            raise ConflictError(MATCH_REVIEW_MESSAGE, code="MATCH_REVIEW_REQUIRED")
+        if (
             topic is not None
             and topic.reservation_id
             and record is not None

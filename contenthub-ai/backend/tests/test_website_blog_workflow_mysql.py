@@ -160,6 +160,9 @@ def test_website_blog_reservation_approval_and_scheduled_publication(
             semantic_review.setattr(
                 service, "_research_category_candidates", lambda **_kwargs: ([], None)
             )
+            semantic_review.setattr(
+                service, "_prepare_planned_candidates", lambda **_kwargs: []
+            )
             shortage = service.generate_week(other.id, monday)
             assert shortage.planned_article_count == 0
             assert shortage.shortage_count == 1

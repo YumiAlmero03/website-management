@@ -144,6 +144,10 @@ HANDLER_CATALOG = {
         "Scheduled website blog publication",
         "Run due approved website blog jobs through a verified integration.",
     ),
+    "planned_keywords_generate": HandlerDefinition(
+        "Planned keyword generation",
+        "Generate 10 unused planned keywords from active Blog Categories using LocalAI.",
+    ),
     "daily_report": HandlerDefinition(
         "Daily activity report",
         "Collect the day's recorded website activity.",
@@ -369,6 +373,23 @@ class HandlerRegistry:
                     "ready": False,
                     "reason": "Verify a Google Search Console property integration first.",
                 }
+        if kind == "planned_keywords_generate":
+            from app.services.editorial.blog_category_service import BlogCategoryService
+            from app.services.editorial.blog_keyword_research import BlogKeywordResearchService
+
+            if not BlogCategoryService(self.db, self.settings).list_active_approved(website_id):
+                return {
+                    "ready": False,
+                    "reason": (
+                        "Add or approve at least one active Blog Category under "
+                        "Websites > Settings & Brand Profile > Blog Generation."
+                    ),
+                }
+            if BlogKeywordResearchService(self.db, self.settings)._resolve_localai_config() is None:
+                return {
+                    "ready": False,
+                    "reason": "Configure and enable a LocalAI provider in AI Management.",
+                }
         return {"ready": True, "reason": None}
 
     def dry_run(self, kind: str, website_id: int) -> dict[str, Any]:
@@ -409,6 +430,8 @@ class HandlerRegistry:
                 return self._website_blog_prepare(site, run_id)
             if kind == "website_blog_publish":
                 return self._website_blog_publish(site)
+            if kind == "planned_keywords_generate":
+                return self._planned_keywords_generate(site, run_id)
             if kind == "daily_report":
                 return self._report(site)
             if kind in _SOURCE_JOBS:
@@ -1085,6 +1108,34 @@ class HandlerRegistry:
             processed=len(jobs), succeeded=published,
             failed=sum(job.status in {"failed", "verification_required"} for job in jobs),
             api_calls=None,
+        )
+
+    def _planned_keywords_generate(self, site: Website, run_id: int) -> dict[str, Any]:
+        from app.services.editorial.blog_keyword_research import BlogKeywordResearchService
+
+        job = self.db.get(AutomationJob, run_id)
+        params = job.parameters if job and isinstance(job.parameters, dict) else {}
+        raw_count = params.get("count", 10)
+        try:
+            count = max(1, min(int(raw_count), 30))
+        except (TypeError, ValueError):
+            count = 10
+        res = BlogKeywordResearchService(self.db, self.settings).generate_planned_keywords(
+            site.id,
+            count=count,
+            user_id=None,
+        )
+        return _result(
+            res.message,
+            processed=len(res.added) + res.rejected_count,
+            succeeded=len(res.added),
+            skipped=res.rejected_count,
+            failed=0,
+            api_calls=0,
+            added_keywords=res.added,
+            planned_total=len(res.planned_keywords),
+            categories_used=res.categories_used,
+            inventory_warning=res.inventory_warning,
         )
 
     def _article_publish(self, site: Website) -> dict[str, Any]:

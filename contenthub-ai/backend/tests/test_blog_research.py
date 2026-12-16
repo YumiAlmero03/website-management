@@ -40,7 +40,7 @@ def research(test_settings: Settings, monkeypatch: pytest.MonkeyPatch) -> BlogRe
     service.sources.repo = Mock()
     service.sources.repo.list_sources.return_value = []
     service.sources.repo.list_items.return_value = []
-    service.sources.repo.list_matches.return_value = []
+    service.sources.repo.upcoming_matches.return_value = []
     service.sources.refresh_for_website = Mock()
     service.contents = Mock()
     service.contents.list_recent_for_website.return_value = []
@@ -223,7 +223,7 @@ def _match(**changes: object) -> SportsScheduleItem:
             "league": "Philippine Basketball Association",
             "team_a": "Barangay Ginebra San Miguel",
             "team_b": "Magnolia Chicken Timplados Hotshots",
-            "starts_at": datetime(2026, 12, 7, 11),
+            "starts_at": datetime(2026, 12, 8, 11),
             "source_timezone": "Asia/Manila",
             "status": "scheduled",
             "venue": "Smart Araneta Coliseum",
@@ -234,7 +234,8 @@ def _match(**changes: object) -> SportsScheduleItem:
 
 def _sports_topic(research: BlogResearchService, **changes: object) -> BlogResearchResult:
     data = {
-        "title": "Ginebra vs. Magnolia PBA prediction tonight",
+        "title": "Ginebra vs. Magnolia PBA prediction tomorrow",
+        "publication_at": NOW,
         "primary_keyword": "Ginebra vs Magnolia",
         **changes,
     }
@@ -248,13 +249,14 @@ def test_sports_uses_relevant_configured_fixture_and_flags_missing_statistics(
         _source(1, name="PBA Official Schedule", source_type="sports_schedule"),
         _source(2, name="NBA Official Schedule", source_type="sports_schedule"),
     ]
-    research.sources.repo.list_matches.return_value = [
+    research.sources.repo.upcoming_matches.return_value = [
         _match(team_b="San Miguel Beermen"),
         _match(starts_at=datetime(2026, 12, 9, 11)),
         _match(),
     ]
     research.sources.repo.item.return_value = _item(
         title="Barangay Ginebra vs. Magnolia",
+        id=22, source_id=1, content_hash="version",
         extracted_text="Venue: Smart Araneta Coliseum\nStatus: scheduled",
         retrieval_method="http_schedule",
     )
@@ -269,17 +271,67 @@ def test_sports_uses_relevant_configured_fixture_and_flags_missing_statistics(
     [fixture] = result.references
     assert fixture["url"] == "https://www.pba.ph/schedule"
     assert fixture["retrieved_at"] == "2026-12-06T23:00:00+00:00"
-    assert fixture["facts"]["starts_at_manila"] == "2026-12-07T19:00:00+08:00"
-    assert fixture["facts"]["starts_at_utc"] == "2026-12-07T11:00:00+00:00"
-    research.sources.refresh_for_website.assert_called_once_with(4, source_ids={1})
+    assert fixture["facts"]["starts_at_manila"] == "2026-12-08T19:00:00+08:00"
+    assert fixture["facts"]["starts_at_utc"] == "2026-12-08T11:00:00+00:00"
+    assert fixture["facts"]["source_item_id"] == 22
+    research.sources.refresh_for_website.assert_not_called()
 
 
 def test_incomplete_sports_fixture_requires_review(research: BlogResearchService) -> None:
     research.sources.repo.list_sources.return_value = [
         _source(1, name="PBA Official Schedule", source_type="sports_schedule"),
     ]
-    research.sources.repo.list_matches.return_value = [_match(starts_at=None, status="unknown")]
+    research.sources.repo.upcoming_matches.return_value = [_match(starts_at=None, status="unknown")]
     result = _sports_topic(research)
     assert result.sports and not result.references
     assert "no confirmed date and time" in result.issues[0]
+    research.localai.evaluate_blog_context.assert_not_called()
+
+
+@pytest.mark.parametrize("league", ["NBA", "PBA"])
+@pytest.mark.parametrize("day", [15, 16, 17, 18])
+def test_planned_manila_day_controls_nearest_match(
+    research: BlogResearchService, league: str, day: int,
+) -> None:
+    source = _source(1, name=league, source_type="sports_schedule", instructions="Write briefly.")
+    research.sources.repo.list_sources.return_value = [source]
+    research.sources.repo.upcoming_matches.return_value = [
+        _match(league=league, starts_at=datetime(2026, 12, day + 2, 3)),
+        _match(league=league, starts_at=datetime(2026, 12, day, 15, 59)),
+        _match(league=league, starts_at=datetime(2026, 12, day, 16), status="rescheduled"),
+    ]
+    research.sources.repo.item.return_value = _item(
+        source_id=1, id=32, content_hash="abc", retrieval_method="localai_schedule",
+    )
+    research.localai.evaluate_blog_context.return_value = _provider_result({"references": []})
+    result = _sports_topic(
+        research, title=f"{league} match preview", primary_keyword=league,
+        publication_at=datetime(2026, 12, day - 1, 16),
+    )
+    assert result.references[0]["facts"]["starts_at_manila"] == (
+        f"2026-12-{day + 1}T00:00:00+08:00"
+    )
+    assert result.generation_instructions == "Write briefly."
+
+
+@pytest.mark.parametrize("cause", ["today", "stale", "unscheduled", "omitted", "reserved"])
+def test_invalid_blog_match_waits_without_provider(
+    research: BlogResearchService, cause: str,
+) -> None:
+    source = _source(1, name="PBA", source_type="sports_schedule")
+    if cause == "omitted":
+        source.last_success_at = NOW
+    research.sources.repo.list_sources.return_value = [source]
+    research.sources.repo.upcoming_matches.return_value = [_match()]
+    research.sources.repo.item.return_value = _item(
+        id=2, source_id=1, retrieved_at=NOW - timedelta(days=8 if cause == "stale" else 1),
+    )
+    research.sources.repo.reserved_blog_matches.return_value = {2} if cause == "reserved" else set()
+    when = NOW + timedelta(days=1) if cause == "today" else NOW
+    result = _sports_topic(
+        research, article_id=5, publication_at=None if cause == "unscheduled" else when,
+        title="Ginebra vs Magnolia PBA preview",
+    )
+    assert result.awaiting_source_update
+    assert result.issues and not result.references
     research.localai.evaluate_blog_context.assert_not_called()

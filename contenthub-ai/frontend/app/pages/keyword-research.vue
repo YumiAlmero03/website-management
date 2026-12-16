@@ -659,7 +659,10 @@ async function updateTopicStatus(topic: Topic, status: string) {
     })
     if (id === websiteId.value) {
       topics.value = topics.value.map(item => item.id === saved.id ? saved : item)
-      if (saved.status === 'approved') {
+      if (topic.status === 'awaiting_source_update' && saved.status === 'planned') {
+        toast.add({ title: 'Match verified. Review the planned topic before approval.', color: 'success' })
+      }
+      else if (saved.status === 'approved') {
         toast.add({ title: 'Topic approved', color: 'success' })
       }
     }
@@ -1404,7 +1407,7 @@ onMounted(async () => {
                 @update:model-value="updateTopicStatus(topic, $event)"
               />
               <UButton
-                v-if="topic.status === 'awaiting_source_update'"
+                v-if="topic.status === 'awaiting_source_update' && topic.post_type === 'random_post'"
                 size="xs"
                 color="neutral"
                 variant="outline"
@@ -1415,7 +1418,7 @@ onMounted(async () => {
                 Edit topic
               </UButton>
               <UButton
-                v-if="topic.status === 'needs_review'"
+                v-if="topic.status === 'needs_review' || (topic.status === 'awaiting_source_update' && topic.post_type !== 'random_post')"
                 size="xs"
                 color="primary"
                 variant="soft"

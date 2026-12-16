@@ -31,9 +31,15 @@ from app.services.editorial.weekly_blog_service import (
     keyword_identity,
     local_utc,
 )
+from app.services.match_eligibility import (
+    ELIGIBLE_STATUSES,
+    MATCH_REVIEW_MESSAGE,
+    first_eligible_start,
+)
 from app.services.scanner.url_normalizer import hash_url, is_same_site, normalize_url
 
 if TYPE_CHECKING:
+    from app.repositories.editorial_repo import EditorialRepositoryProtocol
     from app.services.ai.generation_service import AiGenerationService
     from app.services.editorial.editorial_service import EditorialService
 
@@ -79,6 +85,7 @@ class WebsiteBlogPublication:
         validate_website_blog(
             site, article, slot, self.editorial.ai_generation_service, reference_time=stamp,
         )
+        article.topic.target_publish_at = stamp
         config = self.repo.settings(website_id)
         profile_id = config.publishing_profile_id if config else None
         publishing = self.editorial.article_publishing_service
@@ -149,12 +156,19 @@ class WebsiteBlogPublication:
         article, slot = self._article_and_slot(website_id, article_id)
         job = self._editable_job(slot)
         stamp = self._reserve_time(site, slot, scheduled_at)
-        if slot.approved_revision_id:
-            if self.repo.latest_revision_id(article.id) != slot.approved_revision_id:
-                raise ConflictError("Approve the current revision before rescheduling.")
-            issues = reference_issues(article, article.blog_generation_json or {}, as_of=stamp)
+        if (
+            slot.approved_revision_id
+            and self.repo.latest_revision_id(article.id) != slot.approved_revision_id
+        ):
+            raise ConflictError("Approve the current revision before rescheduling.")
+        if slot.approved_revision_id or article.body_html.strip() or has_match_reference(article):
+            issues = reference_issues(
+                article, article.blog_generation_json or {}, as_of=stamp,
+                repository=self.editorial.editorial_repo,
+            )
             if issues:
                 raise ValidationAppError(issues[0])
+        article.topic.target_publish_at = stamp
         if job:
             if not slot.approved_revision_id:
                 raise ConflictError("Approve the article before rescheduling its publishing job.")
@@ -264,7 +278,18 @@ class WebsiteBlogPublication:
             raise ConflictError("Approve the current revision before recording publication.")
         if not valid_article_url(url) or not is_same_site(url, site.domain):
             raise ValidationAppError("Enter the actual published URL on the registered website.")
-        validate_website_blog(site, article, slot, self.editorial.ai_generation_service)
+        try:
+            validate_website_blog(site, article, slot, self.editorial.ai_generation_service)
+        except ValidationAppError as exc:
+            if exc.code == "MATCH_REVIEW_REQUIRED":
+                slot.approved_revision_id = None
+                slot.error_message = MATCH_REVIEW_MESSAGE
+                slot.reservation_status = "needs_review"
+                self.editorial.editorial_repo.save_article(
+                    article, {"status": "needs_review"}, user_id=user_id,
+                    change_note=MATCH_REVIEW_MESSAGE,
+                )
+            raise
         now = utc_now_naive()
         record = self.editorial.editorial_repo.create_publication_record(
             {
@@ -316,50 +341,63 @@ def validate_website_blog(
             body_html=article.body_html, body_markdown=article.body_markdown,
         ) + bans.check_keyword(article.focus_keyphrase)
     ))
-    issues.extend(reference_issues(article, generation, as_of=reference_time))
+    stamp = reference_time or max(slot.scheduled_at or slot.planned_at, utc_now_naive())
+    current = reference_issues(article, generation, as_of=stamp, repository=ai.editorial_repo)
+    if MATCH_REVIEW_MESSAGE in current:
+        raise ValidationAppError(MATCH_REVIEW_MESSAGE, code="MATCH_REVIEW_REQUIRED")
+    issues.extend(current)
     if issues:
         raise ValidationAppError(" ".join(dict.fromkeys(issues))[:2000])
 
 
+def has_match_reference(article: EditorialArticle) -> bool:
+    return any(
+        row.get("source_kind") == "sports_schedule"
+        for row in (getattr(article, "blog_generation_json", None) or {}).get("references") or []
+    )
+
+
 def reference_issues(
     article: EditorialArticle, generation: dict[str, Any], *, as_of: datetime | None = None,
+    repository: EditorialRepositoryProtocol | None = None,
 ) -> list[str]:
     now = ensure_utc(as_of or utc_now_naive())
     required, sport = research_requirements(
-        article.title, article.focus_keyphrase, article.topic.article_type, now=now,
+        article.title, getattr(article, "focus_keyphrase", "") or "",
+        getattr(getattr(article, "topic", None), "article_type", "") or "", now=now,
     )
+    references = generation.get("references") or []
+    fixtures = [row for row in references if row.get("source_kind") == "sports_schedule"]
+    if sport or fixtures:
+        if not fixtures or repository is None:
+            return [MATCH_REVIEW_MESSAGE]
+        for row in fixtures:
+            facts = row.get("facts") or {}
+            try:
+                kickoff = ensure_utc(datetime.fromisoformat(str(facts.get("starts_at_utc"))))
+            except ValueError:
+                return [MATCH_REVIEW_MESSAGE]
+            if (
+                facts.get("status") not in ELIGIBLE_STATUSES
+                or kickoff.replace(tzinfo=None) < first_eligible_start(now)
+                or re.search(r"\b(?:today|tonight)\b", article.title, re.I)
+                or (
+                    re.search(r"\btomorrow\b", article.title, re.I)
+                    and as_local_date(kickoff) != as_local_date(now) + timedelta(days=1)
+                )
+                or not repository.match_reference_is_current(facts, article.website_id, 0, now)
+            ):
+                return [MATCH_REVIEW_MESSAGE]
+        return []
     if not required:
         return []
-    references = generation.get("references") or []
     for row in references:
         try:
             retrieved_at = ensure_utc(datetime.fromisoformat(str(row.get("retrieved_at"))))
         except ValueError:
             continue
-        if not now - timedelta(days=7) <= retrieved_at <= now:
-            continue
-        if not sport:
+        if now - timedelta(days=7) <= retrieved_at <= now:
             return []
-        if row.get("source_kind") != "sports_schedule":
-            continue
-        facts = row.get("facts") or {}
-        if facts.get("status") not in {"upcoming", "scheduled"}:
-            continue
-        try:
-            kickoff = ensure_utc(datetime.fromisoformat(str(facts.get("starts_at_utc"))))
-        except ValueError:
-            continue
-        if kickoff <= now:
-            continue
-        kickoff_day, publication_day = as_local_date(kickoff), as_local_date(now)
-        tomorrow = re.search(r"\btomorrow\b", article.title, re.I)
-        if tomorrow and kickoff_day != publication_day + timedelta(days=1):
-            continue
-        if not tomorrow and re.search(r"\b(?:today|tonight)\b", article.title, re.I) and (
-            kickoff_day != publication_day
-        ):
-            continue
-        return []
     return ["Refresh time-sensitive references and review the article before publication."]
 
 

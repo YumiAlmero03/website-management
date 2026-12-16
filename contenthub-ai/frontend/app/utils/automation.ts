@@ -27,6 +27,7 @@ export const automationLabels: Record<AutomationKind, string> = {
   article_publish: 'Article publishing',
   website_blog_prepare: 'Weekly website blog generation',
   website_blog_publish: 'Scheduled website blog publication',
+  planned_keywords_generate: 'Planned keyword generation',
   daily_report: 'Daily activity report',
   content_source_refresh: 'Content source refresh',
   sports_schedule_sync: 'Sports schedule sync',

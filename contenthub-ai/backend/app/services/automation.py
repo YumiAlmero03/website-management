@@ -31,7 +31,12 @@ from app.services.monitoring.resource_slots import occupied_slots
 
 logger = get_logger("automation")
 SessionFactory = Callable[[], Session]
-AI_KINDS = {"social_drafts", "article_generate", "website_blog_prepare"}
+AI_KINDS = {
+    "social_drafts",
+    "article_generate",
+    "website_blog_prepare",
+    "planned_keywords_generate",
+}
 PUBLISH_KINDS = {"social_publish", "article_publish", "website_blog_publish"}
 WEBSITE_BLOG_KINDS = {"website_blog_prepare", "website_blog_publish"}
 REPLAY_SAFE = {
@@ -53,6 +58,7 @@ REPLAY_SAFE = {
     "backlink_index_recheck",
     "website_blog_prepare",
     "website_blog_publish",
+    "planned_keywords_generate",
 }
 ACTIVE = {"pending", "scheduled", "queued", "running", "deferred", "needs_verification"}
 

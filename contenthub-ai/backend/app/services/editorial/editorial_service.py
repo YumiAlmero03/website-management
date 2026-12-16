@@ -23,7 +23,7 @@ from app.config import Settings
 from app.core.exceptions import ConflictError, NotFoundError, ValidationAppError
 from app.core.logging import get_logger
 from app.models.backlink_indexing import BacklinkRecord
-from app.models.base import utc_now_naive
+from app.models.base import ensure_utc, utc_now_naive
 from app.models.editorial import (
     ArticlePublicationRecord,
     EditorialArticle,
@@ -2897,6 +2897,7 @@ class EditorialService:
                     if (
                         src.source_url
                         and src.source_type in SUPPORTED_TYPES
+                        and src.source_type != "sports_schedule"
                         and not src.record_fetch_instructions
                     ):
                         sources_by_id.setdefault(src.id, src)
@@ -2919,7 +2920,6 @@ class EditorialService:
             sources_by_id.values(),
             key=lambda src: (
                 int(existing_counts.get(src.id, 0)) > 0,
-                0 if src.source_type == "sports_schedule" else 1,
                 src.id,
             ),
         )
@@ -3632,9 +3632,11 @@ class EditorialService:
                 raise ConflictError(MATCH_REVIEW_MESSAGE)
             return None
         source_id = reference.get("source_id")
-        if not source_id or not self.editorial_repo.medium_sources(
-            website_id, medium_id, source_id
-        ):
+        sources = (
+            self.editorial_repo.medium_sources(website_id, medium_id, source_id)
+            if source_id else []
+        )
+        if not sources or sources[0].source_type != "sports_schedule":
             raise ConflictError(MATCH_REVIEW_MESSAGE)
         items = self.editorial_repo.available_source_items(
             [source_id], medium_id, utc_now_naive() - timedelta(days=7),
@@ -3691,11 +3693,15 @@ class EditorialService:
             for row in self.editorial_repo.list_opportunities(website_id, limit=25)
             if row.status in {"suggested", "accepted", "saved"}
         ][:8]
-        sources = [
-            source
-            for source in self.editorial_repo.medium_sources(website_id, medium.id if medium else 0)
-            if source.source_type != "sports_schedule"
-        ][:5]
+        assigned = self.editorial_repo.medium_sources(website_id, medium.id if medium else 0)
+        sources = [source for source in assigned if source.source_type != "sports_schedule"][:5]
+        if post_type == "random_post" and assigned and not sources:
+            return {
+                "items": [],
+                "used_localai": False,
+                "model_name": None,
+                "message": "Choose a publication date in the planner to select eligible matches.",
+            }
 
         is_editorial_medium = (
             medium is not None and getattr(medium, "category", None) == "editorial"
@@ -4241,6 +4247,14 @@ class EditorialService:
             self._validate_topic_transition(topic.status, data["status"])
         if data.get("target_publish_at"):
             data["target_publish_at"] = self._to_utc_naive(data["target_publish_at"])
+        if (
+            is_blog_planner_topic(topic)
+            and "target_publish_at" in data
+            and data["target_publish_at"] != topic.target_publish_at
+        ):
+            article = self.editorial_repo.get_article_for_topic(website_id, topic_id)
+            if article is not None:
+                self._validate_article_match(article, data["target_publish_at"], rescheduling=True)
         if getattr(topic, "post_type", None) == "random_post" and topic.content_source_id:
             if "brief" in data:
                 # A client edit cannot replace the evidence pinned by the planner.
@@ -4510,11 +4524,13 @@ class EditorialService:
         topic = self.editorial_repo.get_topic(website_id, topic_id)
         if topic is None:
             raise NotFoundError(f"Editorial topic #{topic_id} not found.")
-        if topic.status not in {"approved", "needs_review"}:
+        if topic.status not in {"approved", "needs_review", "awaiting_source_update"}:
             raise ConflictError("Approve the editorial topic before creating an article.")
         existing = self.editorial_repo.get_article_for_topic(website_id, topic_id)
-        if topic.status == "needs_review" and existing is None:
+        if topic.status != "approved" and existing is None:
             raise ConflictError("Approve the editorial topic before creating an article.")
+        if existing is not None and topic.status == "awaiting_source_update":
+            return existing
         article = existing or self.editorial_repo.save_article(
             None,
             {
@@ -4692,6 +4708,8 @@ class EditorialService:
         request_status = data.get("status")
         if request_status == "approved":
             raise ValidationAppError("Use the explicit article approval action.")
+        if request_status == "awaiting_source_update" and article.status != request_status:
+            raise ValidationAppError("Only source validation can mark a draft as waiting.")
         slot = None
         if managed:
             from app.services.editorial.website_blog_publication import WebsiteBlogPublication
@@ -4714,7 +4732,10 @@ class EditorialService:
                     status = article.status
         generation = getattr(article, "blog_generation_json", None)
         if status != "archived":
-            if violations or (generation and generation.get("issues")):
+            if article.status == "awaiting_source_update":
+                # Saving metadata on an empty draft must leave the explicit retry available.
+                status = "needs_review" if body_markdown else "awaiting_source_update"
+            elif violations or (generation and generation.get("issues")):
                 status = "needs_review"
             elif status == "needs_review" and previous_bans:
                 status = "draft"
@@ -4855,6 +4876,7 @@ class EditorialService:
             raise NotFoundError(f"Editorial article #{article_id} not found.")
         if article.status not in {"pending_review", "draft", "needs_review"}:
             raise ConflictError(f"Article cannot be approved while it is '{article.status}'.")
+        self._validate_article_match(article, scheduled_at)
         body = article.body_html or article.body_markdown
         if not BeautifulSoup(body, "html.parser").get_text(" ", strip=True):
             raise ValidationAppError("Add article content before approving it.")
@@ -4892,6 +4914,51 @@ class EditorialService:
         )
         self._maybe_enqueue_article_auto_publish(saved)
         return saved
+
+    def _validate_article_match(
+        self,
+        article: EditorialArticle,
+        scheduled_at: datetime | None = None,
+        *,
+        rescheduling: bool = False,
+        manual: bool = False,
+    ) -> None:
+        """Approval and manual publication do not go through the publishing worker."""
+        from app.services.editorial.website_blog_publication import (
+            has_match_reference,
+            reference_issues,
+        )
+
+        topic = getattr(article, "topic", None)
+        if topic is None:
+            return
+        if not rescheduling and getattr(topic, "status", None) == "awaiting_source_update":
+            raise ConflictError(MATCH_REVIEW_MESSAGE)
+        medium_match = getattr(topic, "medium_id", None) and (
+            getattr(topic, "brief_json", None) or {}
+        ).get("match_content_hash")
+        if not medium_match and not has_match_reference(article):
+            return
+        if manual and article.status != "approved":
+            raise ConflictError("Approve the article before recording a match preview.")
+        when = ensure_utc(scheduled_at if rescheduling else scheduled_at or topic.target_publish_at)
+        if when is None:
+            raise ConflictError("Choose a publication time for this match.")
+        when = max(when.replace(tzinfo=None), utc_now_naive())
+        if medium_match:
+            valid = self.editorial_repo.topic_reference_is_current(topic, publication_at=when)
+        else:
+            valid = not reference_issues(
+                article, article.blog_generation_json or {},
+                as_of=when, repository=self.editorial_repo,
+            )
+        if not valid:
+            if manual:
+                self.editorial_repo.save_article(
+                    article, {"status": "needs_review"}, user_id=None,
+                    change_note=MATCH_REVIEW_MESSAGE,
+                )
+            raise ConflictError(MATCH_REVIEW_MESSAGE, code="MATCH_REVIEW_REQUIRED")
 
     def _article_banned_words(self, article: EditorialArticle) -> list[dict[str, Any]]:
         active_bans = banned_words_for_repository(self.editorial_repo)
@@ -5186,15 +5253,18 @@ class EditorialService:
         topic_id = getattr(article, "topic_id", None)
         topic = self.editorial_repo.get_topic(website_id, topic_id) if topic_id else None
         medium_id = getattr(topic, "medium_id", None)
-        if medium_id:
+        if not medium_id:
+            self._validate_article_match(article, manual=True)
+        else:
             if article.status != "approved" or not topic.reservation_id:
                 raise ConflictError("Approve the article and reserve its medium slot first.")
-            if getattr(topic, "post_type", None) == "random_post" and (
-                not self.editorial_repo.topic_reference_is_current(
-                    topic, publication_at=utc_now_naive()
-                )
-            ):
-                raise ConflictError(MATCH_REVIEW_MESSAGE)
+            if getattr(topic, "post_type", None) == "random_post":
+                if (topic.brief_json or {}).get("match_content_hash"):
+                    self._validate_article_match(article, manual=True)
+                elif not self.editorial_repo.topic_reference_is_current(
+                    topic, publication_at=utc_now_naive(),
+                ):
+                    raise ConflictError(MATCH_REVIEW_MESSAGE)
             self._mediums().validate_assignment(
                 medium_id, website_id, expected_category="editorial"
             )
