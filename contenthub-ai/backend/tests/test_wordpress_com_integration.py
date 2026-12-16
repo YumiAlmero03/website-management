@@ -1484,3 +1484,169 @@ def test_global_scope_requires_an_explicit_retry_and_matches_the_medium_site(rel
     assert posts_tokens == ["Bearer scoped-token", "Bearer global-token"]
 
 
+def test_wordpress_com_unreadable_secret_key_mismatch_recovery() -> None:
+    old_key = Fernet.generate_key().decode()
+    active_key = Fernet.generate_key().decode()
+    settings = _make_settings(active_key)
+    settings_repo = _MemorySettingsRepo()
+    # Also seed an unreadable legacy global client secret to verify fallback does not crash.
+    _seed_wp_credentials(settings_repo, old_key)
+
+    editorial_repo = _MemoryEditorialRepo(active_key)
+    old_ciphertext = encrypt_secret(
+        json.dumps({"client_secret": "old-secret", "access_token": "old-token"}),
+        old_key,
+    )
+    editorial_repo.create_profile(
+        {
+            "website_id": 7,
+            "medium_id": 6,
+            "platform": "wordpress_com",
+            "name": "Editorial WP Blog",
+            "destination_url": "https://editorial.wordpress.com",
+            "api_url": None,
+            "account_id": "123456789",
+            "encrypted_credentials": old_ciphertext,
+            "settings_json": {
+                "client_id": "wp-client-old",
+                "has_client_secret": True,
+                "has_access_token": True,
+                "timezone": "Asia/Manila",
+                "default_categories": [10],
+                "default_tags": [20],
+                "granted_scopes": list(WP_SCOPES),
+            },
+            "enabled": True,
+            "auto_publish_enabled": False,
+            "connection_status": "connected",
+            "last_verified_at": utc_now_naive(),
+        }
+    )
+    service = WordPressComService(
+        db=_MemoryOAuthDb(),
+        settings=settings,
+        settings_repo=settings_repo,
+        editorial_repo=editorial_repo,
+        medium_service=_StubMediumService(),
+    )
+
+    # 1. Reading connection status must NOT crash with ConfigurationError.
+    status_payload = service.connection_status(6)
+    assert status_payload["connected"] is False
+    assert status_payload["has_client_secret"] is False
+    assert status_payload["credentials_unreadable"] is True
+    assert "APP_ENCRYPTION_KEY" in (status_payload["credential_warning"] or "")
+    assert status_payload["connection_status"] == "error"
+
+    # 2. Starting OAuth and testing connection raise actionable ValidationAppError (422), not 500.
+    with pytest.raises(ValidationAppError) as oauth_err:
+        service.begin_oauth(6, 7, user_id=5)
+    assert oauth_err.value.code == "WORDPRESS_SECRET_UNREADABLE"
+
+    with pytest.raises(ValidationAppError) as test_err:
+        service.test_connection(6)
+    assert test_err.value.code == "WORDPRESS_SECRET_UNREADABLE"
+    assert editorial_repo.profile.connection_status == "error"
+    assert editorial_repo.profile.enabled is False
+
+    # 3. Updating non-secret settings (blank client_secret) does NOT crash and preserves old blob.
+    partial = service.update_app_settings(6, client_id="wp-client-updated", timezone="Asia/Manila")
+    assert partial["client_id"] == "wp-client-updated"
+    assert partial["credentials_unreadable"] is True
+    assert editorial_repo.profile.encrypted_credentials == old_ciphertext
+
+    # 4. Entering a fresh client_secret overwrites the unreadable blob using the active key.
+    recovered = service.update_app_settings(
+        6,
+        client_id="wp-client-updated",
+        client_secret="fresh-wp-secret",
+        timezone="Asia/Manila",
+    )
+    assert recovered["credentials_unreadable"] is False
+    assert recovered["credential_warning"] is None
+    assert recovered["has_client_secret"] is True
+    assert recovered["connection_status"] == "disconnected"
+    decrypted = json.loads(
+        decrypt_secret(editorial_repo.profile.encrypted_credentials, active_key)
+    )
+    assert decrypted == {"client_secret": "fresh-wp-secret"}
+
+    # OAuth can now start cleanly with the freshly saved secret.
+    started = service.begin_oauth(6, 7, user_id=5)
+    assert "authorization_url" in started
+
+
+def test_wordpress_com_disconnect_clears_unreadable_credentials() -> None:
+    old_key = Fernet.generate_key().decode()
+    active_key = Fernet.generate_key().decode()
+    settings = _make_settings(active_key)
+    editorial_repo = _MemoryEditorialRepo(active_key)
+    _connected_profile(editorial_repo, old_key)
+    service = WordPressComService(
+        db=_MemoryOAuthDb(),
+        settings=settings,
+        settings_repo=_MemorySettingsRepo(),
+        editorial_repo=editorial_repo,
+        medium_service=_StubMediumService(),
+    )
+
+    disconnected = service.disconnect(6)
+    assert disconnected["connected"] is False
+    assert disconnected["credentials_unreadable"] is False
+    assert disconnected["has_client_secret"] is False
+    assert disconnected["connection_status"] == "disconnected"
+    assert editorial_repo.profile.encrypted_credentials is None
+
+
+def test_article_publishing_handles_unreadable_credentials_gracefully() -> None:
+    old_key = Fernet.generate_key().decode()
+    active_key = Fernet.generate_key().decode()
+    settings = _make_settings(active_key)
+    editorial_repo = _MemoryEditorialRepo(active_key)
+    profile = _connected_profile(editorial_repo, old_key)
+    editorial_repo.records.append(
+        SimpleNamespace(
+            id=99,
+            article_id=3,
+            profile_id=profile.id,
+            medium_id=6,
+            platform="wordpress_com",
+            external_id="555",
+            status="scheduled",
+            scheduled_at=utc_now_naive() - timedelta(minutes=1),
+            published_at=None,
+            published_url=None,
+            retry_count=0,
+            error_message=None,
+            response_json={},
+            job_id=None,
+        )
+    )
+    service = ArticlePublishingService(
+        settings=settings,
+        editorial_repo=editorial_repo,
+        website_repo=SimpleNamespace(get_by_id=lambda _id: SimpleNamespace(id=7, status="active")),
+        medium_service=_StubMediumService(),
+    )
+
+    with pytest.raises(ValidationAppError) as exc:
+        service.test_profile(7, profile.id)
+    assert exc.value.code == "CREDENTIALS_UNREADABLE"
+    assert profile.connection_status == "error"
+    assert profile.enabled is False
+
+    assert service.sync_wordpress_com_publications() == 0
+    assert editorial_repo.records[0].status == "reconciliation_required"
+
+    # Saving fresh credentials overwrites the unreadable blob cleanly.
+    updated = service.update_profile(
+        7,
+        profile.id,
+        {"credentials": {"access_token": "fresh-token"}},
+    )
+    assert updated.has_credentials is True
+    decrypted = json.loads(decrypt_secret(profile.encrypted_credentials, active_key))
+    assert decrypted == {"access_token": "fresh-token"}
+
+
+

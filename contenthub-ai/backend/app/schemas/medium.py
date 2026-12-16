@@ -183,6 +183,8 @@ class WordPressComMediumStatus(BaseModel):
     profile_id: int | None = None
     client_id: str | None = None
     has_client_secret: bool = False
+    credentials_unreadable: bool = False
+    credential_warning: str | None = None
     timezone: str = "Asia/Manila"
     site_id: str | None = None
     site_url: str | None = None

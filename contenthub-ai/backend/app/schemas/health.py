@@ -14,6 +14,23 @@ class HealthLiveResponse(BaseModel):
     timestamp: datetime
 
 
+class AppVersionResponse(BaseModel):
+    app_name: str
+    version: str
+    environment: str
+    timezone: str
+    git_commit: str | None = None
+    git_commit_short: str | None = None
+    git_branch: str | None = None
+    git_commit_message: str | None = None
+    git_commit_date: str | None = None
+    build_time: str | None = None
+    started_at: datetime
+    uptime_seconds: int
+    alembic_revision: str | None = None
+    server_time: datetime
+
+
 class DatabaseHealthInfo(BaseModel):
     connected: bool
     status: str

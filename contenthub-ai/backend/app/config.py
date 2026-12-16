@@ -28,6 +28,11 @@ class Settings(BaseSettings):
     app_env: str = "development"
     app_debug: bool = False
     app_timezone: str = "Asia/Manila"
+    app_git_commit: str = ""
+    app_git_branch: str = ""
+    app_git_commit_message: str = ""
+    app_git_commit_date: str = ""
+    app_build_time: str = ""
     app_url: str = "http://127.0.0.1:3100"
     api_base_url: str = "http://127.0.0.1:8100"
     backend_host: str = "127.0.0.1"

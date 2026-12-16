@@ -4,6 +4,11 @@ import { SIDEBAR_MODULES, type NavModuleItem } from '~/utils/navigation'
 
 const route = useRoute()
 const uiStore = useUiStore()
+const runtimeConfig = useRuntimeConfig()
+const sidebarCommitShort = computed(() => {
+  const commit = String(runtimeConfig.public.appGitCommit || '').trim()
+  return commit ? commit.slice(0, 7) : ''
+})
 
 function isActive(item: NavModuleItem): boolean {
   if (item.to === '/') {
@@ -141,9 +146,17 @@ function handleNavClick() {
     <!-- Footer metadata -->
     <div
       v-if="!uiStore.sidebarCollapsed || uiStore.mobileSidebarOpen"
-      class="border-t border-slate-200 px-3 py-2.5 text-[11px] text-slate-500 dark:border-slate-800 dark:text-slate-400"
+      class="flex items-center justify-between gap-2 border-t border-slate-200 px-3 py-2.5 text-[11px] text-slate-500 dark:border-slate-800 dark:text-slate-400"
     >
-      Private Single-Admin Instance
+      <span class="truncate">Private Single-Admin Instance</span>
+      <NuxtLink
+        to="/version"
+        class="shrink-0 font-mono text-[11px] text-teal-700 hover:underline dark:text-teal-400"
+        title="View deployment version"
+        @click="handleNavClick"
+      >
+        {{ sidebarCommitShort || `v${runtimeConfig.public.appVersion || '0.1.0'}` }}
+      </NuxtLink>
     </div>
   </aside>
 </template>

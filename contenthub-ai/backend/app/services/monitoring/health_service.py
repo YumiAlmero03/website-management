@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import os
+import subprocess
 from collections.abc import Callable
 from typing import Any
 
 import psutil
+from sqlalchemy import text
 
-from app.config import Settings
-from app.database import DatabaseDiagnostic, check_database_connection
+from app.config import PROJECT_ROOT, Settings
+from app.database import DatabaseDiagnostic, check_database_connection, get_engine
 from app.models.base import utc_now
 from app.schemas.health import (
+    AppVersionResponse,
     DatabaseHealthInfo,
     HealthLiveResponse,
     ResourceThresholdsInfo,
@@ -19,6 +22,34 @@ from app.schemas.health import (
 )
 
 STORAGE_SUBDIRS: tuple[str, ...] = ("images", "cache", "exports", "backups", "logs")
+_PROCESS_STARTED_AT = utc_now()
+
+
+def _run_git(args: list[str]) -> str | None:
+    try:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=PROJECT_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if proc.returncode == 0:
+            value = proc.stdout.strip()
+            return value or None
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return None
+
+
+def _read_alembic_revision() -> str | None:
+    try:
+        with get_engine().connect() as conn:
+            row = conn.execute(text("SELECT version_num FROM alembic_version LIMIT 1")).first()
+            return str(row[0]).strip() if row and row[0] else None
+    except Exception:
+        return None
 
 
 class HealthService:
@@ -27,9 +58,11 @@ class HealthService:
         *,
         settings: Settings,
         db_checker: Callable[[], DatabaseDiagnostic] | None = None,
+        alembic_revision_reader: Callable[[], str | None] | None = None,
     ) -> None:
         self.settings = settings
         self._db_checker = db_checker or (lambda: check_database_connection(settings=settings))
+        self._alembic_revision_reader = alembic_revision_reader or _read_alembic_revision
 
     def get_liveness(self) -> HealthLiveResponse:
         return HealthLiveResponse(
@@ -39,6 +72,41 @@ class HealthService:
             environment=self.settings.app_env,
             timezone=self.settings.app_timezone,
             timestamp=utc_now(),
+        )
+
+    def get_version_info(self) -> AppVersionResponse:
+        now = utc_now()
+        commit = self.settings.app_git_commit.strip() or _run_git(["rev-parse", "HEAD"])
+        commit_short = commit[:7] if commit else None
+        branch = (
+            self.settings.app_git_branch.strip()
+            or _run_git(["rev-parse", "--abbrev-ref", "HEAD"])
+        )
+        commit_message = (
+            self.settings.app_git_commit_message.strip()
+            or _run_git(["log", "-1", "--pretty=%s"])
+        )
+        commit_date = (
+            self.settings.app_git_commit_date.strip()
+            or _run_git(["log", "-1", "--pretty=%cI"])
+        )
+        build_time = self.settings.app_build_time.strip() or None
+        uptime = max(0, int((now - _PROCESS_STARTED_AT).total_seconds()))
+        return AppVersionResponse(
+            app_name=self.settings.app_name,
+            version=self.settings.app_version,
+            environment=self.settings.app_env,
+            timezone=self.settings.app_timezone,
+            git_commit=commit,
+            git_commit_short=commit_short,
+            git_branch=branch,
+            git_commit_message=commit_message,
+            git_commit_date=commit_date,
+            build_time=build_time,
+            started_at=_PROCESS_STARTED_AT,
+            uptime_seconds=uptime,
+            alembic_revision=self._alembic_revision_reader(),
+            server_time=now,
         )
 
     def get_database_health(self) -> DatabaseHealthInfo:

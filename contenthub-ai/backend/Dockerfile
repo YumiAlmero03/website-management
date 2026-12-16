@@ -39,6 +39,17 @@ COPY --chown=contenthub:contenthub deploy/docker/backend-entrypoint.sh /usr/loca
 COPY --chown=contenthub:contenthub deploy/docker/scheduler.sh /usr/local/bin/scheduler
 RUN chmod +x /usr/local/bin/backend-entrypoint /usr/local/bin/scheduler
 
+ARG APP_GIT_COMMIT=""
+ARG APP_GIT_BRANCH=""
+ARG APP_GIT_COMMIT_MESSAGE=""
+ARG APP_GIT_COMMIT_DATE=""
+ARG APP_BUILD_TIME=""
+ENV APP_GIT_COMMIT=$APP_GIT_COMMIT \
+    APP_GIT_BRANCH=$APP_GIT_BRANCH \
+    APP_GIT_COMMIT_MESSAGE=$APP_GIT_COMMIT_MESSAGE \
+    APP_GIT_COMMIT_DATE=$APP_GIT_COMMIT_DATE \
+    APP_BUILD_TIME=$APP_BUILD_TIME
+
 USER contenthub
 ENV STORAGE_ROOT=/data/storage
 VOLUME ["/data/storage"]

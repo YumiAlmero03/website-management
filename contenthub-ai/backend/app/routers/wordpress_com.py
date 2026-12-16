@@ -195,6 +195,7 @@ def wordpress_oauth_callback(
             "OAUTH_STATE_INVALID": "state_invalid",
             "WORDPRESS_SITE_NOT_FOUND": "site_not_found",
             "WORDPRESS_SITE_MISMATCH": "site_mismatch",
+            "WORDPRESS_SECRET_UNREADABLE": "secret_unreadable",
         }
         params = {
             "wordpress_oauth": "error",

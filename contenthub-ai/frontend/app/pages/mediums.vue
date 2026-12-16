@@ -408,6 +408,7 @@ const wordpressOauthReasons: Record<string, string> = {
   invalid_grant: 'The WordPress.com authorization code expired or was already used. Start a new connection.',
   insufficient_permissions: 'WordPress.com denied access to this site with the granted permissions. Confirm you authorized the matching site and retry.',
   global_scope_required: 'WordPress.com requires account-wide authorization for this connection. Start a new connection to review that option.',
+  secret_unreadable: 'Stored WordPress.com credentials could not be decrypted with the active APP_ENCRYPTION_KEY. Re-enter the Client Secret in this medium or restore the original APP_ENCRYPTION_KEY in .env.',
   network_error: 'Could not reach WordPress.com while completing authorization. Check connectivity and retry.',
   provider_error: 'WordPress.com returned an error while completing authorization. Check credentials and site permissions, then retry.',
 }
@@ -697,6 +698,9 @@ onMounted(() => {
           </div>
           <p v-if="medium.wordpress_com?.site_url" class="truncate text-muted">
             {{ medium.wordpress_com.site_url }}
+          </p>
+          <p v-if="medium.wordpress_com?.credential_warning" class="text-amber-700 dark:text-amber-400">
+            {{ medium.wordpress_com.credential_warning }}
           </p>
           <div v-if="medium.wordpress_com?.connected" class="flex flex-wrap gap-x-3 gap-y-0.5 text-muted">
             <span>Categories: {{ medium.wordpress_com.default_categories.length }}</span>

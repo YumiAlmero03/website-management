@@ -12,7 +12,12 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import Settings
-from app.core.exceptions import ConflictError, NotFoundError, ValidationAppError
+from app.core.exceptions import (
+    ConflictError,
+    NotFoundError,
+    SecretDecryptionError,
+    ValidationAppError,
+)
 from app.core.logging import redact_text
 from app.core.security import decrypt_secret, encrypt_secret, hash_token
 from app.models.base import ensure_utc, utc_now_naive
@@ -33,6 +38,11 @@ WP_REST_V1_URL = "https://public-api.wordpress.com/rest/v1.1"
 WP_REST_V2_URL = "https://public-api.wordpress.com/wp/v2/sites"
 WP_SCOPES = ("posts", "sites", "media", "taxonomy")
 WP_STATE_TTL = timedelta(minutes=10)
+WP_SECRET_DECRYPT_WARNING = (
+    "Stored WordPress.com credentials could not be decrypted with the active "
+    "APP_ENCRYPTION_KEY. Re-enter the Client Secret and reconnect this medium, "
+    "or restore the original APP_ENCRYPTION_KEY in .env."
+)
 
 logger = logging.getLogger(__name__)
 
@@ -68,18 +78,30 @@ class WordPressComService:
     def redirect_uri(self) -> str:
         return f"{self.settings.app_url.rstrip('/')}/api/v1/editorial/wordpress-com/callback"
 
-    def _stored_credentials(self, profile: Any | None) -> dict[str, str]:
+    def _read_stored_credentials(self, profile: Any | None) -> tuple[dict[str, str], bool]:
         if profile is None or not getattr(profile, "encrypted_credentials", None):
-            return {}
+            return {}, False
         try:
             raw = json.loads(
                 decrypt_secret(profile.encrypted_credentials, self.settings.app_encryption_key)
             )
+        except SecretDecryptionError:
+            logger.warning(
+                "WordPress.com stored credentials could not be decrypted for profile_id=%s "
+                "medium_id=%s with the active APP_ENCRYPTION_KEY.",
+                getattr(profile, "id", None),
+                getattr(profile, "medium_id", None),
+            )
+            return {}, True
         except (json.JSONDecodeError, TypeError):
-            return {}
+            return {}, False
         if not isinstance(raw, dict):
-            return {}
-        return {str(k): str(v) for k, v in raw.items() if isinstance(v, str) and v.strip()}
+            return {}, False
+        return {str(k): str(v) for k, v in raw.items() if isinstance(v, str) and v.strip()}, False
+
+    def _stored_credentials(self, profile: Any | None) -> dict[str, str]:
+        creds, _ = self._read_stored_credentials(profile)
+        return creds
 
     def _client_id(self, profile: Any | None = None) -> str:
         if profile is not None:
@@ -96,14 +118,29 @@ class WordPressComService:
         )
 
     def _client_secret(self, profile: Any | None = None) -> str:
+        unreadable = False
         if profile is not None:
-            per_medium = self._stored_credentials(profile).get("client_secret")
+            creds, profile_unreadable = self._read_stored_credentials(profile)
+            unreadable = profile_unreadable
+            per_medium = creds.get("client_secret")
             if per_medium:
                 return per_medium
         get_setting = getattr(self.settings_repo, "get_by_key", None)
         row = get_setting("wordpress_com.client_secret") if callable(get_setting) else None
         if row is not None and row.encrypted_value:
-            return decrypt_secret(row.encrypted_value, self.settings.app_encryption_key)
+            try:
+                return decrypt_secret(row.encrypted_value, self.settings.app_encryption_key)
+            except SecretDecryptionError:
+                logger.warning(
+                    "Legacy global wordpress_com.client_secret could not be decrypted with the "
+                    "active APP_ENCRYPTION_KEY."
+                )
+                unreadable = True
+        if unreadable:
+            raise ValidationAppError(
+                WP_SECRET_DECRYPT_WARNING,
+                code="WORDPRESS_SECRET_UNREADABLE",
+            )
         raise ValidationAppError(
             "Configure the WordPress.com Client Secret in this medium's settings first."
         )
@@ -156,7 +193,7 @@ class WordPressComService:
         medium = self._get_medium(medium_id)
         profile = self._ensure_medium_profile(medium)
         settings_json = dict(profile.settings_json or {})
-        creds = self._stored_credentials(profile)
+        creds, unreadable = self._read_stored_credentials(profile)
 
         if client_id is not None:
             cleaned_id = client_id.strip()
@@ -164,11 +201,12 @@ class WordPressComService:
                 raise ValidationAppError("WordPress.com Client ID must be at most 200 characters.")
             settings_json["client_id"] = cleaned_id
 
-        if client_secret is not None:
-            cleaned_secret = client_secret.strip()
-            if cleaned_secret:
-                creds["client_secret"] = cleaned_secret
-                settings_json["has_client_secret"] = True
+        cleaned_secret = client_secret.strip() if client_secret is not None else ""
+        if cleaned_secret:
+            creds["client_secret"] = cleaned_secret
+            settings_json["has_client_secret"] = True
+        elif unreadable:
+            settings_json["has_client_secret"] = False
         elif "has_client_secret" not in settings_json:
             settings_json["has_client_secret"] = bool(creds.get("client_secret"))
 
@@ -178,19 +216,24 @@ class WordPressComService:
             settings_json["timezone"] = "Asia/Manila"
 
         settings_json["has_access_token"] = bool(creds.get("access_token"))
-        encrypted = (
-            encrypt_secret(
-                json.dumps(creds, ensure_ascii=True, separators=(",", ":")),
-                self.settings.app_encryption_key,
-            )
-            if creds
-            else None
-        )
         updates: dict[str, Any] = {
             "name": medium.account_name,
             "settings_json": settings_json,
-            "encrypted_credentials": encrypted,
         }
+        if not unreadable or cleaned_secret:
+            updates["encrypted_credentials"] = (
+                encrypt_secret(
+                    json.dumps(creds, ensure_ascii=True, separators=(",", ":")),
+                    self.settings.app_encryption_key,
+                )
+                if creds
+                else None
+            )
+            if unreadable and cleaned_secret:
+                updates["connection_status"] = "disconnected"
+                updates["enabled"] = False
+                updates["auto_publish_enabled"] = False
+                updates["last_verified_at"] = None
         if medium.profile_url and not profile.destination_url:
             updates["destination_url"] = medium.profile_url.strip().rstrip("/")
         self.editorial_repo.update_profile(profile, updates)
@@ -649,6 +692,11 @@ class WordPressComService:
             value = json.loads(
                 decrypt_secret(profile.encrypted_credentials, self.settings.app_encryption_key)
             )
+        except SecretDecryptionError as exc:
+            raise ValidationAppError(
+                WP_SECRET_DECRYPT_WARNING,
+                code="WORDPRESS_SECRET_UNREADABLE",
+            ) from exc
         except (json.JSONDecodeError, TypeError) as exc:
             raise ValidationAppError("Stored WordPress.com access token is invalid.") from exc
         token = value.get("access_token") if isinstance(value, dict) else None
@@ -671,6 +719,8 @@ class WordPressComService:
                 "profile_id": None,
                 "client_id": "",
                 "has_client_secret": False,
+                "credentials_unreadable": False,
+                "credential_warning": None,
                 "redirect_url": self.redirect_uri,
                 "timezone": "Asia/Manila",
                 "site_id": None,
@@ -692,20 +742,24 @@ class WordPressComService:
             .limit(1)
         )
         config = profile.settings_json or {}
-        creds = self._stored_credentials(profile)
+        creds, credentials_unreadable = self._read_stored_credentials(profile)
         has_token = bool(creds.get("access_token"))
         return {
             "connected": has_token and profile.connection_status == "connected",
             "profile_id": profile.id,
             "client_id": str(config.get("client_id") or ""),
-            "has_client_secret": bool(
-                creds.get("client_secret") or config.get("has_client_secret")
+            "has_client_secret": (
+                False
+                if credentials_unreadable
+                else bool(creds.get("client_secret") or config.get("has_client_secret"))
             ),
+            "credentials_unreadable": credentials_unreadable,
+            "credential_warning": WP_SECRET_DECRYPT_WARNING if credentials_unreadable else None,
             "redirect_url": self.redirect_uri,
             "timezone": str(config.get("timezone") or "Asia/Manila"),
             "site_id": profile.account_id,
             "site_url": profile.destination_url,
-            "connection_status": profile.connection_status,
+            "connection_status": "error" if credentials_unreadable else profile.connection_status,
             "granted_scopes": config.get("granted_scopes", []),
             "default_categories": config.get("default_categories", []),
             "default_tags": config.get("default_tags", []),

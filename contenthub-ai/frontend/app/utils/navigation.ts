@@ -285,6 +285,16 @@ export const SIDEBAR_MODULES: readonly NavModuleItem[] = [
     section: 'system',
     description: 'Manage timezone, website categories, publishing defaults, Resource Guardian, and SEO.',
   },
+  {
+    id: 'version',
+    label: 'Version',
+    to: '/version',
+    icon: 'GitCommitHorizontal',
+    phase: 1,
+    implemented: true,
+    section: 'system',
+    description: 'Verify live frontend and backend git commits, container build times, uptime, and DB migration revision.',
+  },
 ]
 
 export function findModuleByRoute(path: string): NavModuleItem | undefined {

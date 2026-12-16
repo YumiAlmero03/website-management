@@ -38,7 +38,19 @@ const assignedWebsites = computed(() => {
 })
 const connected = computed(() => connection.value?.connected === true)
 const hasClientSecret = computed(() =>
-  Boolean(connection.value?.has_client_secret || props.medium?.wordpress_com?.has_client_secret),
+  connection.value !== null
+    ? Boolean(connection.value.has_client_secret)
+    : Boolean(props.medium?.wordpress_com?.has_client_secret),
+)
+const credentialWarning = computed(() =>
+  connection.value !== null
+    ? (connection.value.credential_warning ?? '')
+    : (props.medium?.wordpress_com?.credential_warning ?? ''),
+)
+const credentialsUnreadable = computed(() =>
+  connection.value !== null
+    ? Boolean(connection.value.credentials_unreadable)
+    : Boolean(props.medium?.wordpress_com?.credentials_unreadable),
 )
 const redirectUrl = computed(() =>
   connection.value?.redirect_url
@@ -309,6 +321,7 @@ watch(
     <p class="text-xs text-muted">
       Configure this account's WordPress.com OAuth app credentials here (each WordPress.com medium can use its own app). Enter the WordPress.com website URL in Profile link above. Client Secret and OAuth tokens are encrypted at rest and never shown.
     </p>
+    <UAlert v-if="credentialWarning" color="warning" variant="soft" :description="credentialWarning" />
     <UAlert v-if="error" color="error" variant="soft" :description="error" />
 
     <div class="grid gap-3 sm:grid-cols-2">
@@ -533,7 +546,7 @@ watch(
           Save Default Taxonomy
         </UButton>
         <UButton
-          v-if="connected"
+          v-if="connected || credentialsUnreadable"
           type="button"
           color="error"
           variant="ghost"
@@ -541,7 +554,7 @@ watch(
           :loading="saving"
           @click="disconnect"
         >
-          <Unplug class="size-3.5" /> Disconnect
+          <Unplug class="size-3.5" /> {{ credentialsUnreadable ? 'Reset Stored Credentials' : 'Disconnect' }}
         </UButton>
       </div>
     </template>

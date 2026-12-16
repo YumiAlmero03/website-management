@@ -277,21 +277,44 @@ class MediumService:
         cfg = profile.settings_json or {}
         latest_fn = getattr(self.repo, "latest_published_at_for_profile", None)
         latest = latest_fn(profile.id) if callable(latest_fn) else None
-        has_token = bool(
-            cfg.get("has_access_token")
-            if "has_access_token" in cfg
-            else (profile.encrypted_credentials and profile.connection_status == "connected")
+        credentials_unreadable = False
+        credential_warning: str | None = None
+        if profile.encrypted_credentials:
+            try:
+                from app.config import get_settings
+                from app.core.exceptions import ConfigurationError, SecretDecryptionError
+                from app.core.security import decrypt_secret
+                from app.services.wordpress_com_service import WP_SECRET_DECRYPT_WARNING
+
+                decrypt_secret(profile.encrypted_credentials, get_settings().app_encryption_key)
+            except SecretDecryptionError:
+                credentials_unreadable = True
+                credential_warning = WP_SECRET_DECRYPT_WARNING
+            except ConfigurationError:
+                pass
+        has_token = (
+            False
+            if credentials_unreadable
+            else bool(
+                cfg.get("has_access_token")
+                if "has_access_token" in cfg
+                else (profile.encrypted_credentials and profile.connection_status == "connected")
+            )
         )
         return WordPressComMediumStatus(
             configured=True,
             connected=has_token and profile.connection_status == "connected",
             profile_id=profile.id,
             client_id=cfg.get("client_id") or None,
-            has_client_secret=bool(cfg.get("has_client_secret", False)),
+            has_client_secret=(
+                False if credentials_unreadable else bool(cfg.get("has_client_secret", False))
+            ),
+            credentials_unreadable=credentials_unreadable,
+            credential_warning=credential_warning,
             timezone=str(cfg.get("timezone") or "Asia/Manila"),
             site_id=profile.account_id,
             site_url=profile.destination_url,
-            connection_status=profile.connection_status,
+            connection_status="error" if credentials_unreadable else profile.connection_status,
             granted_scopes=list(cfg.get("granted_scopes") or []),
             default_categories=list(cfg.get("default_categories") or []),
             default_tags=list(cfg.get("default_tags") or []),

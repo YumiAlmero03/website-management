@@ -41,13 +41,19 @@ fi
 echo "[2/5] Pulling latest code..."
 git merge --ff-only "origin/$BRANCH"
 
+export APP_GIT_COMMIT="$(git rev-parse HEAD)"
+export APP_GIT_BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+export APP_GIT_COMMIT_MESSAGE="$(git log -1 --pretty=%s)"
+export APP_GIT_COMMIT_DATE="$(git log -1 --pretty=%cI)"
+export APP_BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
 cd "$APP_DIR"
 
-echo "[3/5] Building backend..."
-docker compose build api
+echo "[3/5] Building backend and frontend..."
+docker compose build api web
 
 echo "[4/5] Updating containers..."
-docker compose up -d --no-deps api worker scheduler
+docker compose up -d --no-deps api worker scheduler web
 
 echo "[5/5] Checking status..."
 docker compose ps

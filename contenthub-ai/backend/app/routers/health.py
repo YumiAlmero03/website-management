@@ -9,7 +9,12 @@ from app.core.dependencies import (
     get_settings_service,
     require_admin,
 )
-from app.schemas.health import DatabaseHealthInfo, HealthLiveResponse, SystemHealthResponse
+from app.schemas.health import (
+    AppVersionResponse,
+    DatabaseHealthInfo,
+    HealthLiveResponse,
+    SystemHealthResponse,
+)
 from app.services.auth_service import AuthenticatedSession
 from app.services.monitoring.health_service import HealthService
 from app.services.settings_service import SettingsService
@@ -32,6 +37,15 @@ def health_database(
 ) -> DatabaseHealthInfo:
     """Protected MySQL connectivity, version, InnoDB, utf8mb4, and pool diagnostics."""
     return health_service.get_database_health()
+
+
+@router.get("/version", response_model=AppVersionResponse)
+def health_version(
+    _admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    health_service: Annotated[HealthService, Depends(get_health_service)],
+) -> AppVersionResponse:
+    """Protected deployment version, commit metadata, uptime, and database revision."""
+    return health_service.get_version_info()
 
 
 @router.get("/system", response_model=SystemHealthResponse)

@@ -18,6 +18,7 @@ def test_public_liveness_health_returns_minimal_safe_info(client: TestClient) ->
 
 def test_protected_health_and_dashboard_require_auth(client: TestClient) -> None:
     assert client.get("/api/v1/health/db").status_code == 401
+    assert client.get("/api/v1/health/version").status_code == 401
     assert client.get("/api/v1/health/system").status_code == 401
     assert client.get("/api/v1/dashboard/summary").status_code == 401
 
@@ -70,3 +71,42 @@ def test_authenticated_health_and_dashboard_return_real_phase2_metrics(
         "articles",
         "analytics",
     }
+
+
+def test_version_endpoint_and_service_return_build_metadata(
+    auth_client: tuple[TestClient, str],
+) -> None:
+    from app.config import Settings
+    from app.services.monitoring.health_service import HealthService
+
+    client, _csrf = auth_client
+    resp = client.get("/api/v1/health/version")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["app_name"] == "ContentHub AI"
+    assert body["version"] == "0.1.0"
+    assert isinstance(body["uptime_seconds"], int)
+    assert body["uptime_seconds"] >= 0
+    assert body["started_at"]
+
+    custom = Settings(
+        app_git_commit="abcdef1234567890abcdef1234567890abcdef12",
+        app_git_branch="main",
+        app_git_commit_message="Deploy version page",
+        app_git_commit_date="2026-12-16T15:00:00+08:00",
+        app_build_time="2026-12-16T07:05:00Z",
+        app_secret_key="0" * 64,
+        app_encryption_key="test",
+        db_password="test",
+    )
+    info = HealthService(
+        settings=custom,
+        alembic_revision_reader=lambda: "20261216_0036",
+    ).get_version_info()
+    assert info.git_commit == "abcdef1234567890abcdef1234567890abcdef12"
+    assert info.git_commit_short == "abcdef1"
+    assert info.git_branch == "main"
+    assert info.git_commit_message == "Deploy version page"
+    assert info.build_time == "2026-12-16T07:05:00Z"
+    assert info.alembic_revision == "20261216_0036"
+

@@ -14,7 +14,13 @@ import httpx
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from app.config import BACKEND_ROOT, Settings
-from app.core.exceptions import AppError, ConflictError, NotFoundError, ValidationAppError
+from app.core.exceptions import (
+    AppError,
+    ConflictError,
+    NotFoundError,
+    SecretDecryptionError,
+    ValidationAppError,
+)
 from app.core.logging import redact_text
 from app.core.security import decrypt_secret, encrypt_secret
 from app.models.base import utc_now_naive
@@ -445,7 +451,15 @@ class ArticlePublishingService:
                 else:
                     updates[field] = data[field]
         if data.get("credentials"):
-            credentials = self._credentials(profile) if profile.encrypted_credentials else {}
+            if profile.encrypted_credentials:
+                try:
+                    credentials = self._credentials(profile)
+                except ValidationAppError as exc:
+                    if exc.code != "CREDENTIALS_UNREADABLE":
+                        raise
+                    credentials = {}
+            else:
+                credentials = {}
             incoming = dict(data["credentials"])
             if profile.platform == "telegraph" and "access_token" in incoming:
                 normalized_token = self._normalize_telegraph_token(str(incoming["access_token"]))
@@ -503,6 +517,13 @@ class ArticlePublishingService:
             value = json.loads(
                 decrypt_secret(profile.encrypted_credentials, self.settings.app_encryption_key)
             )
+        except SecretDecryptionError as exc:
+            raise ValidationAppError(
+                "Stored publishing credentials could not be decrypted with the active "
+                "APP_ENCRYPTION_KEY. Re-enter credentials or restore the original "
+                "APP_ENCRYPTION_KEY in .env.",
+                code="CREDENTIALS_UNREADABLE",
+            ) from exc
         except (json.JSONDecodeError, TypeError) as exc:
             raise ValidationAppError("Stored publishing credentials are invalid.") from exc
         if not isinstance(value, dict):

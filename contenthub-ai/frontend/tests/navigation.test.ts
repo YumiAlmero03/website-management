@@ -29,6 +29,7 @@ describe('sidebar navigation catalog', () => {
       'Logs',
       'Prompt Logs',
       'Settings',
+      'Version',
     ])
 
     expect(labels).not.toContain('Brands')
@@ -46,6 +47,7 @@ describe('sidebar navigation catalog', () => {
     expect(findModuleByRoute('/medium-blogs')?.implemented).toBe(true)
     expect(findModuleByRoute('/prompt-logs')?.implemented).toBe(true)
     expect(findModuleByRoute('/settings')?.phase).toBe(1)
+    expect(findModuleByRoute('/version')?.implemented).toBe(true)
 
     const matches = filterModulesByQuery('gemini')
     expect(matches.some((m) => m.id === 'ai-management')).toBe(true)

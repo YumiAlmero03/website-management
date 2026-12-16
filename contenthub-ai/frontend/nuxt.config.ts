@@ -25,6 +25,12 @@ export default defineNuxtConfig({
     public: {
       appName: 'ContentHub AI',
       defaultTimezone: 'Asia/Manila',
+      appVersion: '0.1.0',
+      appGitCommit: '',
+      appGitBranch: '',
+      appGitCommitMessage: '',
+      appGitCommitDate: '',
+      appBuildTime: '',
     },
   },
 

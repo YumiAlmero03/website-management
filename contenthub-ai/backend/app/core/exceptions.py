@@ -61,6 +61,17 @@ class ConfigurationError(AppError):
         super().__init__(detail, status_code=500, code=code)
 
 
+class SecretDecryptionError(ConfigurationError):
+    """Stored ciphertext cannot be decrypted with the active APP_ENCRYPTION_KEY."""
+
+    def __init__(
+        self,
+        detail: str = "Stored secret could not be decrypted with the active APP_ENCRYPTION_KEY.",
+        code: str = "CONFIGURATION_ERROR",
+    ) -> None:
+        super().__init__(detail, code=code)
+
+
 class ServiceUnavailableError(AppError):
     def __init__(
         self,

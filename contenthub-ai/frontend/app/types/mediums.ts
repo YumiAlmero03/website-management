@@ -68,6 +68,8 @@ export interface WordPressComMediumStatus {
   profile_id: number | null
   client_id: string | null
   has_client_secret: boolean
+  credentials_unreadable?: boolean
+  credential_warning?: string | null
   timezone: string
   site_id: string | null
   site_url: string | null

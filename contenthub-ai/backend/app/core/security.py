@@ -9,7 +9,7 @@ from argon2 import PasswordHasher, Type
 from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
 from cryptography.fernet import Fernet, InvalidToken
 
-from app.core.exceptions import ConfigurationError, ValidationAppError
+from app.core.exceptions import ConfigurationError, SecretDecryptionError, ValidationAppError
 
 _PASSWORD_HASHER = PasswordHasher(
     time_cost=3,
@@ -103,7 +103,7 @@ def decrypt_secret(ciphertext: str, encryption_key: str) -> str:
     try:
         return fernet.decrypt(ciphertext.encode("utf-8")).decode("utf-8")
     except InvalidToken as exc:
-        raise ConfigurationError(
+        raise SecretDecryptionError(
             "Stored secret could not be decrypted with the active APP_ENCRYPTION_KEY."
         ) from exc
 

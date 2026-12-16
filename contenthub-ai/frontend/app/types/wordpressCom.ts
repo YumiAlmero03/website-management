@@ -3,6 +3,8 @@ export interface WordPressComConnection {
   profile_id: number | null
   client_id: string
   has_client_secret: boolean
+  credentials_unreadable?: boolean
+  credential_warning?: string | null
   redirect_url: string
   timezone: string
   site_id: string | null
