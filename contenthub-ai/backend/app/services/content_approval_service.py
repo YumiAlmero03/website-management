@@ -445,6 +445,46 @@ class ContentApprovalService:
             featured_image_alt=eff_feat_alt,
         )
 
+        # Upgrade legacy game_page template keywords during scan even when already approved
+        # (preserves approval status and focus keyphrase; only triggers when legacy
+        # "{game_name} provider" or standalone "{provider_name}" markers are present).
+        if (
+            suggest_keywords
+            and content.content_type == "game_page"
+            and existing_kw is not None
+            and (getattr(existing_kw, "keyword_generation_method", None) or "") == "template"
+            and suggested.secondary_keywords
+        ):
+            existing_secondary = list(existing_kw.secondary_keywords_json or [])
+            legacy_markers = {
+                m.strip().lower()
+                for m in (
+                    f"{suggested.game_name} provider" if suggested.game_name else "",
+                    suggested.provider_name or "",
+                )
+                if m.strip()
+            }
+            has_legacy_entry = any(
+                str(item).strip().lower() in legacy_markers for item in existing_secondary
+            )
+            if has_legacy_entry and existing_secondary != suggested.secondary_keywords:
+                focus = existing_kw.focus_keyphrase or suggested.focus_keyphrase
+                existing_kw = self.repo.upsert_keyword(
+                    website_id=website.id,
+                    website_content_id=content.id,
+                    data={
+                        "secondary_keywords_json": suggested.secondary_keywords,
+                        "anchor_text_variations_json": build_synced_anchor_texts(
+                            focus, suggested.secondary_keywords
+                        ),
+                        "game_name": suggested.game_name,
+                        "provider_name": suggested.provider_name,
+                    },
+                    create_revision=True,
+                    change_note="Updated legacy game page keyword template during scan",
+                    changed_by=None,
+                )
+
         # Unchanged approved/rejected URL: never re-request approval or overwrite keywords.
         hash_changed = bool(
             existing_app is not None

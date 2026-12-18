@@ -52,6 +52,75 @@ def test_exact_game_template_and_anchor_sync():
     ]
 
 
+def test_full_scan_sync_refreshes_legacy_approved_game_keywords():
+    from types import SimpleNamespace
+    from typing import Any
+
+    from app.services.content_approval_service import ContentApprovalService
+
+    website = Website(id=1, name="Bygame", brand_name="Bygame", domain="bygame.ph")
+    content = WebsiteContent(
+        id=42,
+        website_id=1,
+        content_type="game_page",
+        url="https://bygame.ph/game/gates-of-olympus",
+        canonical_url="https://bygame.ph/game/gates-of-olympus",
+        url_hash="game-test-sync",
+        title="Gates of Olympus",
+        h1_text="Gates of Olympus",
+        structured_data_json={"provider": "Pragmatic Play"},
+        content_hash="same-hash",
+        extraction_status="extracted",
+    )
+    existing_app = SimpleNamespace(
+        id=10, status="approved", submitted_content_hash="same-hash"
+    )
+    existing_kw = SimpleNamespace(
+        id=20,
+        focus_keyphrase="Gates of Olympus slots",
+        secondary_keywords_json=[
+            "Gates of Olympus provider",
+            "Gates of Olympus Pragmatic Play slots",
+            "Pragmatic Play",
+            "Gates of Olympus",
+            "Gates of Olympus Bygame",
+            "Gates of Olympus slot game",
+        ],
+        approval_status="approved",
+        is_admin_locked=False,
+        keyword_generation_method="template",
+    )
+    saved: list[dict[str, Any]] = []
+
+    class _FakeRepo:
+        def get_approval_by_content_id(self, _cid: int) -> Any:
+            return existing_app
+
+        def get_keyword_by_content_id(self, _cid: int) -> Any:
+            return existing_kw
+
+        def upsert_keyword(self, **kwargs: Any) -> Any:
+            saved.append(kwargs["data"])
+            return SimpleNamespace(**{**existing_kw.__dict__, **kwargs["data"]})
+
+    svc = ContentApprovalService.__new__(ContentApprovalService)
+    svc.repo = _FakeRepo()  # type: ignore[assignment]
+    svc.ai_repo = None
+    svc.media_repo = SimpleNamespace(get_by_id=lambda _mid: None)  # type: ignore[assignment]
+
+    svc.sync_extracted_content(content=content, website=website, changed=False)
+
+    assert len(saved) == 1
+    assert saved[0]["secondary_keywords_json"] == [
+        "Gates of Olympus Pragmatic Play slots",
+        "Gates of Olympus Pragmatic Play",
+        "Gates of Olympus",
+        "Gates of Olympus Bygame",
+        "Gates of Olympus slot game",
+    ]
+    assert existing_app.status == "approved"
+
+
 def test_anchor_texts_are_exact_primary_plus_secondary():
     anchors = build_synced_anchor_texts(
         "Fixed Odds vs Dynamic Odds",
