@@ -416,7 +416,7 @@ def collect_database_system_signals(
     enabled_rules = list(
         db.scalars(
             select(AutomationRule)
-            .where(AutomationRule.enabled.is_(True))
+            .where(AutomationRule.enabled.is_(True), AutomationRule.website_id.is_(None))
             .order_by(AutomationRule.id.asc())
         ).all()
     )
@@ -428,7 +428,7 @@ def collect_database_system_signals(
             .limit(1)
         )
         if latest_job is not None and latest_job.status == "failed":
-            site_name = websites_by_id.get(rule.website_id)
+            site_name = websites_by_id.get(latest_job.website_id)
             site_suffix = f" ({site_name.name})" if site_name else ""
             safe_err = redact_text(
                 latest_job.error
@@ -441,7 +441,7 @@ def collect_database_system_signals(
                     description=safe_err,
                     priority="high",
                     category="error",
-                    website_id=rule.website_id,
+                    website_id=latest_job.website_id,
                     action_url="/automation",
                     metadata_json={
                         "check": "automation_job_error",

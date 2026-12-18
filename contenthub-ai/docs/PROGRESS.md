@@ -1,12 +1,55 @@
 # ContentHub AI — Development Progress Tracker
 
 ## Current Phase
-- **Active Phase:** Phase 6.1 — Medium Management and Content Sources
-- **Status:** Phase 6.1 is locally verified. Production deployment and live provider checks remain pending. Phase 5 administrator QA remains deferred.
-- **Last Updated:** 2026-12-15
+- **Active Phase:** Phase 6.1 — Medium Management, Content Sources, Docker LocalAI & Centralized Web Fetch
+- **Status:** Docker LocalAI integration and centralized Web Fetch implemented and locally verified; production aaPanel deployment remains pending administrator setup.
+- **Last Updated:** 2026-12-18
 - **Phase 3 Formal QA Audit:** **PASS** — see [docs/PHASE_3_VERIFICATION.md](./PHASE_3_VERIFICATION.md) (verified live Gemini `gemini-3.5-flash-lite`, live LocalAI `:8081` reasoning-model keyword refinement fix + offline fallback, isolated MySQL `8.0.45` E2E cache/draft/Resource Guardian flow, `86` backend tests + `22` Vitest tests + authenticated headless Chrome walkthrough).
 
 ## Completed Tasks
+### Docker CPU inference and keyword generation (2026-12-18)
+
+- LocalAI generation uses the saved provider timeout or the configured environment fallback. Streaming chat completions keep the connection alive while data arrives. The client checks completion, captures token usage, and rejects interrupted streams.
+- Structured schedule and listing selection sends common fields once and requests integer indices. Python maps selections to the original records and validates them.
+- With managed schedules enabled, **Generate 10 Keywords** queues a single job in the existing worker. The page follows that job. Batch size accounts for the number of categories and a transient model outage stops further category calls.
+- Updated the [Docker guide](LOCALAI_DOCKER_SETUP.md) and [troubleshooting steps](LOCALAI_TROUBLESHOOTING.md). The installer preserves registered models, supports Qwen3 4B and Qwen2.5 3B, and checks JSON inference. Native aaPanel setup uses a loopback endpoint for a Docker-hosted model.
+
+### Docker LocalAI Integration & Centralized Web Fetch (2026-12-16)
+
+- Integrated pinned `localai/localai:v3.12.1` CPU service (with optional `docker-compose.localai-gpu.yml` overlay) into `contenthub-ai/docker-compose.yml` using internal Docker endpoint `http://localai:8080/v1`, API key auth, `/readyz` healthcheck, localhost-only admin binding (`127.0.0.1:8081:8080`), conservative limits (4 CPUs / 8 GB RAM / 4 threads / 8192 context / 1 concurrent job), persistent named volumes (`localai_models`, `localai_backends`, `localai_data`), and idempotent `deploy/docker/install-localai-model.sh` (`qwen2.5-3b-instruct` Q4_K_M).
+- Implemented centralized SSRF-safe `WebFetchService` (`backend/app/services/web_fetch_service.py`) reusing `SafeHttpFetcher`, `RobotsPolicyChecker`, `PlaywrightFallbackAdapter`, `HealthService` Resource Guardian, and `resource_slot`; supports HTTPX-first + Playwright fallback, clean Markdown/tables/headings/links/JSON-LD/schedule extraction, bounded `web_fetch` tool calling + Python-managed retrieval, zero Gemini token consumption, Prompt Logs audit capture (`web_fetch_analysis`), and full error classification.
+- Integrated Web Fetch settings/diagnostics across `ContentSourceService`, `content_source_ai.py`, `BlogResearchService`, and **AI Management** (`/api/v1/ai/localai/health`, `/api/v1/ai/web-fetch/settings`, `/api/v1/ai/web-fetch/test`, plus **Test Model** and LocalAI health banner in `/ai-management`).
+- Added `docs/LOCALAI_DOCKER_SETUP.md`, `docs/WEB_FETCH.md`, and `docs/LOCALAI_TROUBLESHOOTING.md`, updated `README.md`, `.env.example`, `docs/DEPLOYMENT.md`, `docs/ARCHITECTURE.md`, and `deploy.sh`.
+
+### Centralized Automation and shared MySQL queue (2026-12-16)
+
+- [Automation](AUTOMATION_ENGINE.md) now lists each schedule once. Each run
+  reads the active website registry. The dispatcher orders tasks before sites
+  and checks dependencies separately for each site. Shared sources and medium
+  accounts use resource IDs. Site settings, approvals and credentials remain
+  with the owning website.
+- One ordinary worker and a dedicated publishing consumer share the durable
+  queue. The queue and history show timing, progress, position and reasons.
+  MySQL locks, leases, bounded retries and Resource Guardian protect execution.
+- Migration `20261216_0037` retains previous rules, scheduled jobs and history.
+  Conflicting schedules stay disabled for administrator review. Follow the
+  [aaPanel upgrade instructions](AAPANEL_SCHEDULER_SETUP.md) and restart the
+  matching services. No production database or live provider was used.
+- Ruff, 48 focused backend tests, 89 frontend tests, Nuxt typecheck and build
+  passed. An isolated MySQL upgrade checked matching and conflicting schedules,
+  Google submission times and job retention. Three MySQL tests passed,
+  covering ordering, new sites, failure isolation, concurrency, publication
+  during a scan and resource deferral. Authenticated Nuxt and FastAPI smoke
+  checks covered health, access control, CSRF, rendering and queue dispatch.
+- The broader backend run had 466 passes, 32 skips and six failures in medium
+  settings, social publishing mocks and LocalAI logging. Those failures also
+  reproduced without the automation changes. A later web-fetch test run had
+  five Resource Guardian deferrals and one missing fixture. The web-fetch
+  settings route needed the existing bulk update API for FastAPI to start.
+  Local tests used the Dockerfile's Google SDK fallback (2.8.0) because of
+  the pinned Pydantic conflict. Offline SQL generation passed from revision
+  0036. Generating from scratch stops at the older online query in 0003.
+
 ### Phase 1 — Project Foundation
 - Nuxt 4 + TypeScript + Tailwind CSS v4 + Nuxt UI v4 + Pinia + Lucide Icons, FastAPI + SQLAlchemy 2 + PyMySQL + Alembic (`20261126_0001`), Argon2id auth, SHA-256 sessions, CSRF, login rate limit, Fernet encryption, redaction, `check-db` & `init-admin` CLI, Dashboard/Health/Logs/Settings pages.
 

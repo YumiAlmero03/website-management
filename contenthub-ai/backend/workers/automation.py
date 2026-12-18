@@ -6,7 +6,7 @@ import argparse
 import os
 import signal
 import socket
-from threading import Event
+from threading import Event, Thread
 from uuid import uuid4
 
 from sqlalchemy.exc import SQLAlchemyError
@@ -14,7 +14,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.config import Settings, get_settings
 from app.core.logging import configure_logging, get_logger
 from app.database import get_session_factory, reset_engine
-from app.services.automation import dispatch_once, prune_history, run_worker_once
+from app.services.automation import dispatch_maintenance, dispatch_once, run_worker_once
 from app.services.monitoring.cron import CronOutcome, track_run
 
 logger = get_logger("automation.worker")
@@ -30,19 +30,34 @@ def serve_worker(settings: Settings) -> None:
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, shutdown)
 
-    delay = settings.automation_worker_poll_seconds
-    while not stop.is_set():
-        try:
-            worked = run_worker_once(settings, get_session_factory(), worker_id=worker_id)
-            delay = settings.automation_worker_poll_seconds
-        except SQLAlchemyError as exc:
-            logger.warning("Worker database operation failed (%s). Retrying.", type(exc).__name__)
-            reset_engine()
-            stop.wait(delay)
-            delay = min(60, delay * 2)
-        else:
-            if not worked:
+    def consume(publishing: bool) -> None:
+        delay = settings.automation_worker_poll_seconds
+        while not stop.is_set():
+            try:
+                worked = run_worker_once(
+                    settings,
+                    get_session_factory(),
+                    worker_id=worker_id,
+                    publish_only=publishing,
+                )
+                delay = settings.automation_worker_poll_seconds
+            except SQLAlchemyError as exc:
+                logger.warning(
+                    "Worker database operation failed (%s). Retrying.", type(exc).__name__
+                )
                 stop.wait(delay)
+                delay = min(60, delay * 2)
+            else:
+                if not worked:
+                    stop.wait(delay)
+
+    publisher = Thread(target=consume, args=(True,), name="scheduled-publishing")
+    publisher.start()
+    try:
+        consume(False)
+    finally:
+        stop.set()
+        publisher.join()
 
 
 def main() -> int:
@@ -65,8 +80,8 @@ def main() -> int:
         if args.command == "work":
             serve_worker(settings)
         elif args.command == "prune":
-            removed = prune_history(settings, get_session_factory())
-            print(f"Pruned {removed} expired automation history record(s).")
+            queued = dispatch_maintenance(settings, get_session_factory())
+            print(f"Queued {queued} due maintenance job(s).")
         else:
             return track_run(settings, "automation", dispatch)
     except SQLAlchemyError as exc:

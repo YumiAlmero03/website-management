@@ -4,15 +4,22 @@ from typing import Annotated
 
 from fastapi import APIRouter, Body, Depends, Query, Request, Response, status
 
+from app.config import Settings
 from app.core.dependencies import (
     extract_client_ip,
     get_ai_generation_service,
     get_ai_management_service,
+    get_ai_repo,
+    get_app_settings,
     get_knowledge_profile_service,
     get_prompt_manager_service,
+    get_settings_repo,
+    get_settings_service,
     require_admin,
     require_csrf,
 )
+from app.repositories.ai_repo import AiRepositoryProtocol
+from app.repositories.settings_repo import SettingsRepositoryProtocol
 from app.schemas.ai import (
     AiGenerationJobListResponse,
     AiGenerationJobResponse,
@@ -31,19 +38,34 @@ from app.schemas.ai import (
     KnowledgeProfileResponse,
     KnowledgeProfileRevisionResponse,
     KnowledgeProfileUpdateRequest,
+    LocalAiHealthResponse,
     PromptPreviewRequest,
     PromptPreviewResponse,
     PromptTemplateCreateRequest,
     PromptTemplateResponse,
     PromptTemplateRevisionResponse,
     PromptTemplateUpdateRequest,
+    WebFetchSettingsResponse,
+    WebFetchSettingsUpdateRequest,
+    WebFetchTestRequest,
+    WebFetchTestResponse,
 )
 from app.schemas.common import MessageResponse
+from app.schemas.settings import SettingUpdateItem
 from app.services.ai.generation_service import AiGenerationService
 from app.services.ai.knowledge_service import KnowledgeProfileService
+from app.services.ai.localai import LocalAiProvider
 from app.services.ai.management_service import AiManagementService
 from app.services.ai.prompt_service import PromptManagerService
 from app.services.auth_service import AuthenticatedSession
+from app.services.settings_service import SettingsService
+from app.services.web_fetch_service import (
+    WebFetchError,
+    WebFetchService,
+    clear_web_fetch_caches,
+    get_effective_web_fetch_config,
+    resolve_localai_runtime_config,
+)
 
 router = APIRouter(tags=["Gemini AI Engine"])
 
@@ -412,3 +434,174 @@ def invalidate_ai_cache(
         ip_address=extract_client_ip(request),
     )
     return MessageResponse(message=f"Cleared {removed} cached response(s).")
+
+
+# ==============================================================================
+# LocalAI Health & Centralized Web Fetch Settings / Testing
+# ==============================================================================
+@router.get("/ai/localai/health", response_model=LocalAiHealthResponse)
+def get_localai_health(
+    response: Response,
+    _admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    ai_repo: Annotated[AiRepositoryProtocol, Depends(get_ai_repo)],
+    settings: Annotated[Settings, Depends(get_app_settings)],
+) -> LocalAiHealthResponse:
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        cfg = resolve_localai_runtime_config(None, settings, ai_repo=ai_repo)
+    except WebFetchError as exc:
+        if exc.code == "LOCALAI_NOT_CONFIGURED":
+            return LocalAiHealthResponse(
+                enabled=False,
+                source="unconfigured",
+                base_url=settings.localai_base_url,
+                selected_model=settings.localai_model or None,
+                error_code=exc.code,
+                error_detail=exc.detail,
+            )
+        return LocalAiHealthResponse(
+            enabled=True,
+            source="database",
+            base_url=settings.localai_base_url,
+            error_code=exc.code,
+            error_detail=exc.detail,
+        )
+
+    health = LocalAiProvider().check_health(
+        base_url=cfg["base_url"],
+        api_key=cfg["api_key"],
+        timeout_seconds=min(cfg["timeout_seconds"], 15),
+    )
+    return LocalAiHealthResponse(
+        enabled=True,
+        source=cfg["source"],
+        reachable=bool(health["reachable"]),
+        ready=bool(health["ready"]),
+        authenticated=bool(health["authenticated"]),
+        base_url=health["base_url"],
+        selected_model=cfg["model_name"],
+        request_timeout_seconds=cfg["timeout_seconds"],
+        latency_ms=health["latency_ms"],
+        models=list(health["models"]),
+        error_code=health["error_code"],
+        error_detail=health["error_detail"],
+    )
+
+
+@router.get("/ai/web-fetch/settings", response_model=WebFetchSettingsResponse)
+def get_web_fetch_settings(
+    response: Response,
+    _admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    settings_repo: Annotated[SettingsRepositoryProtocol, Depends(get_settings_repo)],
+    settings: Annotated[Settings, Depends(get_app_settings)],
+) -> WebFetchSettingsResponse:
+    response.headers["Cache-Control"] = "no-store"
+    cfg = get_effective_web_fetch_config(None, settings, settings_repo=settings_repo)
+    return WebFetchSettingsResponse(
+        enabled=cfg.enabled,
+        playwright_fallback=cfg.playwright_fallback,
+        timeout_seconds=cfg.timeout_seconds,
+        cache_ttl_seconds=cfg.cache_ttl_seconds,
+        max_content_size=cfg.max_content_size,
+    )
+
+
+@router.put("/ai/web-fetch/settings", response_model=WebFetchSettingsResponse)
+def update_web_fetch_settings(
+    payload: WebFetchSettingsUpdateRequest,
+    request: Request,
+    response: Response,
+    admin: Annotated[AuthenticatedSession, Depends(require_csrf)],
+    settings_repo: Annotated[SettingsRepositoryProtocol, Depends(get_settings_repo)],
+    settings: Annotated[Settings, Depends(get_app_settings)],
+    settings_service: Annotated[SettingsService, Depends(get_settings_service)],
+) -> WebFetchSettingsResponse:
+    response.headers["Cache-Control"] = "no-store"
+    settings_service.bulk_update(
+        updates=[
+            SettingUpdateItem(key="web_fetch.enabled", value=payload.enabled),
+            SettingUpdateItem(
+                key="web_fetch.playwright_fallback", value=payload.playwright_fallback
+            ),
+            SettingUpdateItem(
+                key="web_fetch.timeout_seconds", value=payload.timeout_seconds
+            ),
+            SettingUpdateItem(
+                key="web_fetch.cache_ttl_seconds", value=payload.cache_ttl_seconds
+            ),
+            SettingUpdateItem(
+                key="web_fetch.max_content_size", value=payload.max_content_size
+            ),
+        ],
+        user_id=admin.user.id,
+        ip_address=extract_client_ip(request),
+    )
+    clear_web_fetch_caches()
+    cfg = get_effective_web_fetch_config(None, settings, settings_repo=settings_repo)
+    return WebFetchSettingsResponse(
+        enabled=cfg.enabled,
+        playwright_fallback=cfg.playwright_fallback,
+        timeout_seconds=cfg.timeout_seconds,
+        cache_ttl_seconds=cfg.cache_ttl_seconds,
+        max_content_size=cfg.max_content_size,
+    )
+
+
+@router.post("/ai/web-fetch/test", response_model=WebFetchTestResponse)
+def test_web_fetch(
+    payload: WebFetchTestRequest,
+    response: Response,
+    _admin: Annotated[AuthenticatedSession, Depends(require_csrf)],
+    ai_repo: Annotated[AiRepositoryProtocol, Depends(get_ai_repo)],
+    settings_repo: Annotated[SettingsRepositoryProtocol, Depends(get_settings_repo)],
+    settings: Annotated[Settings, Depends(get_app_settings)],
+) -> WebFetchTestResponse:
+    response.headers["Cache-Control"] = "no-store"
+    service = WebFetchService(
+        db=None,
+        settings=settings,
+        ai_repo=ai_repo,
+        settings_repo=settings_repo,
+    )
+    try:
+        result = service.fetch_and_analyze(
+            payload.url,
+            instructions=payload.instructions,
+            expect_json=payload.expect_json,
+            use_tool_calling=payload.use_tool_calling,
+            bypass_cache=payload.bypass_cache,
+            force_playwright=payload.force_playwright,
+        )
+        return WebFetchTestResponse(
+            ok=result.error_code is None,
+            requested_url=result.page.requested_url,
+            http_status=result.page.http_status,
+            final_url=result.page.final_url,
+            fetch_method=result.page.fetch_method,
+            cached=result.page.cached,
+            ai_cached=result.ai_cached,
+            title=result.page.title or None,
+            meta_description=result.page.meta_description or None,
+            extracted_content_preview=result.page.content_preview or None,
+            localai_response=result.localai_response,
+            json_output=result.json_output,
+            model_name=result.model_name,
+            tool_calls_used=result.tool_calls_used,
+            fetch_duration_ms=result.page.duration_ms,
+            ai_duration_ms=result.ai_duration_ms,
+            total_duration_ms=result.total_duration_ms,
+            error_code=result.error_code,
+            error_detail=result.error_detail,
+        )
+    except WebFetchError as exc:
+        return WebFetchTestResponse(
+            ok=False,
+            requested_url=payload.url.strip(),
+            http_status=exc.http_status,
+            final_url=exc.final_url,
+            fetch_method=exc.fetch_method,
+            error_code=exc.code,
+            error_detail=exc.detail,
+        )
+    finally:
+        service.close()

@@ -52,6 +52,7 @@ function submit() {
   >
     <template #body>
       <form v-if="input" class="space-y-5" @submit.prevent="submit">
+        <UAlert v-if="rule?.review_reason" color="warning" title="Choose a global schedule" :description="rule.review_reason" />
         <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <label class="space-y-1 text-sm">
             <span class="font-medium">Frequency</span>
@@ -103,11 +104,11 @@ function submit() {
             v-model="input.notes"
             :rows="3"
             maxlength="2000"
-            placeholder="Example: Checks my website for new pages."
+            placeholder="Check active websites for new pages."
             class="w-full"
           />
           <span class="block text-xs text-muted">
-            Describe what this automation does or leave yourself a reminder. Use simple words, like explaining it to a 10-year-old.
+            This schedule applies to all eligible targets.
           </span>
         </label>
 
@@ -123,9 +124,9 @@ function submit() {
 
         <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <label class="space-y-1 text-sm">
-            <span class="font-medium">Priority</span>
+            <span class="font-medium">Execution order</span>
             <UInput v-model.number="input.priority" type="number" min="1" max="100" step="1" required class="w-full" />
-            <span class="block text-xs text-muted">Higher numbers run first.</span>
+            <span class="block text-xs text-muted">Lower numbers run first. Prerequisites take precedence.</span>
           </label>
           <label class="space-y-1 text-sm">
             <span class="font-medium">Maximum attempts</span>

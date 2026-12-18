@@ -315,6 +315,58 @@ def build_setting_catalog(settings: Settings) -> list[SettingDefinition]:
             min_value=1,
             max_value=MAX_TWOINDEX_PROJECT_ID,
         ),
+        SettingDefinition(
+            key="web_fetch.enabled",
+            category="web_fetch",
+            label="Enable Web Fetch",
+            description=(
+                "Allow fetching and extracting public webpage content for LocalAI analysis "
+                "and content source refreshes."
+            ),
+            value_type="boolean",
+            default_value=settings.web_fetch_enabled,
+        ),
+        SettingDefinition(
+            key="web_fetch.playwright_fallback",
+            category="web_fetch",
+            label="Enable Playwright Fallback",
+            description=(
+                "Fall back to sandboxed headless Chromium only when HTTPX returns a "
+                "JavaScript shell or unrendered schedule page."
+            ),
+            value_type="boolean",
+            default_value=settings.web_fetch_playwright_fallback,
+        ),
+        SettingDefinition(
+            key="web_fetch.timeout_seconds",
+            category="web_fetch",
+            label="Web Fetch Request Timeout (seconds)",
+            description="Maximum timeout per HTTPX or Playwright fetch attempt.",
+            value_type="number",
+            default_value=settings.web_fetch_timeout,
+            min_value=3,
+            max_value=120,
+        ),
+        SettingDefinition(
+            key="web_fetch.cache_ttl_seconds",
+            category="web_fetch",
+            label="Web Fetch Cache Duration (seconds)",
+            description="Duration to cache extracted webpage content and LocalAI analysis.",
+            value_type="integer",
+            default_value=settings.web_fetch_cache_ttl,
+            min_value=0,
+            max_value=86400,
+        ),
+        SettingDefinition(
+            key="web_fetch.max_content_size",
+            category="web_fetch",
+            label="Web Fetch Maximum Content Size (bytes)",
+            description="Maximum downloaded HTTP response size per URL fetch.",
+            value_type="integer",
+            default_value=settings.web_fetch_max_content_size,
+            min_value=65536,
+            max_value=10485760,
+        ),
     ]
 
 

@@ -19,6 +19,7 @@ from app.models.website_content import WebsiteContent
 from app.repositories.activity_log_repo import SQLAlchemyActivityLogRepository
 from app.repositories.ai_repo import SQLAlchemyAiRepository
 from app.repositories.automation_integration_repo import AutomationIntegrationRepository
+from app.repositories.automation_repo import AutomationRepository
 from app.repositories.content_repo import SQLAlchemyContentRepository
 from app.repositories.editorial_repo import SQLAlchemyEditorialRepository
 from app.repositories.keyword_approval_repo import SQLAlchemyKeywordApprovalRepository
@@ -30,6 +31,7 @@ from app.schemas.backlink_indexing import RunBacklinkIndexingRequest
 from app.schemas.keyword_approval import AiKeywordRefineRequest
 from app.schemas.medium import ManualTaskCreate, MediumResponse
 from app.services.ai.exceptions import AiProviderNotConfiguredError
+from app.services.automation_plan import GLOBAL_KINDS, MEDIUM_KINDS, SOURCE_KINDS
 from app.services.backlink_indexing.backlink_bank_sync import (
     sync_backlink_bank_from_publications,
 )
@@ -83,7 +85,6 @@ HANDLER_CATALOG = {
     "social_publish": HandlerDefinition(
         "Scheduled social publishing",
         "Execute approved platform publication schedules.",
-        "Verify exact revision and connection revalidation before unattended publication.",
     ),
     "index_recheck": HandlerDefinition(
         "Google index rechecks",
@@ -94,7 +95,7 @@ HANDLER_CATALOG = {
         "Submit unindexed URLs and sitemaps using the website's Search Console settings.",
     ),
     "backlink": HandlerDefinition(
-        "Backlink verification",
+        "Social backlink verification",
         "Inspect the actual published links and their website targets.",
         "The Social Media backlink workflow still awaits administrator verification.",
     ),
@@ -106,12 +107,10 @@ HANDLER_CATALOG = {
     "weekly_plan": HandlerDefinition(
         "Weekly editorial plans",
         "Prepare weekly topic suggestions.",
-        _EDITORIAL_PENDING,
     ),
     "monthly_plan": HandlerDefinition(
         "Monthly editorial plans",
         "Prepare monthly topic suggestions.",
-        _EDITORIAL_PENDING,
     ),
     "content_gaps": HandlerDefinition(
         "Content gap analysis",
@@ -125,7 +124,7 @@ HANDLER_CATALOG = {
     ),
     "article_generate": HandlerDefinition(
         "Article generation",
-        "Generate drafts for approved editorial topics with Gemini or LocalAI.",
+        "Generate drafts for approved editorial topics with Gemini.",
     ),
     "article_seo": HandlerDefinition(
         "Article SEO checks",
@@ -148,9 +147,11 @@ HANDLER_CATALOG = {
         "Planned keyword generation",
         "Generate 10 unused planned keywords from active Blog Categories using LocalAI.",
     ),
+    "maintenance": HandlerDefinition("System maintenance", "Prune expired automation history."),
+    "resource_guardian": HandlerDefinition("Resource Guardian monitoring", "Record host capacity."),
     "daily_report": HandlerDefinition(
         "Daily activity report",
-        "Collect the day's recorded website activity.",
+        "Collect the day's recorded activity across all websites.",
     ),
     "content_source_refresh": HandlerDefinition(
         "Content source refresh",
@@ -174,8 +175,7 @@ HANDLER_CATALOG = {
     ),
     "medium_editorial_plan": HandlerDefinition(
         "Editorial medium planning",
-        "Prepare medium-aware editorial plans after approval.",
-        _EDITORIAL_PENDING,
+        "Prepare backlink and random topics for each assigned editorial account.",
     ),
     "manual_task_creation": HandlerDefinition(
         "Manual posting task creation",
@@ -203,8 +203,33 @@ HANDLER_CATALOG = {
     ),
 }
 
-_SOURCE_JOBS = {"content_source_refresh", "sports_schedule_sync"}
-_MEDIUM_JOBS = {"backlink_prepare", "random_prepare", "medium_targets", "manual_task_creation"}
+LOG_RETENTION_DAYS = 7
+
+
+def _prune_storage_logs(settings: Settings, cutoff: datetime) -> int:
+    root = settings.resolved_storage_root / "logs"
+    if not root.is_dir():
+        return 0
+    active = {
+        "app.log",
+        "api.log",
+        "automation-worker.log",
+        "frontend-out.log",
+        "frontend-error.log",
+        "supervisord.log",
+    }
+    removed = 0
+    for path in root.rglob("*"):
+        if not path.is_file() or path.is_symlink() or path.name in active:
+            continue
+        try:
+            if datetime.fromtimestamp(path.stat().st_mtime, UTC) < cutoff.replace(tzinfo=UTC):
+                path.unlink()
+                removed += 1
+        except (OSError, ValueError):
+            continue
+    return removed
+
 _BACKLINK_INDEXING_JOBS = {
     "backlink_detect",
     "backlink_verify",
@@ -263,31 +288,21 @@ class HandlerRegistry:
             None,
         )
 
-    def _article_ai_ready(self) -> bool:
-        for provider in self.ai_repo.list_providers():
-            if not provider.is_active or not provider.generation_enabled:
-                continue
-            if provider.provider_type == "localai":
-                return True
-            if provider.provider_type == "gemini" and (
-                provider.encrypted_api_key or self.settings.gemini_api_key.strip()
-            ):
-                return True
-        return False
-
-    def readiness(self, kind: str, website_id: int) -> dict[str, Any]:
+    def readiness(self, kind: str, website_id: int | None) -> dict[str, Any]:
         handler = HANDLER_CATALOG.get(kind)
         if handler is None:
             return {"ready": False, "reason": "This automation handler is unknown."}
         if handler.blocked_reason:
             return {"ready": False, "reason": handler.blocked_reason}
-        site = self.website_repo.get_by_id(website_id)
+        if kind in GLOBAL_KINDS:
+            return {"ready": True, "reason": None}
+        site = self.website_repo.get_by_id(website_id) if website_id else None
         if site is None or site.status != "active":
             return {"ready": False, "reason": "Select an active website."}
-        if kind == "article_generate" and not self._article_ai_ready():
+        if kind == "article_generate" and not self._gemini():
             return {
                 "ready": False,
-                "reason": "Test and enable an active Gemini or LocalAI provider.",
+                "reason": "Test and enable a free-first Gemini provider.",
             }
         if kind == "article_publish":
             profiles = [
@@ -327,7 +342,7 @@ class HandlerRegistry:
                 "ready": False,
                 "reason": "Verify the configured Search Console property first.",
             }
-        if kind in _SOURCE_JOBS:
+        if kind in SOURCE_KINDS:
             source_type = "sports_schedule" if kind == "sports_schedule_sync" else None
             plan = ContentSourceService(self.db, self.settings).refresh_plan(
                 website_id, source_type=source_type
@@ -337,7 +352,7 @@ class HandlerRegistry:
                     "ready": False,
                     "reason": "Assign an active source supported by a public retrieval adapter.",
                 }
-        if kind in _MEDIUM_JOBS and not self._medium_accounts(kind, website_id):
+        if kind in MEDIUM_KINDS and not self._medium_accounts(kind, website_id):
             return {"ready": False, "reason": "Assign an active medium in the required category."}
         if kind == "backlink_indexnow":
             from sqlalchemy import select
@@ -365,15 +380,16 @@ class HandlerRegistry:
                 )
             )
             site_has_gsc = bool(
-                site.gsc_property_verified_at
-                and (site.gsc_property_url or "").strip()
+                site.gsc_property_verified_at and (site.gsc_property_url or "").strip()
             )
             if has_gsc is None and not site_has_gsc:
                 return {
                     "ready": False,
                     "reason": "Verify a Google Search Console property integration first.",
                 }
-        if kind == "planned_keywords_generate":
+        if kind == "website_blog_prepare" and not self._gemini():
+            return {"ready": False, "reason": "Test and enable a free-first Gemini provider."}
+        if kind in {"planned_keywords_generate", "website_blog_prepare"}:
             from app.services.editorial.blog_category_service import BlogCategoryService
             from app.services.editorial.blog_keyword_research import BlogKeywordResearchService
 
@@ -391,6 +407,106 @@ class HandlerRegistry:
                     "reason": "Configure and enable a LocalAI provider in AI Management.",
                 }
         return {"ready": True, "reason": None}
+
+    def medium_owners(self, kind: str) -> dict[int, list[int]]:
+        category = {
+            "medium_editorial_plan": "editorial",
+            "backlink_prepare": "editorial",
+            "random_prepare": "editorial",
+            "manual_task_creation": "manual",
+        }.get(kind)
+        owners: dict[int, list[int]] = {}
+        for medium_id, site_id in AutomationRepository(self.db).medium_sites(category):
+            owners.setdefault(medium_id, []).append(site_id)
+        return owners
+
+    def job_readiness(self, job: AutomationJob) -> dict[str, Any]:
+        params = job.parameters or {}
+        if job.kind in SOURCE_KINDS and job.website_id is None:
+            service = ContentSourceService(self.db, self.settings)
+            if not service.repo.assigned(params["source_id"], params["owner_id"]):
+                return {"ready": False, "reason": "The source assignment is no longer active."}
+            return self.readiness(job.kind, params["owner_id"])
+        if job.kind in MEDIUM_KINDS and job.website_id is None:
+            owners = self.medium_owners(job.kind).get(params["medium_id"], [])
+            if not set(owners).intersection(params["owner_ids"]):
+                return {"ready": False, "reason": "The medium has no remaining active assignments."}
+            return self.readiness(job.kind, owners[0])
+        return self.readiness(job.kind, job.website_id)
+
+    def preview(self, job: AutomationJob) -> dict[str, Any]:
+        handler = HANDLER_CATALOG.get(job.kind)
+        return _result(
+            "Preview only. No records were changed by the automation action.",
+            dry_run=True,
+            intended_actions=[handler.description] if handler else [],
+            dependency=self.job_readiness(job),
+        )
+
+    def execute_job(self, job: AutomationJob) -> dict[str, Any]:
+        params = job.parameters or {}
+        if job.kind == "daily_report":
+            return self._report()
+        if job.kind == "resource_guardian":
+            from app.repositories.settings_repo import SQLAlchemySettingsRepository
+
+            overrides = SQLAlchemySettingsRepository(self.db).list_all()
+            sample = HealthService(settings=self.settings).get_system_resources(
+                effective_settings={
+                    r.setting_key: r.value_json for r in overrides if not r.is_secret
+                }
+            )
+            return _result(
+                f"Resource Guardian reported {sample.guardian_status}.",
+                processed=1,
+                succeeded=1,
+                reasons=sample.guardian_reasons,
+            )
+        if job.kind == "maintenance":
+            cutoff = utc_now_naive() - timedelta(days=LOG_RETENTION_DAYS)
+            repo = AutomationRepository(self.db)
+            repo.control(lock=True)
+            count = repo.prune(cutoff) + repo.prune_logs(cutoff)
+            count += _prune_storage_logs(self.settings, cutoff)
+            return _result(
+                f"Pruned {count} expired history and log records.",
+                processed=count,
+                succeeded=count,
+            )
+        if job.kind in MEDIUM_KINDS and params.get("medium_id"):
+            medium_id = params["medium_id"]
+            owners = self.medium_owners(job.kind).get(medium_id, [])
+            actions = (
+                ("backlink_prepare", "random_prepare")
+                if job.kind == "medium_editorial_plan"
+                else (job.kind,)
+            )
+            results = []
+            for action in actions:
+                for site_id in owners:
+                    if site_id not in params["owner_ids"]:
+                        continue
+                    site = self.website_repo.get_by_id(site_id)
+                    if site is None or site.status != "active":
+                        continue
+                    result = self._medium_work(action, site, medium_id=medium_id)
+                    if result["succeeded"]:
+                        results.append({**result, "website_id": site_id})
+                        break
+            if not results:
+                return _result(
+                    "No eligible capacity or approved material for this medium.", skipped=1
+                )
+            if len(actions) == 1:
+                return {**results[0], "medium_id": medium_id}
+            return _result(
+                f"Prepared {len(results)} posting types for medium #{medium_id}.",
+                processed=len(actions),
+                succeeded=len(results),
+                medium_id=medium_id,
+                plans=results,
+            )
+        return self.execute(job.kind, job.website_id or params["owner_id"], run_id=job.id)
 
     def dry_run(self, kind: str, website_id: int) -> dict[str, Any]:
         dependency = self.readiness(kind, website_id)
@@ -422,6 +538,10 @@ class HandlerRegistry:
                 return self._index(site, run_id)
             if kind == "google_submit":
                 return self._google_submit(site)
+            if kind in {"weekly_plan", "monthly_plan"}:
+                return self._plan(site, "weekly" if kind == "weekly_plan" else "monthly")
+            if kind == "social_publish":
+                return self._publish_social(site)
             if kind == "article_generate":
                 return self._article_generate(site, run_id)
             if kind == "article_publish":
@@ -433,8 +553,8 @@ class HandlerRegistry:
             if kind == "planned_keywords_generate":
                 return self._planned_keywords_generate(site, run_id)
             if kind == "daily_report":
-                return self._report(site)
-            if kind in _SOURCE_JOBS:
+                return self._report()
+            if kind in SOURCE_KINDS:
                 source_type = "sports_schedule" if kind == "sports_schedule_sync" else None
                 job = self.db.get(AutomationJob, run_id)
                 source_id = (job.parameters or {}).get("source_id") if job else None
@@ -442,18 +562,20 @@ class HandlerRegistry:
                     site.id,
                     source_type=source_type,
                     source_ids={source_id} if source_id else None,
-                    force=bool(source_id),
+                    force=bool(
+                        source_id and job and job.website_id is not None and job.trigger == "manual"
+                    ),
                     use_localai=True,
                 )
                 if wait := result.get("retry_after_seconds"):
                     detail = result["sources"][-1].get("message") or result["summary"]
                     raise HandlerError(detail, retryable=True, retry_after_seconds=wait)
-                if source_id and not result["succeeded"]:
+                if source_id and result["failed"]:
                     outcomes = result["sources"]
                     detail = outcomes[0].get("message") if outcomes else None
                     raise HandlerError(detail or "Source unavailable or already refreshing.")
                 return result
-            if kind in _MEDIUM_JOBS:
+            if kind in MEDIUM_KINDS:
                 return self._medium_work(kind, site)
             if kind in _BACKLINK_INDEXING_JOBS:
                 return self._backlink_indexing_work(kind, site)
@@ -467,6 +589,7 @@ class HandlerRegistry:
 
     def _medium_accounts(self, kind: str, website_id: int) -> list[MediumResponse]:
         category = {
+            "medium_editorial_plan": "editorial",
             "backlink_prepare": "editorial",
             "random_prepare": "editorial",
             "manual_task_creation": "manual",
@@ -477,8 +600,12 @@ class HandlerRegistry:
             is_active=True,
         )
 
-    def _medium_work(self, kind: str, site: Website) -> dict[str, Any]:
+    def _medium_work(
+        self, kind: str, site: Website, *, medium_id: int | None = None
+    ) -> dict[str, Any]:
         accounts = self._medium_accounts(kind, site.id)
+        if medium_id is not None:
+            accounts = [account for account in accounts if account.id == medium_id]
         mediums = MediumService(self.db)
         if kind == "medium_targets":
             return _result(
@@ -486,7 +613,9 @@ class HandlerRegistry:
                 processed=len(accounts),
                 succeeded=len(accounts),
                 allocations=[
-                    mediums.posting_targets(account.id, website_id=site.id).model_dump(
+                    mediums.posting_targets(
+                        account.id, website_id=None if medium_id else site.id
+                    ).model_dump(
                         mode="json",
                     )
                     for account in accounts
@@ -531,6 +660,11 @@ class HandlerRegistry:
                             mediums,
                         )
                     else:
+                        if AutomationRepository(self.db).has_plan(
+                            site.id, start, end, frequency, account.id, post_type
+                        ):
+                            skipped += 1
+                            continue
                         plan = editorial.generate_plan(
                             site.id,
                             plan_type=frequency if frequency in {"weekly", "monthly"} else "custom",
@@ -598,13 +732,19 @@ class HandlerRegistry:
             if scheduled is None:
                 continue
             candidates = editorial.available_source_items(
-                list(sources), medium.id, utc_now_naive() - timedelta(days=7),
+                list(sources),
+                medium.id,
+                utc_now_naive() - timedelta(days=7),
                 publication_at=scheduled,
             )
-            item = next((
-                item for item in candidates
-                if not mediums.repo.reservation_by_key(medium.id, f"manual:reference:{item.id}")
-            ), None)
+            item = next(
+                (
+                    item
+                    for item in candidates
+                    if not mediums.repo.reservation_by_key(medium.id, f"manual:reference:{item.id}")
+                ),
+                None,
+            )
             source = sources[item.source_id] if item else sports
             if source is None:
                 continue
@@ -612,7 +752,8 @@ class HandlerRegistry:
             if source.source_type == "sports_schedule":
                 reference = match_reference(item) if item else {"source_id": source.id}
             key = (
-                f"manual:reference:{item.id}" if item
+                f"manual:reference:{item.id}"
+                if item
                 else f"manual:awaiting:{source.id}:{scheduled.isoformat()}"
             )
             instructions = [source.instructions or "Review the original source before posting."]
@@ -631,7 +772,8 @@ class HandlerRegistry:
                         scheduled_at=scheduled.replace(tzinfo=UTC),
                         idempotency_key=key,
                         caption=(
-                            f"Discussion: {item.title}\n\nSource: {item.source_url}" if item
+                            f"Discussion: {item.title}\n\nSource: {item.source_url}"
+                            if item
                             else "Awaiting Source Update"
                         ),
                         target_url=item.source_url if item else None,
@@ -941,6 +1083,8 @@ class HandlerRegistry:
         )
         try:
             result = service.submit_website_to_google(site.id, trigger="automation")
+            if result["status"] == "deferred":
+                raise HandlerError(result["message"], retryable=True, retry_after_seconds=300)
             if result["status"] == "quota_exceeded":
                 raise HandlerError(
                     result["message"],
@@ -964,6 +1108,9 @@ class HandlerRegistry:
         from app.cli import _build_ai_generation_service, _build_article_publishing_service
         from app.services.ai.generation_service import AiGenerationService
 
+        provider = self._gemini()
+        if provider is None:
+            raise HandlerError("An active verified Gemini profile is required.")
         editorial_repo = SQLAlchemyEditorialRepository(self.db)
         fetcher = SafeHttpFetcher(settings=self.settings)
         mediums = MediumService(self.db)
@@ -1001,6 +1148,7 @@ class HandlerRegistry:
                 )
                 auto_pub = bool(
                     profile is not None
+                    and profile.website_id == site.id
                     and profile.platform == "telegraph"
                     and profile.enabled
                     and profile.connection_status == "connected"
@@ -1010,7 +1158,7 @@ class HandlerRegistry:
                     queued = ai_service.enqueue_article_generation(
                         site.id,
                         article.id,
-                        provider_id=None,
+                        provider_id=provider.id,
                         user_id=None,
                         ip_address=None,
                         dispatch=False,
@@ -1018,7 +1166,7 @@ class HandlerRegistry:
                         auto_approve=auto_pub,
                         auto_publish_profile_id=profile.id if auto_pub and profile else None,
                         scheduled_publish_at=topic.target_publish_at,
-                        allow_localai_fallback=True,
+                        allow_localai_fallback=False,
                         automation_run_id=run_id,
                     )
                     done = ai_service.execute_job(
@@ -1058,38 +1206,47 @@ class HandlerRegistry:
         ai = _build_ai_generation_service(self.db, self.settings)
         fetcher = SafeHttpFetcher(settings=self.settings)
         editorial = EditorialService(
-            settings=self.settings, website_repo=self.website_repo,
-            content_repo=SQLAlchemyContentRepository(self.db), keyword_repo=self.review_repo,
-            editorial_repo=SQLAlchemyEditorialRepository(self.db), fetcher=fetcher,
-            ai_repo=self.ai_repo, ai_generation_service=ai,
+            settings=self.settings,
+            website_repo=self.website_repo,
+            content_repo=SQLAlchemyContentRepository(self.db),
+            keyword_repo=self.review_repo,
+            editorial_repo=SQLAlchemyEditorialRepository(self.db),
+            fetcher=fetcher,
+            ai_repo=self.ai_repo,
+            ai_generation_service=ai,
         )
         try:
             service = WeeklyBlogService(
-                SQLAlchemyBlogGenerationRepository(self.db), editorial, ai,
+                SQLAlchemyBlogGenerationRepository(self.db),
+                editorial,
+                ai,
             )
             if parameters.get("week_start"):
                 monday = date.fromisoformat(parameters["week_start"])
             else:
-                config = service.settings(site.id)
-                if job.trigger == "schedule" and not config.automatic_generation_enabled:
-                    return _result("Automatic weekly blog generation is disabled.")
                 run_day = ensure_utc(job.created_at).astimezone(MANILA).date()
-                if job.trigger == "schedule" and config.generation_day != 0:
+                if run_day.weekday() != 0:
                     run_day += timedelta(days=7)
                 monday = monday_for(run_day)
             week = service.generate_week(
-                site.id, monday, user_id=parameters.get("user_id"), automation_run_id=run_id,
+                site.id,
+                monday,
+                user_id=parameters.get("user_id"),
+                automation_run_id=run_id,
             )
             if service.ready_for_retry:
                 raise HandlerError(
                     "One or more drafts are waiting for generation capacity.",
-                    retryable=True, retry_after_seconds=service.retry_after_seconds,
+                    retryable=True,
+                    retry_after_seconds=service.retry_after_seconds,
                 )
             return _result(
                 f"Prepared {week.planned_article_count} planned website blogs.",
-                processed=len(week.articles), succeeded=week.pending_approval_count,
+                processed=len(week.articles),
+                succeeded=week.pending_approval_count,
                 failed=sum(article.status == "needs_review" for article in week.articles),
-                shortage_count=week.shortage_count, week_start=monday.isoformat(),
+                shortage_count=week.shortage_count,
+                week_start=monday.isoformat(),
                 shortage_reasons=week.shortage_reasons[:10],
                 rejected_candidates=week.rejected_candidates[:20],
                 inventory_warning=week.inventory_warning,
@@ -1105,7 +1262,8 @@ class HandlerRegistry:
         published = sum(job.status == "completed" for job in jobs)
         return _result(
             f"Published {published} approved website blogs.",
-            processed=len(jobs), succeeded=published,
+            processed=len(jobs),
+            succeeded=published,
             failed=sum(job.status in {"failed", "verification_required"} for job in jobs),
             api_calls=None,
         )
@@ -1123,7 +1281,7 @@ class HandlerRegistry:
         res = BlogKeywordResearchService(self.db, self.settings).generate_planned_keywords(
             site.id,
             count=count,
-            user_id=None,
+            user_id=params.get("user_id"),
         )
         return _result(
             res.message,
@@ -1133,9 +1291,63 @@ class HandlerRegistry:
             failed=0,
             api_calls=0,
             added_keywords=res.added,
+            rejected_count=res.rejected_count,
             planned_total=len(res.planned_keywords),
             categories_used=res.categories_used,
             inventory_warning=res.inventory_warning,
+        )
+
+    def _plan(self, site: Website, period: str) -> dict[str, Any]:
+        start, following = calendar_period_window(datetime.now(MANILA).date(), period)
+        end = following - timedelta(seconds=1)
+        if AutomationRepository(self.db).has_plan(site.id, start, end, period):
+            return _result(
+                "An editorial plan already exists for this period.", skipped=1, processed=1
+            )
+        fetcher = SafeHttpFetcher(settings=self.settings)
+        try:
+            editorial = EditorialService(
+                settings=self.settings,
+                website_repo=self.website_repo,
+                content_repo=SQLAlchemyContentRepository(self.db),
+                keyword_repo=self.review_repo,
+                editorial_repo=SQLAlchemyEditorialRepository(self.db),
+                fetcher=fetcher,
+                medium_service=MediumService(self.db),
+            )
+            plan = editorial.generate_plan(
+                site.id,
+                plan_type=period,
+                starts_at=start.replace(tzinfo=UTC),
+                ends_at=end.replace(tzinfo=UTC),
+                article_count=None,
+                user_id=None,
+            )
+            count = len(plan["topics"])
+            return _result(f"Prepared {count} editorial topics.", processed=count, succeeded=count)
+        except ValidationAppError as exc:
+            return _result(exc.detail, skipped=1)
+        finally:
+            fetcher.close()
+
+    def _publish_social(self, site: Website) -> dict[str, Any]:
+        from app.cli import _build_publishing_service
+
+        service = _build_publishing_service(self.db, self.settings)
+        ids = AutomationRepository(self.db).social_due(site.id, utc_now_naive())
+        jobs = [
+            service.execute_job(
+                job_id, worker_id="automation-social", automation_website_id=site.id
+            )
+            for job_id in ids
+        ]
+        published = sum(job.status == "published" for job in jobs)
+        return _result(
+            f"Published {published} of {len(jobs)} due social posts.",
+            processed=len(jobs),
+            succeeded=published,
+            api_calls=None,
+            failed=sum(job.status in {"failed", "verification_required"} for job in jobs),
         )
 
     def _article_publish(self, site: Website) -> dict[str, Any]:
@@ -1143,6 +1355,7 @@ class HandlerRegistry:
 
         editorial_repo = SQLAlchemyEditorialRepository(self.db)
         pub_service = _build_article_publishing_service(self.db, self.settings)
+        pub_service.sync_wordpress_com_publications(website_id=site.id)
         articles = editorial_repo.list_articles(site.id, limit=50)
         queued_now = 0
         for article in articles:
@@ -1159,6 +1372,7 @@ class HandlerRegistry:
             profile = editorial_repo.get_profile_for_medium(medium_id)
             if (
                 profile is None
+                or profile.website_id != site.id
                 or profile.platform != "telegraph"
                 or not profile.enabled
                 or profile.connection_status != "connected"
@@ -1183,11 +1397,12 @@ class HandlerRegistry:
                     dispatch=False,
                 )
                 queued_now += 1
-        jobs = pub_service.run_due_jobs(limit=10)
+        jobs = [
+            pub_service.execute_job(row.id)
+            for row in editorial_repo.list_due_publication_jobs(limit=10, website_id=site.id)
+        ]
         succeeded = sum(1 for job in jobs if job.status == "completed")
-        failed = sum(
-            1 for job in jobs if job.status in {"failed", "verification_required"}
-        )
+        failed = sum(1 for job in jobs if job.status in {"failed", "verification_required"})
         return _result(
             f"Published {succeeded} due article(s) for {site.name} ({queued_now} newly queued).",
             processed=len(jobs),
@@ -1197,13 +1412,12 @@ class HandlerRegistry:
             api_calls=len(jobs),
         )
 
-    def _report(self, site: Website) -> dict[str, Any]:
+    def _report(self) -> dict[str, Any]:
         from app.services.daily_activity import build_daily_activity
 
         summary = build_daily_activity(
             self.db,
             timezone=self.settings.app_timezone,
-            website_id=site.id,
         )
         return _result(
             "Daily activity totals collected from saved records.",
@@ -1235,6 +1449,7 @@ class HandlerRegistry:
             if not general.auto_processing_enabled:
                 return _result(
                     "Automatic backlink indexing processing is disabled in Settings.",
+                    skip_reason="Enable automatic backlink processing in Settings.",
                     processed=0,
                     succeeded=0,
                     skipped=0,

@@ -37,7 +37,12 @@ from app.schemas.common import MessageResponse, PaginationMeta
 from app.services.ai.exceptions import AiProviderNotConfiguredError
 from app.services.ai.localai import LocalAiProvider
 from app.services.ai.model_registry import normalize_model_name, sort_models_free_first
-from app.services.ai.prompt_log import encrypt_prompt_exchange, redact_ai_log_text
+from app.services.ai.prompt_log import (
+    build_prompt_log_events_fallback,
+    redact_ai_log_text,
+    resolve_prompt_log_source_page,
+    start_ai_prompt_log,
+)
 from app.services.ai.provider import (
     GENERATION_PROBE_PROMPT,
     AiProviderClientProtocol,
@@ -189,7 +194,12 @@ class AiManagementService:
                 "available_models_json": [],
                 "default_temperature": payload.default_temperature,
                 "max_output_tokens": payload.max_output_tokens,
-                "request_timeout_seconds": payload.request_timeout_seconds,
+                "request_timeout_seconds": (
+                    self.settings.localai_timeout_seconds
+                    if payload.provider_type == "localai"
+                    and "request_timeout_seconds" not in payload.model_fields_set
+                    else payload.request_timeout_seconds
+                ),
                 "max_retry_attempts": payload.max_retry_attempts,
                 "daily_request_limit": payload.daily_request_limit,
                 "daily_token_limit": payload.daily_token_limit,
@@ -364,9 +374,40 @@ class AiManagementService:
                 error_detail=str(exc),
             )
 
+        probe_session = None
+        if verify_generation and provider.provider_type in {"gemini", "localai"}:
+            probe_prompt = (
+                'Return {"status":"ok"}'
+                if provider.provider_type == "localai"
+                else GENERATION_PROBE_PROMPT
+            )
+            probe_session = start_ai_prompt_log(
+                ai_repo=self.ai_repo,
+                encryption_key=self.settings.app_encryption_key,
+                task_type="connection_probe",
+                model_name=provider.selected_model,
+                ai_provider_id=provider.id,
+                context_mode="metadata_only",
+                system_instruction=(
+                    "Return only valid JSON." if provider.provider_type == "localai" else None
+                ),
+                user_prompt=probe_prompt,
+                estimated_input_tokens=estimate_tokens_from_text(probe_prompt),
+                api_key=api_key,
+                initial_message=(
+                    f"Started connection & model probe for '{provider.name}' "
+                    f"({provider.selected_model})."
+                ),
+            )
+            probe_session.step(
+                "request_sent",
+                f"Sending probe request to {provider.provider_type.upper()} "
+                f"(timeout {provider.request_timeout_seconds}s).",
+            )
+
         if provider.provider_type == "localai":
             res = LocalAiProvider().test_connection(
-                base_url=provider.base_url or "http://127.0.0.1:8081/v1",
+                base_url=provider.base_url or self.settings.localai_base_url,
                 api_key=api_key,
                 selected_model=provider.selected_model,
                 timeout_seconds=provider.request_timeout_seconds,
@@ -395,44 +436,43 @@ class AiManagementService:
             updates["last_verified_at"] = now_naive
         self.ai_repo.update_provider(provider.id, updates)
 
-        if verify_generation and res.model_available and provider.provider_type == "gemini":
+        if probe_session is not None:
             probe = res.generation_result
-            self.ai_repo.create_log(
-                {
-                    "job_id": None,
-                    "ai_provider_id": provider.id,
-                    "prompt_template_id": None,
-                    "website_id": None,
-                    "website_content_id": None,
-                    "task_type": "connection_probe",
-                    "model_name": res.selected_model,
-                    "context_mode": "metadata_only",
-                    "cache_hit": False,
-                    "cache_key_hash": None,
-                    "status": "succeeded" if res.connected else "failed",
-                    "estimated_input_tokens": estimate_tokens_from_text(GENERATION_PROBE_PROMPT),
-                    "measured_input_tokens": probe.measured_input_tokens if probe else None,
-                    "measured_output_tokens": probe.measured_output_tokens if probe else None,
-                    "total_measured_tokens": res.generation_probe_tokens,
-                    "token_usage_status": (
-                        "measured" if (
-                            res.generation_probe_tokens is not None
-                            or (probe and probe.raw_usage_available)
-                        ) else "unknown"
-                    ),
-                    "estimated_cost_usd": None,
-                    "latency_ms": probe.latency_ms if probe else res.latency_ms,
-                    "error_code": None if res.connected else "PROBE_FAILED",
-                    "error_message": safe_err[:500] if safe_err else None,
-                    "encrypted_prompt_exchange": encrypt_prompt_exchange(
-                        self.settings.app_encryption_key,
-                        user_prompt=GENERATION_PROBE_PROMPT,
-                        response=(probe.raw_text or None) if probe else None,
-                        api_key=api_key,
-                    ),
-                }
-            )
+            if not res.model_available and not res.connected:
+                probe_session.finish(
+                    status="failed",
+                    model_name=res.selected_model,
+                    latency_ms=res.latency_ms,
+                    error_code="PROBE_FAILED",
+                    error_message=safe_err or "Connection probe failed.",
+                )
+            elif not res.model_available:
+                probe_session.finish(
+                    status="failed",
+                    model_name=res.selected_model,
+                    latency_ms=res.latency_ms,
+                    error_code="MODEL_NOT_AVAILABLE",
+                    error_message=safe_err
+                    or f"Selected model '{res.selected_model}' is not installed.",
+                )
+            else:
+                probe_session.step(
+                    "response_received",
+                    f"Model '{res.selected_model}' responded "
+                    f"({len(res.discovered_models)} model(s) discovered).",
+                )
+                probe_session.finish(
+                    status="succeeded" if res.connected else "failed",
+                    model_name=res.selected_model,
+                    response_text=(probe.raw_text or None) if probe else None,
+                    provider_result=probe,
+                    latency_ms=probe.latency_ms if probe else res.latency_ms,
+                    total_measured_tokens=res.generation_probe_tokens,
+                    error_code=None if res.connected else "PROBE_FAILED",
+                    error_message=safe_err,
+                )
 
+        svc_label = "LocalAI" if provider.provider_type == "localai" else "Gemini"
         self.activity_repo.create(
             user_id=user_id,
             actor_type="admin",
@@ -440,7 +480,7 @@ class AiManagementService:
             action="ai_provider.tested",
             level="info" if res.connected else "warning",
             message=(
-                f"Tested Gemini provider '{provider.name}': "
+                f"Tested {svc_label} provider '{provider.name}': "
                 f"{'connected' if res.connected else 'failed'}."
             ),
             metadata={
@@ -477,7 +517,7 @@ class AiManagementService:
             api_key = self._decrypt_provider_key(provider)
             if provider.provider_type == "localai":
                 descriptors = LocalAiProvider().list_models(
-                    base_url=provider.base_url or "http://127.0.0.1:8081/v1",
+                    base_url=provider.base_url or self.settings.localai_base_url,
                     api_key=api_key,
                     timeout_seconds=provider.request_timeout_seconds,
                 )
@@ -526,6 +566,11 @@ class AiManagementService:
             website_name=site.name if site else None,
             website_content_id=row.website_content_id,
             task_type=row.task_type,
+            source_page=resolve_prompt_log_source_page(
+                row.task_type,
+                website_id=row.website_id,
+                website_content_id=row.website_content_id,
+            ),
             model_name=row.model_name,
             context_mode=row.context_mode,
             cache_hit=row.cache_hit,
@@ -579,17 +624,89 @@ class AiManagementService:
         row = self.ai_repo.get_log_by_id(log_id)
         if row is None:
             raise NotFoundError(f"AI log #{log_id} not found.")
-        if not row.encrypted_prompt_exchange:
-            return AiPromptLogDetailResponse()
-        try:
-            payload = json.loads(
-                decrypt_secret(row.encrypted_prompt_exchange, self.settings.app_encryption_key)
+        is_processing = row.status == "processing"
+        created_utc = ensure_utc(row.created_at) or utc_now()
+        safe_err = redact_ai_log_text(row.error_message) if row.error_message else None
+        base_meta: dict[str, Any] = {
+            "status": row.status,
+            "is_processing": is_processing,
+            "latency_ms": row.latency_ms,
+            "estimated_input_tokens": row.estimated_input_tokens,
+            "measured_input_tokens": row.measured_input_tokens,
+            "measured_output_tokens": row.measured_output_tokens,
+            "total_measured_tokens": row.total_measured_tokens,
+            "error_code": row.error_code,
+            "error_message": safe_err,
+        }
+
+        def _parse_iso(raw: Any) -> datetime | None:
+            if not isinstance(raw, str) or not raw.strip():
+                return None
+            try:
+                return ensure_utc(datetime.fromisoformat(raw.replace("Z", "+00:00")))
+            except ValueError:
+                return None
+
+        payload: dict[str, Any] | None = None
+        capture_status = "not_captured"
+        if row.encrypted_prompt_exchange:
+            try:
+                loaded = json.loads(
+                    decrypt_secret(row.encrypted_prompt_exchange, self.settings.app_encryption_key)
+                )
+                if isinstance(loaded, dict):
+                    payload = loaded
+                    capture_status = "captured"
+                else:
+                    capture_status = "unavailable"
+            except (ConfigurationError, ValueError, TypeError):
+                capture_status = "unavailable"
+
+        started_at = _parse_iso(payload.get("started_at")) if payload else None
+        started_at = started_at or created_utc
+        finished_at = _parse_iso(payload.get("finished_at")) if payload else None
+        if finished_at is None and not is_processing:
+            if row.latency_ms is not None:
+                finished_at = started_at + timedelta(milliseconds=max(0, int(row.latency_ms)))
+            else:
+                finished_at = created_utc
+
+        if is_processing:
+            elapsed_ms: int | None = max(0, int((utc_now() - started_at).total_seconds() * 1000))
+        elif row.latency_ms is not None:
+            elapsed_ms = max(0, int(row.latency_ms))
+        elif finished_at is not None:
+            elapsed_ms = max(0, int((finished_at - started_at).total_seconds() * 1000))
+        else:
+            elapsed_ms = None
+
+        raw_events = payload.get("events") if payload else None
+        events = (
+            raw_events
+            if isinstance(raw_events, list) and len(raw_events) > 0
+            else build_prompt_log_events_fallback(
+                row=row,
+                payload=payload,
+                started_at=started_at,
+                finished_at=finished_at,
+                is_processing=is_processing,
             )
-            return AiPromptLogDetailResponse.model_validate(
-                {**payload, "capture_status": "captured"}
-            )
-        except (ConfigurationError, ValueError, TypeError):
-            return AiPromptLogDetailResponse(capture_status="unavailable")
+        )
+        return AiPromptLogDetailResponse.model_validate(
+            {
+                **base_meta,
+                "capture_status": capture_status,
+                "started_at": started_at,
+                "finished_at": finished_at,
+                "elapsed_ms": elapsed_ms,
+                "system_instruction": payload.get("system_instruction") if payload else None,
+                "user_prompt": payload.get("user_prompt") if payload else None,
+                "response": payload.get("response") if payload else None,
+                "error_detail": payload.get("error_detail") if payload else None,
+                "truncated": bool(payload.get("truncated", False)) if payload else False,
+                "events": events,
+            }
+        )
 
     def export_history_csv(
         self,
@@ -616,6 +733,7 @@ class AiManagementService:
                 "provider",
                 "website",
                 "task_type",
+                "source_page",
                 "model_name",
                 "context_mode",
                 "cache_hit",
@@ -644,6 +762,7 @@ class AiManagementService:
                     ),
                     item.website_name or "",
                     item.task_type,
+                    item.source_page or "",
                     item.model_name,
                     item.context_mode,
                     item.cache_hit,

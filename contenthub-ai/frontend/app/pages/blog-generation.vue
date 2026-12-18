@@ -389,7 +389,7 @@ onBeforeUnmount(() => {
           </ul>
           <div class="flex flex-wrap gap-3 pt-1">
             <NuxtLink
-              v-if="websiteId"
+              v-if="websiteId && week.active_category_count === 0"
               :to="{ path: `/websites/${websiteId}`, query: { tab: 'settings' }, hash: '#website-blog-generation' }"
               class="font-medium underline"
             >

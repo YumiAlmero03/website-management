@@ -1315,7 +1315,8 @@ class PublishingService:
         return prepared_inputs
 
     def execute_job(
-        self, job_id: int, *, worker_id: str | None = None
+        self, job_id: int, *, worker_id: str | None = None,
+        automation_website_id: int | None = None,
     ) -> PublishingJobResponse:
         self.pub_repo.recover_stale_jobs(
             stale_minutes=self.settings.publishing_stale_timeout_minutes
@@ -1324,6 +1325,10 @@ class PublishingService:
         if existing_job is None:
             raise NotFoundError(f"Publishing job #{job_id} not found.")
 
+        if automation_website_id is not None and existing_job.website_id != automation_website_id:
+            raise ConflictError("The publication no longer belongs to this website.")
+        if existing_job.status not in {"queued", "deferred"}:
+            return self._to_job_response(existing_job)
         eff_map = self.settings_service.get_effective_map()
         resources = self.health_service.get_system_resources(effective_settings=eff_map)
         if resources.guardian_status == "critical":
@@ -1387,6 +1392,29 @@ class PublishingService:
         profile: SocialProfile | None = ctx["profile"]
         platform: Platform | None = ctx["platform"]
         conn: SocialProfileConnection | None = ctx["connection"]
+        if automation_website_id is not None:
+            revision = (
+                self.post_repo.get_revision_by_id(claimed.approved_revision_id)
+                if claimed.approved_revision_id else None
+            )
+            if (
+                revision is None or revision.social_post_id != post.id
+                or revision.version_number != post.current_version
+                or claimed.approved_revision_id != post.approved_revision_id
+                or claimed.website_id != automation_website_id
+                or claimed.website_id != post.website_id or not profile
+                or post.social_profile_id != profile.id or profile.platform_id != post.platform_id
+                or claimed.social_profile_id != profile.id or profile.website_id != post.website_id
+                or not conn or conn.social_profile_id != profile.id
+                or conn.website_id != post.website_id
+                or conn.platform_id != post.platform_id
+                or conn.connection_status not in {"connected", "expiring_soon"}
+            ):
+                return self._mark_job_failed(
+                    claimed=claimed, post=post, profile=profile, platform=platform,
+                    category="policy_restriction", http_status=None,
+                    message="Recheck the scheduled post revision, approval and connection.",
+                )
         confirm_paid = bool((claimed.payload_json or {}).get("confirm_paid_api"))
         if reason := social_match_block_reason(
             self.post_repo, post, getattr(profile, "medium_id", None),

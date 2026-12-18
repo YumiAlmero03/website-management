@@ -24,8 +24,17 @@ from app.repositories.automation_repo import CLAIMABLE, AutomationRepository
 from app.repositories.editorial_repo import SQLAlchemyEditorialRepository
 from app.repositories.settings_repo import SQLAlchemySettingsRepository
 from app.schemas.automation import ControlResponse, Readiness, RuleResponse, RuleSettings
-from app.schemas.blog_generation import BlogGenerationSettings
 from app.services.automation_handlers import HANDLER_CATALOG, HandlerError, HandlerRegistry
+from app.services.automation_plan import (
+    DEFAULT_ORDER,
+    GLOBAL_KINDS,
+    MEDIUM_KINDS,
+    PUBLISH_KINDS,
+    SOURCE_KINDS,
+    prerequisites,
+    task_order,
+)
+from app.services.content_source import ContentSourceService
 from app.services.monitoring.health_service import HealthService
 from app.services.monitoring.resource_slots import occupied_slots
 
@@ -36,20 +45,29 @@ AI_KINDS = {
     "article_generate",
     "website_blog_prepare",
     "planned_keywords_generate",
+    "weekly_plan",
+    "monthly_plan",
+    "keywords",
+    "random_prepare",
+    "medium_editorial_plan",
 }
-PUBLISH_KINDS = {"social_publish", "article_publish", "website_blog_publish"}
-WEBSITE_BLOG_KINDS = {"website_blog_prepare", "website_blog_publish"}
+REVIEW_KINDS = {"social_publish", "weekly_plan", "monthly_plan", "medium_editorial_plan"}
 REPLAY_SAFE = {
     "scan",
     "keywords",
     "approval_prep",
     "index_recheck",
     "daily_report",
+    "weekly_plan",
+    "monthly_plan",
+    "maintenance",
+    "resource_guardian",
     "content_source_refresh",
     "sports_schedule_sync",
     "backlink_prepare",
     "random_prepare",
     "medium_targets",
+    "medium_editorial_plan",
     "manual_task_creation",
     "backlink_detect",
     "backlink_verify",
@@ -141,65 +159,45 @@ def _safe_value(value: Any, level: int = 0) -> Any:
 
 
 def _active_key(
-    kind: str, website_id: int, dry_run: bool, parameters: dict[str, Any] | None = None
+    kind: str, website_id: int | None, dry_run: bool, parameters: dict[str, Any] | None = None
 ) -> str:
-    if kind == "content_source_refresh" and parameters and parameters.get("source_id"):
-        return f"{website_id}:source:{parameters['source_id']}"
-    return f"{website_id}:{'dry' if dry_run else 'live'}:{kind}"
+    mode = "dry" if dry_run else "live"
+    params = parameters or {}
+    if kind in SOURCE_KINDS and params.get("source_id"):
+        return f"source:{mode}:{params['source_id']}"
+    if kind in MEDIUM_KINDS and params.get("medium_id"):
+        return f"medium:{mode}:{kind}:{params['medium_id']}"
+    return f"{website_id or 'global'}:{mode}:{kind}"
 
 
 def _resource_key(job: AutomationJob) -> str:
-    if not job.dry_run and job.kind in {"content_source_refresh", "sports_schedule_sync"}:
-        return "content-source-refresh"
-    if not job.dry_run and job.kind in {
-        "index_recheck",
-        "backlink_google_inspect",
-        "backlink_index_recheck",
-    }:
-        return "shared-index-inspection"
-    if not job.dry_run and job.kind == "index_recheck":
-        return "google-inspection-budget"
-    if not job.dry_run and job.kind in {"scan", "keywords", "approval_prep"}:
-        return f"{job.website_id}:content"
-    if not job.dry_run and job.kind in AI_KINDS:
-        return f"{job.website_id}:generation"
-    assert job.active_key
-    return job.active_key
+    # The normal lane serializes even unrelated tasks across processes. A
+    # dedicated publishing lock keeps long scans out of the publication path.
+    if job.dry_run:
+        assert job.active_key
+        return job.active_key
+    return "publishing" if job.kind in PUBLISH_KINDS else "automation"
 
 
-def _rule_settings(rule: AutomationRule | None, timezone: str) -> RuleSettings:
-    if rule is None:
-        return RuleSettings(timezone=timezone)
-    return RuleSettings.model_validate(rule, from_attributes=True)
+def _rule_settings(rule: AutomationRule | None, timezone: str, kind: str) -> RuleSettings:
+    if rule:
+        return RuleSettings.model_validate(rule, from_attributes=True)
+    defaults = RuleSettings(timezone=timezone, priority=DEFAULT_ORDER[kind])
+    if kind in PUBLISH_KINDS:
+        defaults.frequency, defaults.interval_minutes = "interval", 5
+    elif kind in {"weekly_plan", "website_blog_prepare", "medium_editorial_plan"}:
+        defaults.frequency, defaults.weekdays = "weekly", [0]
+    elif kind == "monthly_plan":
+        defaults.frequency = "monthly"
+    return defaults
 
 
-def _new_job(
-    rule: AutomationRule,
-    now: datetime,
-    *,
-    trigger: str,
-    dry_run: bool = False,
-    due: datetime | None = None,
-    dependency_reason: str | None = None,
-) -> AutomationJob:
-    stamp = due.isoformat(timespec="seconds") if due is not None else str(uuid4())
-    status = "blocked" if dependency_reason else "scheduled" if due is not None else "queued"
-    return AutomationJob(
-        rule_id=rule.id,
-        website_id=rule.website_id,
-        kind=rule.kind,
-        status=status,
-        idempotency_key=f"{trigger}:{rule.id}:{stamp}",
-        active_key=None if dependency_reason else _active_key(rule.kind, rule.website_id, dry_run),
-        priority=rule.priority,
-        max_attempts=rule.max_attempts,
-        scheduled_at=now.replace(microsecond=0),
-        trigger=trigger,
-        dry_run=dry_run,
-        dependency_reason=dependency_reason,
-        error_code="DEPENDENCY_BLOCKED" if dependency_reason else None,
-        finished_at=now if dependency_reason else None,
-    )
+def _scope(kind: str) -> str:
+    if kind in GLOBAL_KINDS:
+        return "global"
+    if kind in SOURCE_KINDS:
+        return "source"
+    return "medium" if kind in MEDIUM_KINDS else "website"
 
 
 class AutomationService:
@@ -216,14 +214,11 @@ class AutomationService:
         if not self.repo.website_exists(website_id):
             raise NotFoundError("Website not found.")
 
-    def _readiness(self, kind: str, website_id: int) -> Readiness:
+    def _readiness(self, kind: str) -> Readiness:
+        reason = HANDLER_CATALOG[kind].blocked_reason
         if not self.settings.automation_managed_schedules:
-            return Readiness(ready=False, reason="Managed automation is disabled in settings.")
-        result = self.registry.readiness(kind, website_id)
-        reason = result.get("reason")
-        return Readiness(
-            ready=bool(result.get("ready")), reason=_safe_text(reason) if reason else None
-        )
+            reason = "Managed automation is disabled in settings."
+        return Readiness(ready=not reason, reason=reason)
 
     def control(self, row: AutomationControl | None = None) -> ControlResponse:
         row = row or self.repo.control()
@@ -263,120 +258,241 @@ class AutomationService:
         self.repo.db.commit()
         return self.control(row)
 
-    def list_rules(self, website_id: int) -> list[RuleResponse]:
-        self._validate_site(website_id)
+    def list_rules(self) -> list[RuleResponse]:
         control = self.repo.control()
-        rules = {row.kind: row for row in self.repo.rules(website_id)}
-        latest = self.repo.latest_jobs(website_id)
-        executions = self.repo.latest_executions(website_id)
-        return [
-            self._rule_response(
-                kind,
-                website_id,
-                rules.get(kind),
-                latest.get(kind),
-                executions.get(kind),
-                control.paused,
+        rules = {row.kind: row for row in self.repo.rules()}
+        latest = self.repo.latest_jobs()
+        executions = self.repo.last_runs()
+        items = []
+        for kind, definition in HANDLER_CATALOG.items():
+            rule, job = rules.get(kind), latest.get(kind)
+            config = _rule_settings(rule, self.settings.app_timezone, kind)
+            readiness = self._readiness(kind)
+            status = "idle"
+            if rule and rule.review_reason:
+                status = "blocked"
+            elif job and job.status in ACTIVE:
+                status = "paused" if job.error_code == "OPERATOR_PAUSE" else job.status
+            elif not readiness.ready:
+                status = "blocked"
+            elif not config.enabled:
+                status = "disabled"
+            elif control.paused:
+                status = "paused"
+            elif job:
+                status = job.status
+            items.append(
+                RuleResponse(
+                    **config.model_dump(),
+                    id=rule.id if rule else None,
+                    kind=kind,
+                    scope=_scope(kind),
+                    review_reason=rule.review_reason if rule else None,
+                    approval_required=kind in REVIEW_KINDS and not config.enabled,
+                    label=definition.label,
+                    readiness=readiness,
+                    status=status,
+                    next_run_at=ensure_utc(rule.next_run_at) if rule else None,
+                    last_run_at=ensure_utc(executions.get(kind)),
+                    last_result=job.result if job else None,
+                )
             )
-            for kind in HANDLER_CATALOG
-        ]
+        return sorted(items, key=lambda item: (item.priority, DEFAULT_ORDER[item.kind], item.kind))
 
-    def _rule_response(
-        self,
-        kind: str,
-        website_id: int,
-        rule: AutomationRule | None,
-        latest: AutomationJob | None,
-        execution: AutomationJob | None,
-        paused: bool,
-    ) -> RuleResponse:
-        config = _rule_settings(rule, self.settings.app_timezone)
-        readiness = self._readiness(kind, website_id)
-        status = "idle"
-        if latest and latest.status in ACTIVE:
-            status = "paused" if latest.error_code == "OPERATOR_PAUSE" else latest.status
-        elif not readiness.ready:
-            status = "blocked"
-        elif not config.enabled:
-            status = "disabled"
-        elif paused:
-            status = "paused"
-        elif latest:
-            status = latest.status
-        return RuleResponse(
-            **config.model_dump(),
-            id=rule.id if rule else None,
-            website_id=website_id,
-            kind=kind,
-            label=HANDLER_CATALOG[kind].label,
-            readiness=readiness,
-            status=status,
-            next_run_at=ensure_utc(rule.next_run_at) if rule else None,
-            last_run_at=ensure_utc(execution.started_at) if execution else None,
-            last_result=execution.result if execution else None,
-        )
+    def _ensure_rule(self, kind: str) -> AutomationRule:
+        rule = self.repo.rule(kind)
+        if not rule:
+            config = _rule_settings(None, self.settings.app_timezone, kind)
+            rule = AutomationRule(global_kind=kind, kind=kind, **config.model_dump())
+            self.repo.add_rule(rule)
+        return rule
 
     def update_rule(
-        self,
-        website_id: int,
-        kind: str,
-        data: RuleSettings,
-        *,
-        actor: str,
-        website_settings: bool = False,
-        commit: bool = True,
+        self, kind: str, data: RuleSettings, *, actor: str, approve_integration: bool = False
     ) -> RuleResponse:
         self._validate_kind(kind)
-        if kind in WEBSITE_BLOG_KINDS and not website_settings:
-            raise ConflictError("Configure this rule in the website's Blog Generation settings.")
-        control = self.repo.control(lock=True)
-        self._validate_site(website_id)
-        if data.enabled and not (readiness := self._readiness(kind, website_id)).ready:
+        self.repo.control(lock=True)
+        if data.enabled and not (readiness := self._readiness(kind)).ready:
             raise ConflictError(readiness.reason or "Automation dependencies are unavailable.")
-        rule = self.repo.rule(website_id, kind)
+        rule = self._ensure_rule(kind)
+        if data.enabled and not rule.enabled and kind in REVIEW_KINDS and not approve_integration:
+            raise ConflictError("Verify and approve this integration before enabling it.")
         now = utc_now_naive()
-        values = data.model_dump()
-        schedule_fields = {
-            "enabled",
-            "frequency",
-            "timezone",
-            "time",
-            "weekdays",
-            "day_of_month",
-            "interval_minutes",
-        }
-        previous = _rule_settings(rule, self.settings.app_timezone)
-        if not rule:
-            rule = AutomationRule(website_id=website_id, kind=kind, **values)
-            self.repo.add_rule(rule)
-        else:
-            for name, value in values.items():
-                setattr(rule, name, value)
+        changed = any(
+            getattr(rule, field) != getattr(data, field)
+            for field in (
+                "frequency",
+                "timezone",
+                "time",
+                "weekdays",
+                "day_of_month",
+                "interval_minutes",
+            )
+        )
+        for name, value in data.model_dump().items():
+            setattr(rule, name, value)
+        rule.review_reason = None
         if not data.enabled:
             rule.next_run_at = None
-        elif rule.next_run_at is None or any(
-            values[name] != getattr(previous, name) for name in schedule_fields
-        ):
+        elif not rule.next_run_at or changed:
             rule.next_run_at = next_schedule(data, now)
         self.repo.event(
             None,
             "configured",
             created_at=now,
             actor=actor,
-            detail=f"Updated {kind} automation for website #{website_id}.",
+            detail=f"Updated global {kind} automation.",
         )
-        if commit:
-            self.repo.db.commit()
+        self.repo.db.commit()
+        return next(row for row in self.list_rules() if row.kind == kind)
+
+    def _enqueue(
+        self,
+        rule: AutomationRule,
+        website_id: int | None,
+        now: datetime,
+        *,
+        parameters: dict[str, Any] | None = None,
+        due: datetime | None = None,
+        dry_run: bool = False,
+        actor: str | None = None,
+        domain_action: bool = False,
+    ) -> AutomationJob | None:
+        key = _active_key(rule.kind, website_id, dry_run, parameters)
+        if self.repo.active_job(key):
+            return None
+        parents = []
+        if website_id and not dry_run and (required := prerequisites(rule.kind)):
+            parents = self.repo.prerequisite_jobs(website_id, required)
+        stamp = due.isoformat(timespec="seconds") if due else str(uuid4())
+        slot = f"{rule.id}:{stamp}:{key}"
+        if due and self.repo.slot_exists(slot):
+            return None
+        job = AutomationJob(
+            rule_id=rule.id,
+            website_id=website_id,
+            kind=rule.kind,
+            status="scheduled" if due else "queued",
+            trigger="schedule" if due else "manual" if domain_action else "run_now",
+            idempotency_key=slot,
+            active_key=key,
+            priority=rule.priority,
+            max_attempts=rule.max_attempts,
+            scheduled_at=now.replace(microsecond=0),
+            dry_run=dry_run,
+            parameters=parameters,
+            prerequisite_ids=[p.id for p in parents],
+        )
+        self.repo.add_job(job)
+        self.repo.event(job, job.status, created_at=now, actor=actor)
+        return job
+
+    def _targets(
+        self, kind: str, sites: list[int], now: datetime, *, scheduled: bool
+    ) -> Iterator[tuple[int | None, dict[str, Any] | None]]:
+        if kind in GLOBAL_KINDS:
+            yield None, None
+        elif kind in SOURCE_KINDS:
+            service = ContentSourceService(self.repo.db, self.settings)
+            for source_id, owner in service.automation_sources(sites, kind, now):
+                yield None, {"source_id": source_id, "owner_id": owner}
+        elif kind in MEDIUM_KINDS:
+            for medium_id, owners in self.registry.medium_owners(kind).items():
+                yield None, {"medium_id": medium_id, "owner_ids": owners}
         else:
-            self.repo.db.flush()
-        return self._rule_response(
-            kind,
-            website_id,
-            rule,
-            self.repo.latest_jobs(website_id).get(kind),
-            self.repo.latest_executions(website_id).get(kind),
-            control.paused,
-        )
+            for site_id in sites:
+                if (
+                    scheduled
+                    and kind == "website_blog_publish"
+                    and not (
+                        SQLAlchemyEditorialRepository(self.repo.db).list_due_publication_jobs(
+                            limit=1,
+                            website_blog_id=site_id,
+                            stale_before=now
+                            - timedelta(minutes=self.settings.publishing_stale_timeout_minutes),
+                        )
+                    )
+                ):
+                    continue
+                if (
+                    scheduled
+                    and kind == "social_publish"
+                    and not self.repo.social_due(site_id, now)
+                ):
+                    continue
+                yield site_id, None
+
+    def _prepare(
+        self,
+        rules: list[AutomationRule],
+        now: datetime,
+        *,
+        scheduled: bool,
+        dry_run: bool = False,
+        actor: str | None = None,
+    ) -> int:
+        sites = self.repo.active_sites()
+        count = 0
+        seen_sources: set[int] = set()
+        for rule in task_order(rules):
+            due = rule.next_run_at if scheduled else None
+            if scheduled:
+                rule.next_run_at = next_schedule(rule, now)
+            for site_id, params in self._targets(rule.kind, sites, now, scheduled=scheduled):
+                if params and (source_id := params.get("source_id")):
+                    if source_id in seen_sources:
+                        continue
+                    seen_sources.add(source_id)
+                if self._enqueue(
+                    rule, site_id, now, parameters=params, due=due, actor=actor, dry_run=dry_run
+                ):
+                    count += 1
+        return count
+
+    def dispatch(self, *, actor: str | None = None, maintenance_only: bool = False) -> int:
+        if not self.settings.automation_managed_schedules:
+            return 0
+        control = self.repo.control(lock=True)
+        now = utc_now_naive()
+        if not maintenance_only:
+            control.scheduler_checked_at = now
+        count = 0
+        if not control.paused:
+            rules = self.repo.due_rules(now)
+            if maintenance_only:
+                rules = [rule for rule in rules if rule.kind == "maintenance"]
+            if self.repo.outstanding(PUBLISH_KINDS):
+                # Leave the next normal batch due until the current one drains.
+                rules = [rule for rule in rules if rule.kind in PUBLISH_KINDS]
+            if rules:
+                count = self._prepare(rules, now, scheduled=True, actor=actor)
+        self.repo.db.commit()
+        return count
+
+    def _manual_rule(self, kind: str, dry_run: bool) -> AutomationRule:
+        self._validate_kind(kind)
+        if not self.settings.automation_managed_schedules:
+            raise ConflictError("Managed automation is disabled in settings.")
+        if self.repo.control(lock=True).paused and not dry_run:
+            raise ConflictError("Resume automation before requesting a live run.")
+        rule = self._ensure_rule(kind)
+        if kind in PUBLISH_KINDS and not dry_run and not rule.enabled:
+            raise ConflictError("Enable the verified publishing rule before a live run.")
+        return rule
+
+    def run_all(self, kind: str, *, dry_run: bool, actor: str) -> int:
+        rule = self._manual_rule(kind, dry_run)
+        if not dry_run and (rule.review_reason or not rule.enabled):
+            raise ConflictError("Review and enable this rule before requesting a live run.")
+        now = utc_now_naive()
+        if not dry_run and kind not in PUBLISH_KINDS and self.repo.outstanding(PUBLISH_KINDS):
+            self.repo.db.commit()
+            return 0
+        count = self._prepare([rule], now, scheduled=False, dry_run=dry_run, actor=actor)
+        if not dry_run and rule.next_run_at and rule.next_run_at <= now:
+            rule.next_run_at = next_schedule(rule, now)
+        self.repo.db.commit()
+        return count
 
     def run_now(
         self,
@@ -387,79 +503,30 @@ class AutomationService:
         actor: str,
         parameters: dict[str, Any] | None = None,
     ) -> AutomationJob:
-        self._validate_kind(kind)
-        if not self.settings.automation_managed_schedules:
-            raise ConflictError("Managed automation is disabled in settings.")
-        control = self.repo.control(lock=True)
+        """Internal entry point for an explicit domain action (source or selected week)."""
+        rule = self._manual_rule(kind, dry_run)
         self._validate_site(website_id)
-        if control.paused and not dry_run:
-            raise ConflictError("Resume automation before requesting a live run.")
-        rule = self.repo.rule(website_id, kind)
-        if not rule:
-            config = _rule_settings(None, self.settings.app_timezone)
-            rule = AutomationRule(website_id=website_id, kind=kind, **config.model_dump())
-            self.repo.add_rule(rule)
-
         key = _active_key(kind, website_id, dry_run, parameters)
-        if existing := self.repo.active_job(key):
-            if existing.kind == kind:
-                if parameters and (
-                    (existing.parameters or {}).get("week_start") != parameters.get("week_start")
-                ):
-                    raise ConflictError("Wait for the active blog preparation week to finish.")
-                self.repo.db.commit()
-                return existing
-            raise ConflictError("A different automation already controls this website resource.")
-
-        dependency_reason = None
-        if not dry_run:
-            status = self._readiness(kind, website_id)
-            if not status.ready:
-                dependency_reason = status.reason or "Automation dependencies are unavailable."
-            elif kind in PUBLISH_KINDS and not rule.enabled:
-                dependency_reason = "Enable this verified publishing rule before a live run."
-        now = utc_now_naive()
-        job = _new_job(
-            rule, now, trigger="manual", dry_run=dry_run, dependency_reason=dependency_reason
-        )
-        job.parameters = parameters
-        if job.active_key:
-            job.active_key = key
-        self.repo.add_job(job)
-        self.repo.event(
-            job,
-            job.status,
-            created_at=now,
-            actor=actor,
-            detail=dependency_reason,
-            error_code=job.error_code,
-        )
+        job = self.repo.active_job(key)
+        if (
+            job
+            and parameters
+            and (job.parameters or {}).get("week_start") != parameters.get("week_start")
+        ):
+            raise ConflictError("Wait for the active blog preparation week to finish.")
+        if not job:
+            job = self._enqueue(
+                rule,
+                website_id,
+                utc_now_naive(),
+                parameters=parameters,
+                domain_action=True,
+                dry_run=dry_run,
+                actor=actor,
+            )
+        assert job is not None
         self.repo.db.commit()
         return job
-
-    def sync_website_blog_rules(
-        self, website_id: int, data: BlogGenerationSettings, *, actor: str,
-    ) -> None:
-        self.update_rule(
-            website_id, "website_blog_prepare",
-            RuleSettings(
-                enabled=data.automatic_generation_enabled,
-                frequency="weekly",
-                time=data.generation_time.strftime("%H:%M"),
-                weekdays=[data.generation_day],
-                timezone="Asia/Manila",
-            ),
-            actor=actor, website_settings=True, commit=False,
-        )
-        self.update_rule(
-            website_id, "website_blog_publish",
-            RuleSettings(
-                enabled=data.publishing_profile_id is not None,
-                frequency="interval", interval_minutes=5, timezone="Asia/Manila",
-            ),
-            actor=actor, website_settings=True, commit=False,
-        )
-        self.repo.db.commit()
 
     def get_job(self, job_id: int, *, lock: bool = False) -> AutomationJob:
         job = self.repo.job(job_id, lock=lock)
@@ -491,8 +558,9 @@ class AutomationService:
         elif action == "retry" and job.status in {"failed", "blocked"}:
             if not job.dry_run and control.paused:
                 raise ConflictError("Resume automation before retrying a live job.")
-            if not job.dry_run and not (rd := self._readiness(job.kind, job.website_id)).ready:
-                raise ConflictError(rd.reason or "Automation dependencies are unavailable.")
+            if job.website_id and prerequisites(job.kind):
+                parents = self.repo.prerequisite_jobs(job.website_id, prerequisites(job.kind))
+                job.prerequisite_ids = [p.id for p in parents]
             key = _active_key(job.kind, job.website_id, job.dry_run, job.parameters)
             if self.repo.active_job(key):
                 raise ConflictError("An automation already controls this website resource.")
@@ -523,35 +591,8 @@ class AutomationService:
 
 
 def dispatch_once(settings: Settings, session_factory: SessionFactory) -> int:
-    if not settings.automation_managed_schedules:
-        return 0
-    now = utc_now_naive()
-    count = 0
     with session_factory() as db:
-        repo = AutomationRepository(db)
-        control = repo.control(lock=True)
-        control.scheduler_checked_at = now
-        if not control.paused:
-            for rule in repo.due_rules(now):
-                due = rule.next_run_at
-                rule.next_run_at = next_schedule(rule, now)
-                if repo.active_job(_active_key(rule.kind, rule.website_id, False)):
-                    continue
-                if rule.kind == "website_blog_publish" and not (
-                    SQLAlchemyEditorialRepository(db).list_due_publication_jobs(
-                        limit=1, website_blog_id=rule.website_id,
-                        stale_before=now - timedelta(
-                            minutes=settings.publishing_stale_timeout_minutes,
-                        ),
-                    )
-                ):
-                    continue
-                job = _new_job(rule, now, trigger="schedule", due=due)
-                repo.add_job(job)
-                repo.event(job, "scheduled", created_at=now)
-                count += 1
-        db.commit()
-    return count
+        return AutomationService(settings, db).dispatch()
 
 
 def _retry_delay(attempt: int, retry_after: int | None = None) -> timedelta:
@@ -584,7 +625,8 @@ def _finish(
             job.active_key = None
     if status == "completed":
         job.progress = 100
-        job.result = _safe_value(result or {})
+    if result is not None:
+        job.result = _safe_value(result)
     if status == "blocked":
         job.dependency_reason = job.error
     repo.event(job, status, created_at=now, detail=job.error, error_code=job.error_code)
@@ -618,6 +660,8 @@ def _capacity_problem(
 ) -> str | None:
     if resources is None:
         return "Resource Guardian could not verify the current host capacity."
+    if job.kind == "resource_guardian":
+        return None
     if resources.guardian_status != "normal":
         return " ".join(resources.guardian_reasons) or "Resource Guardian detected pressure."
     if job.kind in AI_KINDS:
@@ -639,10 +683,50 @@ def _capacity_problem(
     return None
 
 
+def _wait_for_dependencies(repo: AutomationRepository, job: AutomationJob, now: datetime) -> bool:
+    if not job.prerequisite_ids:
+        return False
+    parents = repo.dependencies(job.prerequisite_ids)
+    if len(parents) != len(job.prerequisite_ids):
+        _finish(
+            repo, job, "blocked", now, error="Missing prerequisite history.", code="PREREQUISITE"
+        )
+        return True
+    waiting = None
+    for parent in parents:
+        if parent.status == "completed":
+            continue
+        if parent.status in (*CLAIMABLE, "pending", "running"):
+            waiting = parent
+            continue
+        _finish(
+            repo,
+            job,
+            "blocked",
+            now,
+            code="PREREQUISITE",
+            error=f"Prerequisite {parent.kind} #{parent.id} was {parent.status}.",
+        )
+        return True
+    if waiting:
+        _finish(
+            repo,
+            job,
+            "deferred",
+            now,
+            code="PREREQUISITE",
+            error=f"Waiting for {waiting.kind} #{waiting.id}.",
+            recheck_at=max(now + timedelta(seconds=30), waiting.scheduled_at),
+        )
+        return True
+    return False
+
+
 def _claim(
     settings: Settings,
     session_factory: SessionFactory,
     worker_id: str,
+    publish_only: bool | None = None,
 ) -> AutomationJob | None:
     with session_factory() as db:
         # Fetch settings before serializing the queue claim. Threshold settings are
@@ -667,19 +751,67 @@ def _claim(
         db.flush()
         registry = HandlerRegistry(settings, db)
         claimed = None
-        for job in repo.queued_jobs(now, dry_only=control.paused):
-            reason = None
+        normal_busy = repo.outstanding(PUBLISH_KINDS, running_only=True)
+        publish_busy = repo.running_count(PUBLISH_KINDS) > 0
+        if (
+            (normal_busy and publish_only is False)
+            or (publish_busy and publish_only is True)
+            or (normal_busy and publish_busy)
+        ):
+            db.commit()
+            return None
+        if normal_busy:
+            publish_only = True
+        elif publish_busy:
+            publish_only = False
+        for job in repo.queued_jobs(
+            now, dry_only=control.paused, publishing=PUBLISH_KINDS, publish_only=publish_only
+        ):
             if not job.dry_run:
                 rule = repo.rule_by_id(job.rule_id)
-                if (job.trigger == "schedule" or job.kind in PUBLISH_KINDS) and (
+                if (job.trigger in {"schedule", "run_now"} or job.kind in PUBLISH_KINDS) and (
                     not rule or not rule.enabled
                 ):
-                    reason = "This automation rule is disabled."
-                elif not (readiness := registry.readiness(job.kind, job.website_id)).get("ready"):
+                    _finish(
+                        repo,
+                        job,
+                        "blocked",
+                        now,
+                        error="This automation rule is disabled.",
+                        code="DEPENDENCY_BLOCKED",
+                    )
+                    continue
+                if _wait_for_dependencies(repo, job, now):
+                    continue
+                try:
+                    readiness = registry.job_readiness(job)
+                except (AppError, ValueError, KeyError, TypeError) as exc:
+                    logger.warning(
+                        "Readiness check failed for job %s (%s)", job.id, type(exc).__name__
+                    )
+                    _finish(
+                        repo,
+                        job,
+                        "failed",
+                        now,
+                        error="Check this task’s target settings.",
+                        code="READINESS_FAILED",
+                    )
+                    continue
+                if not readiness["ready"]:
                     reason = readiness.get("reason") or "Automation dependencies are unavailable."
-            if reason:
-                _finish(repo, job, "blocked", now, error=reason, code="DEPENDENCY_BLOCKED")
-                continue
+                    blocked = (
+                        job.kind not in HANDLER_CATALOG or HANDLER_CATALOG[job.kind].blocked_reason
+                    )
+                    _finish(
+                        repo,
+                        job,
+                        "blocked" if blocked else "skipped",
+                        now,
+                        error=reason,
+                        code="DEPENDENCY_BLOCKED" if blocked else "INELIGIBLE",
+                    )
+                    continue
             if not job.dry_run and (
                 reason := _capacity_problem(settings, repo, job, now, resources)
             ):
@@ -803,7 +935,11 @@ def _job_allowed_before_handler(
         repo = AutomationRepository(db)
         control = repo.control(lock=True)
         current = repo.job(job.id, lock=True)
-        if current and not job.dry_run and (job.trigger == "schedule" or job.kind in PUBLISH_KINDS):
+        if (
+            current
+            and not job.dry_run
+            and (job.trigger in {"schedule", "run_now"} or job.kind in PUBLISH_KINDS)
+        ):
             rule = repo.rule_by_id(current.rule_id)
             if not rule or not rule.enabled:
                 return False
@@ -817,10 +953,16 @@ def _job_allowed_before_handler(
         )
 
 
-def run_worker_once(settings: Settings, session_factory: SessionFactory, worker_id: str) -> bool:
+def run_worker_once(
+    settings: Settings,
+    session_factory: SessionFactory,
+    worker_id: str,
+    *,
+    publish_only: bool | None = None,
+) -> bool:
     if not settings.automation_managed_schedules:
         return False
-    job = _claim(settings, session_factory, worker_id)
+    job = _claim(settings, session_factory, worker_id, publish_only)
     if not job:
         return False
     assert job.claim_token and job.active_key
@@ -847,12 +989,21 @@ def run_worker_once(settings: Settings, session_factory: SessionFactory, worker_
             with session_factory() as db:
                 registry = HandlerRegistry(settings, db)
                 if job.dry_run:
-                    result = registry.dry_run(job.kind, job.website_id)
+                    result = registry.preview(job)
                     db.rollback()
                 else:
-                    result = registry.execute(job.kind, job.website_id, run_id=job.id)
+                    result = registry.execute_job(job)
                     db.commit()
-            _record_outcome(session_factory, job, status="completed", result=result)
+            status = "completed"
+            error = None
+            if not job.dry_run and not result.get("succeeded"):
+                if result.get("failed"):
+                    status, error = "failed", result.get("summary")
+                elif result.get("skip_reason") or (
+                    result.get("skipped") and not result.get("processed")
+                ):
+                    status, error = "skipped", result.get("skip_reason") or result.get("summary")
+            _record_outcome(session_factory, job, status=status, result=result, error=error)
     except HandlerError as exc:
         status = (
             "needs_verification"
@@ -906,11 +1057,7 @@ def run_worker_once(settings: Settings, session_factory: SessionFactory, worker_
     return True
 
 
-def prune_history(settings: Settings, session_factory: SessionFactory) -> int:
-    cutoff = utc_now_naive() - timedelta(days=settings.automation_history_retention_days)
+def dispatch_maintenance(settings: Settings, session_factory: SessionFactory) -> int:
+    """Compatibility for old prune cron entries. Respect the global rule and pause."""
     with session_factory() as db:
-        repo = AutomationRepository(db)
-        repo.control(lock=True)
-        pruned = repo.prune(cutoff)
-        db.commit()
-        return pruned
+        return AutomationService(settings, db).dispatch(maintenance_only=True)

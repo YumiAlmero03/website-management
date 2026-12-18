@@ -16,6 +16,7 @@ JobStatus = Literal[
     "queued",
     "running",
     "completed",
+    "skipped",
     "failed",
     "deferred",
     "blocked",
@@ -73,7 +74,9 @@ class Readiness(BaseModel):
 
 class RuleResponse(RuleSettings):
     id: int | None
-    website_id: int
+    scope: Literal["website", "global", "source", "medium"]
+    review_reason: str | None
+    approval_required: bool
     kind: str
     label: str
     readiness: Readiness
@@ -91,7 +94,9 @@ class JobResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
-    website_id: int
+    website_id: int | None
+    website_name: str | None = None
+    position: int | None = None
     kind: str
     status: JobStatus
     progress: int
@@ -146,3 +151,7 @@ class ControlResponse(ControlRequest):
     worker_checked_at: datetime | None
     retention_days: int
     worker_available: bool
+
+
+class DispatchResponse(BaseModel):
+    queued: int

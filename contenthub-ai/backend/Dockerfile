@@ -10,7 +10,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     TZ=Asia/Manila
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends curl libatomic1 tzdata \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        fonts-dejavu-core \
+        libatomic1 \
+        tzdata \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --create-home --uid 10001 contenthub \
     && mkdir -p /app/backend /data/storage \

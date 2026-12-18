@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { automationLabels, dateBoundary, describeSchedule, getRuleInput, intendedActions, operationCount, visibleJobActions } from '../app/utils/automation'
+import { automationLabels, automationStatuses, automationTarget, dateBoundary, describeSchedule, getRuleInput, intendedActions, operationCount, visibleJobActions } from '../app/utils/automation'
 import { findModuleByRoute } from '../app/utils/navigation'
 import { dailyActivityGroups, readDailyActivity } from '../app/utils/dailyActivity'
 import type { AutomationRuleInput } from '../app/types/automation'
@@ -24,7 +24,16 @@ describe('Automation management', () => {
     expect(describeSchedule({ ...rule, frequency: 'hourly' })).toBe('Hourly at :30')
   })
 
-  it('copies schedule inputs without mutating the loaded website rules', () => {
+  it('distinguishes global jobs, website jobs and skipped work', () => {
+    expect(automationTarget({ website_id: null, website_name: null })).toBe('Global')
+    expect(automationTarget({ website_id: 8, website_name: 'Sports' })).toBe('Sports')
+    expect(automationTarget({ website_id: 8, website_name: null })).toBe('Website #8')
+    expect(automationStatuses.skipped.label).toBe('Skipped')
+    expect(visibleJobActions({ status: 'skipped', error_code: 'INELIGIBLE' })).toEqual([])
+    expect(describeSchedule({ ...rule, frequency: 'weekly', weekdays: [2] })).toBe('Weekly · Wed at 09:30')
+  })
+
+  it('copies schedule inputs without mutating the loaded global rules', () => {
     const editable = getRuleInput(rule)
     editable.weekdays.push(6)
     expect(rule.weekdays).toEqual([0, 4])

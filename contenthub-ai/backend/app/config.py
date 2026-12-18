@@ -5,7 +5,7 @@ from pathlib import Path
 from urllib.parse import quote_plus
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import AliasChoices, Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -114,13 +114,32 @@ class Settings(BaseSettings):
     ai_job_stale_timeout_minutes: int = Field(default=15, ge=5, le=180)
     ai_job_max_attempts: int = Field(default=3, ge=1, le=10)
     localai_enabled: bool = False
-    localai_base_url: str = "http://127.0.0.1:8081/v1"
+    localai_base_url: str = "http://localai:8080/v1"
     localai_api_key: str = ""
     localai_model: str = ""
+    localai_threads: int = Field(default=4, ge=1, le=64)
+    localai_context_size: int = Field(default=8192, ge=1024, le=131072)
     localai_temperature: float = Field(default=0.1, ge=0.0, le=2.0)
-    localai_max_output_tokens: int = Field(default=512, ge=64, le=8192)
-    localai_timeout_seconds: int = Field(default=60, ge=5, le=300)
-    localai_max_concurrency: int = Field(default=1, ge=1, le=10)
+    localai_max_output_tokens: int = Field(default=1024, ge=64, le=8192)
+    localai_timeout_seconds: int = Field(
+        default=300,
+        ge=5,
+        le=300,
+        validation_alias=AliasChoices("LOCALAI_TIMEOUT_SECONDS", "LOCALAI_TIMEOUT"),
+    )
+    localai_max_concurrency: int = Field(
+        default=1,
+        ge=1,
+        le=10,
+        validation_alias=AliasChoices("LOCALAI_MAX_CONCURRENCY", "LOCALAI_MAX_CONCURRENT_JOBS"),
+    )
+
+    # Centralized Web Fetch (reads supplied public URLs safely for LocalAI analysis)
+    web_fetch_enabled: bool = True
+    web_fetch_timeout: float = Field(default=20.0, ge=3.0, le=120.0)
+    web_fetch_max_content_size: int = Field(default=2_000_000, ge=65_536, le=10_485_760)
+    web_fetch_playwright_fallback: bool = True
+    web_fetch_cache_ttl: int = Field(default=900, ge=0, le=86_400)
 
     # Phase 4 — Social Media Publishing, OAuth & Scheduling
     publishing_stale_timeout_minutes: int = Field(default=10, ge=2, le=120)
@@ -145,7 +164,7 @@ class Settings(BaseSettings):
     automation_dispatch_interval_minutes: int = Field(default=1, ge=1, le=60)
     automation_worker_poll_seconds: int = Field(default=5, ge=1, le=60)
     automation_lease_seconds: int = Field(default=90, ge=30, le=900)
-    automation_history_retention_days: int = Field(default=90, ge=7, le=3650)
+    automation_history_retention_days: int = Field(default=7, ge=7, le=3650)
     automation_max_ai_jobs: int = Field(default=1, ge=1, le=4)
     automation_max_playwright_jobs: int = Field(default=1, ge=1, le=4)
     automation_index_monitoring_days: int = Field(default=30, ge=1, le=365)

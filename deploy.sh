@@ -6,6 +6,11 @@ set -Eeuo pipefail
 PROJECT_DIR="/www/wwwroot/website-management"
 APP_DIR="$PROJECT_DIR/contenthub-ai"
 BRANCH="main"
+FORCE_DEPLOY=false
+
+if [[ "${1:-}" == "--force" ]]; then
+  FORCE_DEPLOY=true
+fi
 
 echo "=================================="
 echo " ContentHub AI - Docker Deployment"
@@ -20,7 +25,7 @@ flock -n 9 || {
   exit 1
 }
 
-echo "[1/5] Checking GitHub updates..."
+echo "[1/6] Checking GitHub updates..."
 
 git fetch origin "$BRANCH"
 
@@ -33,13 +38,17 @@ fi
 LOCAL=$(git rev-parse HEAD)
 REMOTE=$(git rev-parse "origin/$BRANCH")
 
-if [[ "$LOCAL" == "$REMOTE" ]]; then
-  echo "Already up to date."
+if [[ "$LOCAL" == "$REMOTE" && "$FORCE_DEPLOY" != "true" ]]; then
+  echo "Already up to date. Pass --force to rebuild and restart anyway."
   exit 0
 fi
 
-echo "[2/5] Pulling latest code..."
-git merge --ff-only "origin/$BRANCH"
+if [[ "$LOCAL" != "$REMOTE" ]]; then
+  echo "[2/6] Pulling latest code..."
+  git merge --ff-only "origin/$BRANCH"
+else
+  echo "[2/6] Force deploy requested; using current commit..."
+fi
 
 export APP_GIT_COMMIT="$(git rev-parse HEAD)"
 export APP_GIT_BRANCH="$(git rev-parse --abbrev-ref HEAD)"
@@ -49,13 +58,20 @@ export APP_BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
 cd "$APP_DIR"
 
-echo "[3/5] Building backend and frontend..."
+echo "[3/6] Ensuring LocalAI container is running (volumes preserved)..."
+if grep -Eq '^LOCALAI_ENABLED=(true|1|yes)' .env 2>/dev/null; then
+  docker compose up -d localai
+else
+  echo "LOCALAI_ENABLED is not true in .env; skipping bundled localai start."
+fi
+
+echo "[4/6] Building backend and frontend..."
 docker compose build api web
 
-echo "[4/5] Updating containers..."
+echo "[5/6] Updating application containers (never using down -v)..."
 docker compose up -d --no-deps api worker scheduler web
 
-echo "[5/5] Checking status..."
+echo "[6/6] Checking status..."
 docker compose ps
 
 echo "=================================="

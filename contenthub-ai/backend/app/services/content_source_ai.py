@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -16,12 +17,13 @@ from sqlalchemy.orm import Session
 
 from app.config import Settings
 from app.core.exceptions import ConfigurationError
-from app.core.security import decrypt_secret
 from app.repositories.ai_repo import SQLAlchemyAiRepository
 from app.schemas.content_source import ManualSourceItem, SportsStatus, public_http_url
 from app.services.ai.context_builder import sanitize_untrusted_text
 from app.services.ai.exceptions import AiError, AiTransientError
 from app.services.ai.localai import LocalAiProvider
+from app.services.ai.prompt_log import classify_ai_log_status, start_ai_prompt_log
+from app.services.ai.token_tracker import estimate_tokens_from_text
 from app.services.content_source_extract import (
     MAX_SOURCE_ITEMS,
     MAX_SPORTS_ITEMS,
@@ -37,6 +39,7 @@ from app.services.content_source_extract import (
 )
 from app.services.monitoring.resource_slots import resource_slot
 from app.services.scanner.security import FetchedResponse
+from app.services.web_fetch_service import WebFetchError, resolve_localai_runtime_config
 
 _CONTEXT_CHARS = 12_000
 _BASE_PROMPT = (
@@ -61,15 +64,21 @@ _GENERAL_PROMPT = (
     "Include any other fields requested by the administrator, preserving source values."
 )
 _SELECTION_PROMPT = (
-    'Select the indices of relevant supplied events as {"records":[{"index":0}]}. '
-    "Include updates to cancelled, postponed or rescheduled events. Python will keep the "
-    "official values and convert timestamps to Asia/Manila."
+    "The common fields apply to every row. Read each row in columns order. "
+    "Select matching events including cancelled, postponed and rescheduled updates. "
+    'Return only their integer indices, for example {"records":[0,2]}.'
 )
 _ITEM_SELECTION_PROMPT = (
-    'Select the indices of relevant supplied listing items as {"records":[{"index":0}]}. '
-    "Return all indices that match the administrator's request. Python will keep the exact "
-    "titles, URLs, and summaries from the source page."
+    "The common fields apply to every row. Read each row in columns order. "
+    "Select all listing items matching the administrator's request. "
+    'Return only their integer indices, for example {"records":[0,2]}.'
 )
+_SELECTION_SCHEMA = {
+    "type": "object",
+    "properties": {"records": {"type": "array", "items": {"type": "integer"}}},
+    "required": ["records"],
+    "additionalProperties": False,
+}
 
 
 @dataclass
@@ -100,40 +109,52 @@ class _Fixture(BaseModel):
 
 
 def _localai_config(db: Session, settings: Settings) -> dict[str, Any] | None:
-    # The provider repository lists the default first. Never resolve a general AI fallback.
-    for provider in SQLAlchemyAiRepository(db).list_providers():
-        if (
-            provider.provider_type == "localai"
-            and provider.is_active
-            and provider.generation_enabled
-            and provider.selected_model
-        ):
-            return {
-                "base_url": provider.base_url or settings.localai_base_url,
-                "model_name": provider.selected_model,
-                "api_key": (
-                    decrypt_secret(provider.encrypted_api_key, settings.app_encryption_key)
-                    if provider.encrypted_api_key else ""
-                ),
-                "timeout_seconds": min(provider.request_timeout_seconds, 120),
-                "max_output_tokens": min(provider.max_output_tokens, 4096),
-            }
-    if settings.localai_enabled and settings.localai_model:
-        return {
-            "base_url": settings.localai_base_url,
-            "model_name": settings.localai_model,
-            "api_key": settings.localai_api_key,
-            "timeout_seconds": min(settings.localai_timeout_seconds, 120),
-            "max_output_tokens": min(settings.localai_max_output_tokens, 4096),
-        }
-    return None
+    """Resolve active LocalAI configuration (DB overrides .env; never falls back to Gemini)."""
+    try:
+        resolved = resolve_localai_runtime_config(
+            db, settings, ai_repo=SQLAlchemyAiRepository(db)
+        )
+    except WebFetchError as exc:
+        if exc.code == "LOCALAI_NOT_CONFIGURED":
+            return None
+        raise ConfigurationError(exc.detail) from exc
+    return {
+        "provider_id": resolved.get("provider_id"),
+        "base_url": resolved["base_url"],
+        "model_name": resolved["model_name"],
+        "api_key": resolved["api_key"],
+        "timeout_seconds": resolved["timeout_seconds"],
+        "max_output_tokens": min(resolved["max_output_tokens"], 4096),
+    }
+
+
+def _compact_candidates(rows: list[dict[str, Any]]) -> str:
+    """Send repeated fields once, keeping indices tied to the original source records."""
+    if not rows:
+        return ""
+    columns = [
+        key for key in rows[0]
+        if key == "index" or any(row[key] != rows[0][key] for row in rows)
+    ]
+    common = {
+        key: value for key, value in rows[0].items()
+        if key not in columns and value not in (None, "")
+    }
+    return json.dumps(
+        {
+            "common": common,
+            "columns": columns,
+            "rows": [[row[key] for key in columns] for row in rows],
+        },
+        ensure_ascii=False, separators=(",", ":"),
+    )
 
 
 def _format_event_candidates(matches: list[ExtractedMatch]) -> tuple[str, list[ExtractedMatch]]:
-    events: list[str] = []
+    events: list[dict[str, Any]] = []
     size = 0
     for match in matches:
-        event = json.dumps({
+        event = {
             "index": len(events),
             "sport": match.sport,
             "league": match.league,
@@ -144,29 +165,30 @@ def _format_event_candidates(matches: list[ExtractedMatch]) -> tuple[str, list[E
             "date": match.reported_date,
             "time": match.reported_time,
             "external_match_id": match.original_id,
-        }, ensure_ascii=False)
-        if size + len(event) > _CONTEXT_CHARS:
+        }
+        # Apply the same evidence budget before packing, so compression saves CPU time.
+        size += len(json.dumps(event, ensure_ascii=False))
+        if size > _CONTEXT_CHARS:
             break
         events.append(event)
-        size += len(event)
-    return "\n".join(events), matches[:len(events)]
+    return _compact_candidates(events), matches[:len(events)]
 
 
 def _format_listing_candidates(items: list[ExtractedItem]) -> tuple[str, list[ExtractedItem]]:
-    rows: list[str] = []
+    rows: list[dict[str, Any]] = []
     size = 0
     for item in items[:MAX_SOURCE_ITEMS]:
-        entry = json.dumps({
+        entry = {
             "index": len(rows),
             "title": item.title[:220],
             "url": item.source_url,
             "summary": item.extracted_text[:220],
-        }, ensure_ascii=False)
-        if size + len(entry) > _CONTEXT_CHARS:
+        }
+        size += len(json.dumps(entry, ensure_ascii=False))
+        if size > _CONTEXT_CHARS:
             break
         rows.append(entry)
-        size += len(entry)
-    return "\n".join(rows), items[:len(rows)]
+    return _compact_candidates(rows), items[:len(rows)]
 
 
 def _source_data(
@@ -414,46 +436,138 @@ def extract_with_localai(
             return SourceExtraction(
                 error="Enable a LocalAI model in AI Management to extract records."
             )
+        provider_id = config.pop("provider_id", None)
         sports = source_type == "sports_schedule"
         prompt = _SPORTS_PROMPT if sports else _GENERAL_PROMPT
         if events:
             prompt = _SELECTION_PROMPT
         elif listing_items:
             prompt = _ITEM_SELECTION_PROMPT
+        if events or listing_items:
+            config["json_schema"] = _SELECTION_SCHEMA
+        elif sports:
+            config["json_schema"] = _fixture_schema()
+        system_instruction = (
+            _BASE_PROMPT + "\nAdministrator request\n" + instructions + "\n" + prompt
+        )
+        user_prompt = f"Source URL {response.url}\nUntrusted records to extract from\n{data}"
         limit = min(
             settings.automation_max_ai_jobs, settings.resource_max_concurrent_generation,
             settings.localai_max_concurrency,
         )
+        started = time.monotonic()
+        gen_result = None
+        raw = ""
+        log_session = None
         with resource_slot(settings.resolved_storage_root, "ai", limit) as acquired:
             if not acquired:
                 return SourceExtraction(error="LocalAI is busy.", retry_after_seconds=60)
-            raw = LocalAiProvider()._chat_json(
+            est_tokens = estimate_tokens_from_text(system_instruction + user_prompt)
+            log_session = start_ai_prompt_log(
+                db=db,
+                encryption_key=settings.app_encryption_key,
+                task_type="content_source_extraction",
+                model_name=str(config.get("model_name") or "localai"),
+                ai_provider_id=provider_id,
+                system_instruction=system_instruction,
+                user_prompt=user_prompt,
+                estimated_input_tokens=est_tokens,
+                api_key=str(config.get("api_key") or ""),
+                initial_message=(
+                    f"Started {source_type.replace('_', ' ')} extraction for {response.url}."
+                ),
+                initial_detail=(
+                    f"Evidence: {len(data):,} chars (~{est_tokens:,} est. tokens)"
+                ),
+            )
+            log_session.step(
+                "request_sent",
+                f"Sending extraction prompt to LocalAI (timeout {config.get('timeout_seconds')}s).",
+                detail=f"Endpoint: {config.get('base_url')}",
+            )
+            raw, gen_result = LocalAiProvider()._chat_json_with_result(
                 **config,
-                system_instruction=(
-                    _BASE_PROMPT + "\nAdministrator request\n" + instructions + "\n" + prompt
-                ),
-                user_prompt=(
-                    f"Source URL {response.url}\nUntrusted records to extract from\n{data}"
-                ),
-                json_schema=_fixture_schema() if sports and not events else None,
+                system_instruction=system_instruction,
+                user_prompt=user_prompt,
                 enable_thinking=False,
                 temperature=0.0,
             )
+        log_session.step(
+            "response_received",
+            f"Received response from LocalAI ({len(raw):,} chars). Parsing JSON...",
+        )
         payload = json.loads(raw)
     except (AiError, ConfigurationError) as exc:
+        if locals().get("log_session") is not None:
+            started_ts = locals().get("started", time.monotonic())
+            locals()["log_session"].finish(
+                status=classify_ai_log_status(exc),
+                response_text=locals().get("raw") or None,
+                provider_result=locals().get("gen_result"),
+                latency_ms=int((time.monotonic() - started_ts) * 1000),
+                exception=exc,
+            )
         return SourceExtraction(
             error=exc.detail, retry_after_seconds=60 if isinstance(exc, AiTransientError) else None
         )
-    except (ValueError, RecursionError, TypeError):
+    except (ValueError, RecursionError, TypeError) as exc:
+        if locals().get("log_session") is not None:
+            res = locals().get("gen_result")
+            started_ts = locals().get("started", time.monotonic())
+            locals()["log_session"].finish(
+                status="invalid_response",
+                response_text=locals().get("raw") or None,
+                provider_result=res,
+                latency_ms=(
+                    res.latency_ms
+                    if res is not None
+                    else int((time.monotonic() - started_ts) * 1000)
+                ),
+                error_code="LOCALAI_INVALID_JSON",
+                error_message="LocalAI returned invalid JSON.",
+                exception=exc,
+            )
         return SourceExtraction(invalid=1, error="LocalAI returned invalid JSON.")
     rows = payload.get("records") if isinstance(payload, dict) else payload
+    resolved_model = (
+        gen_result.model_name if gen_result else str(config.get("model_name") or "localai")
+    )
+    resolved_latency = (
+        gen_result.latency_ms if gen_result else int((time.monotonic() - started) * 1000)
+    )
     if not isinstance(rows, list) or len(rows) > (MAX_SPORTS_ITEMS if sports else MAX_SOURCE_ITEMS):
+        if log_session is not None:
+            log_session.finish(
+                status="invalid_response",
+                model_name=resolved_model,
+                response_text=raw,
+                provider_result=gen_result,
+                latency_ms=resolved_latency,
+                error_code="LOCALAI_INVALID_RECORDS",
+                error_message="LocalAI returned an invalid records array.",
+            )
         return SourceExtraction(invalid=1, error="LocalAI returned an invalid records array.")
+    if log_session is not None:
+        log_session.step(
+            "validating",
+            f"Validating {len(rows)} extracted record(s) against source evidence.",
+            level="success",
+        )
+        log_session.finish(
+            status="succeeded",
+            model_name=resolved_model,
+            response_text=raw,
+            provider_result=gen_result,
+            latency_ms=resolved_latency,
+        )
     result = SourceExtraction()
     evidence = " ".join(data.casefold().split())
     seen_indices: set[int] = set()
     for row in rows:
         try:
+            if (events or listing_items) and type(row) is int:
+                # Plain JSON fallback models may still emit the original {"index": n}.
+                row = {"index": row}
             if not isinstance(row, dict):
                 raise ValueError("Expected a record object")
             if events:

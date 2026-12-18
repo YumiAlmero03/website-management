@@ -1,0 +1,13 @@
+# Optional NVIDIA GPU overlay for LocalAI.
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.localai-gpu.yml up -d localai
+services:
+  localai:
+    image: ${LOCALAI_GPU_IMAGE:-localai/localai:v3.12.1-gpu-nvidia-cuda-12}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]

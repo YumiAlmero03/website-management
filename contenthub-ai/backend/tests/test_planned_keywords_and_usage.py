@@ -22,10 +22,13 @@ class _MemoryWebsiteRepo:
     def get_by_id(self, website_id: int) -> SimpleNamespace | None:
         return self.site if website_id == self.site.id else None
 
-    def update(self, site: SimpleNamespace, updates: dict[str, Any]) -> SimpleNamespace:
+    def update(self, website_id: int, updates: dict[str, Any]) -> SimpleNamespace | None:
+        assert isinstance(website_id, int), "website_repo.update expects website_id: int"
+        if website_id != self.site.id:
+            return None
         for k, v in updates.items():
-            setattr(site, k, v)
-        return site
+            setattr(self.site, k, v)
+        return self.site
 
 
 def _make_website_service(

@@ -208,11 +208,13 @@ class WeeklyBlogService:
         candidate: LocalAiKeywordCandidate,
         borderline_pages: tuple[ExistingPageSnapshot, ...],
         language: str,
+        website_id: int | None = None,
     ) -> CandidateDecision:
         return self._keyword_research_service().verify_semantic_uniqueness(
             candidate=candidate,
             borderline_pages=borderline_pages,
             language=language,
+            website_id=website_id,
         )
 
     def settings(self, website_id: int) -> BlogGenerationSettingsResponse:
@@ -302,6 +304,7 @@ class WeeklyBlogService:
                 candidate=raw,
                 borderline_pages=decision.borderline_pages,
                 language=language,
+                website_id=site.id,
             )
             if not sem.accepted:
                 decision = sem
@@ -917,6 +920,14 @@ class WeeklyBlogService:
                 shortage_count = max(shortage_count, len(missing))
 
         shortage_reasons = [str(item) for item in (summary.get("shortage_reasons") or []) if item]
+        # A week can retain a planning summary created while no categories were
+        # active.  Do not surface that historical configuration warning after
+        # categories have since been approved and enabled.
+        if active_categories:
+            shortage_reasons = [
+                reason for reason in shortage_reasons
+                if not reason.startswith("No active approved Blog Categories configured")
+            ]
         if not active_categories and len(missing) > 0 and not shortage_reasons:
             shortage_reasons.append(
                 "No active approved Blog Categories configured for this website. "

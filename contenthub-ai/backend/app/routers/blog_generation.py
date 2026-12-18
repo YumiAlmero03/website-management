@@ -64,16 +64,10 @@ def update_settings(
     website_id: int, data: BlogGenerationSettings, admin: WriteAdmin,
     service: Service, db: Database, settings: AppSettings,
 ) -> BlogGenerationSettingsResponse:
-    if not settings.automation_managed_schedules and (
-        data.automatic_generation_enabled or data.publishing_profile_id is not None
-    ):
+    if not settings.automation_managed_schedules and data.publishing_profile_id is not None:
         raise ConflictError("Enable managed automation before configuring scheduled blog work.")
-    automation = AutomationService(settings, db)
-    automation.repo.control(lock=True)
     result = service.save_settings(website_id, data)
-    automation.sync_website_blog_rules(
-        website_id, data, actor=f"admin:{admin.user.id}",
-    )
+    db.commit()
     return result
 
 

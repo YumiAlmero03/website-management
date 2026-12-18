@@ -57,6 +57,12 @@ from app.services.scanner.exceptions import (
 from app.services.scanner.html import is_javascript_shell
 from app.services.scanner.robots import RobotsPolicyChecker, RobotsRateLimitedError
 from app.services.scanner.security import FetchedResponse, SafeHttpFetcher
+from app.services.web_fetch_service import (
+    WebFetchError,
+    _classify_browser_error,
+    _is_antibot_challenge,
+    get_effective_web_fetch_config,
+)
 
 SUPPORTED_TYPES = {"rss_feed", "news_feed", "website_page", "sports_schedule", "custom"}
 MANUAL_FALLBACK = "Add a verified public link and reference using the manual form."
@@ -428,6 +434,23 @@ class ContentSourceService:
         self.db.commit()
         return self._sports_response(row)
 
+    def automation_sources(
+        self, sites: list[int], kind: str, now: datetime,
+    ) -> list[tuple[int, int]]:
+        """Pick a single eligible assignment per due resource, including unrestricted sources."""
+        source_type = "sports_schedule" if kind == "sports_schedule_sync" else None
+        sources = self.repo.list_sources(source_type=source_type, active_only=True)
+        assignments, _ = self.repo.assignments([row.id for row in sources])
+        targets = []
+        for source in sources:
+            if not _supported(source) or not self._due(source, now):
+                continue
+            assigned = assignments[source.id]
+            owner = next((site for site in sites if not assigned or site in assigned), None)
+            if owner is not None:
+                targets.append((source.id, owner))
+        return targets
+
     def refresh_plan(self, website_id: int, source_type: str | None = None) -> dict[str, int]:
         now = utc_now_naive()
         sources = self.repo.list_sources(website_id, source_type=source_type, active_only=True)
@@ -583,6 +606,14 @@ class ContentSourceService:
         *,
         schedule: bool = False,
     ) -> FetchedResponse:
+        wf_config = get_effective_web_fetch_config(self.db, self.settings)
+        if not wf_config.enabled:
+            raise WebFetchError(
+                "Web Fetch is disabled. Enable Web Fetch in AI Management settings "
+                "or set WEB_FETCH_ENABLED=true.",
+                code="WEB_FETCH_DISABLED",
+                status_code=503,
+            )
         target = url
         for hop in range(self.settings.scanner_max_redirects + 1):
             if not robots.is_allowed(target):
@@ -592,11 +623,15 @@ class ContentSourceService:
                 target,
                 etag=etag if hop == 0 else None,
                 last_modified=last_modified if hop == 0 else None,
-                max_bytes=2_000_000,
-                timeout_seconds=min(15, self.settings.scanner_request_timeout_seconds),
+                max_bytes=wf_config.max_content_size,
+                timeout_seconds=min(
+                    wf_config.timeout_seconds, self.settings.scanner_request_timeout_seconds
+                ),
                 max_retries=0,
                 stop_on_redirect=True,
             )
+            if _is_antibot_challenge(response):
+                return response
             if response.status_code == 200 and (
                 "html" in response.headers.get("content-type", "").lower()
                 or b"<html" in response.content[:1000].lower()
@@ -604,15 +639,29 @@ class ContentSourceService:
                 is_javascript_shell(response.text)
                 or (schedule and _schedule_needs_render(response.text))
             ):
+                if not wf_config.playwright_fallback:
+                    raise BrowserUnavailableError(
+                        "JavaScript rendering is required for this page, "
+                        "but Playwright fallback is disabled."
+                    )
                 browser = PlaywrightFallbackAdapter(
                     settings=self.settings.model_copy(
-                        update={"scanner_trusted_internal_hosts": ""}
+                        update={
+                            "scanner_trusted_internal_hosts": "",
+                            "scanner_enable_playwright": wf_config.playwright_fallback,
+                            "scanner_request_timeout_seconds": wf_config.timeout_seconds,
+                            "scanner_max_response_bytes": wf_config.max_content_size,
+                        }
                     ),
                     fetcher=fetcher,
                 )
-                html = browser.render_html(
-                    response.final_url, initial_response=response, robots=robots
-                )
+                try:
+                    html = browser.render_html(
+                        response.final_url, initial_response=response, robots=robots
+                    )
+                except BrowserUnavailableError as exc:
+                    classified = _classify_browser_error(exc)
+                    raise BrowserUnavailableError(classified.detail) from exc
                 # Shell validators cannot confirm the data loaded by the browser.
                 return replace(
                     response, content=html.encode(), etag=None, last_modified=None,
@@ -928,6 +977,25 @@ class ContentSourceService:
                     "manual_required",
                     f"The public response exceeded the retrieval limit. {MANUAL_FALLBACK}",
                 )
+            except WebFetchError as exc:
+                if exc.code == "WEB_FETCH_RATE_LIMITED":
+                    status, message, delay = (
+                        "rate_limited",
+                        exc.detail,
+                        exc.retry_after_seconds or 900,
+                    )
+                elif exc.code in {"WEB_FETCH_SSRF_BLOCKED", "WEB_FETCH_ROBOTS_BLOCKED"}:
+                    status, message = "blocked", exc.detail
+                elif exc.code in {
+                    "WEB_FETCH_CHROMIUM_MISSING",
+                    "WEB_FETCH_PLAYWRIGHT_ERROR",
+                    "WEB_FETCH_JS_REQUIRED",
+                }:
+                    status, message = "render_error", exc.detail
+                elif exc.code == "WEB_FETCH_DISABLED":
+                    status, message = "manual_required", exc.detail
+                else:
+                    status, message, delay = "transient_error", exc.detail, 60
             except BrowserUnavailableError as exc:
                 status, message = "render_error", str(exc)
             except ScannerError as exc:

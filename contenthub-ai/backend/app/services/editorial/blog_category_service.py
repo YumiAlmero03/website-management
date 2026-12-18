@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -31,6 +32,7 @@ from app.schemas.blog_generation import (
 from app.services.ai.context_builder import sanitize_untrusted_text
 from app.services.ai.exceptions import AiError
 from app.services.ai.localai import LocalAiProvider
+from app.services.ai.prompt_log import classify_ai_log_status, start_ai_prompt_log
 
 logger = get_logger("editorial.blog_categories")
 
@@ -517,6 +519,7 @@ class BlogCategoryService:
             .limit(1)
         )
         if provider is not None and provider.base_url and provider.selected_model:
+            self._last_localai_provider_id: int | None = getattr(provider, "id", None)
             api_key = ""
             if provider.encrypted_api_key:
                 try:
@@ -529,8 +532,9 @@ class BlogCategoryService:
                 provider.base_url,
                 api_key,
                 provider.selected_model,
-                min(60, int(provider.request_timeout_seconds or 45)),
+                provider.request_timeout_seconds,
             )
+        self._last_localai_provider_id = None
         if (
             self.settings.localai_enabled
             and self.settings.localai_base_url
@@ -540,7 +544,7 @@ class BlogCategoryService:
                 self.settings.localai_base_url,
                 self.settings.localai_api_key or "",
                 self.settings.localai_model,
-                min(60, int(self.settings.localai_timeout_seconds or 45)),
+                self.settings.localai_timeout_seconds,
             )
         return None
 
@@ -587,13 +591,34 @@ class BlogCategoryService:
             'Return ONLY valid JSON: {"categories": [{"name": "...", "description": "...", '
             '"relevant": true, "source_candidates": ["..."], "reason": "..."}]}.'
         )
+        user_prompt = json.dumps(prompt_payload, ensure_ascii=False)
+        provider_id = getattr(self, "_last_localai_provider_id", None)
+        started = time.monotonic()
+        result = None
+        log_session = start_ai_prompt_log(
+            db=self.db,
+            encryption_key=self.settings.app_encryption_key,
+            task_type="blog_category_classification",
+            model_name=model_name,
+            ai_provider_id=provider_id,
+            website_id=site.id,
+            system_instruction=system_instruction,
+            user_prompt=user_prompt,
+            api_key=api_key,
+            initial_message=f"Started blog category classification using {model_name}.",
+        )
         try:
+            log_session.step(
+                "request_sent",
+                f"Sending category classification prompt to LocalAI (timeout {timeout}s).",
+                detail=f"Endpoint: {base_url}",
+            )
             result = LocalAiProvider().evaluate_blog_context(
                 base_url=base_url,
                 api_key=api_key,
                 model_name=model_name,
                 system_instruction=system_instruction,
-                user_prompt=json.dumps(prompt_payload, ensure_ascii=False),
+                user_prompt=user_prompt,
                 temperature=0.1,
                 max_output_tokens=1536,
                 timeout_seconds=timeout,
@@ -604,8 +629,26 @@ class BlogCategoryService:
                 for item in parsed.categories
                 if item.relevant and _is_valid_category_candidate(item.name)
             ]
+            log_session.finish(
+                status="succeeded",
+                model_name=model_name,
+                provider_result=result,
+                latency_ms=int((time.monotonic() - started) * 1000)
+                if getattr(result, "latency_ms", None) is None
+                else None,
+                final_detail=f"Accepted {len(relevant)} relevant category candidate(s)",
+            )
             return relevant, True
         except (AiError, ValidationError, ValueError) as exc:
+            log_session.finish(
+                status=classify_ai_log_status(exc),
+                model_name=model_name,
+                provider_result=result,
+                latency_ms=int((time.monotonic() - started) * 1000)
+                if getattr(result, "latency_ms", None) is None
+                else None,
+                exception=exc,
+            )
             logger.info(
                 "LocalAI category classification fallback for website #%s: %s", site.id, exc
             )

@@ -4,6 +4,7 @@ import {
   Database,
   Download,
   Eye,
+  Globe,
   History,
   KeyRound,
   PauseCircle,
@@ -28,9 +29,12 @@ import type {
   CacheStatsResponse,
   ContentListItem,
   ContentListResponse,
+  LocalAiHealthResponse,
   PromptPreviewResult,
   PromptTemplateItem,
   PromptTemplateRevision,
+  WebFetchSettings,
+  WebFetchTestResult,
 } from '~/types/api'
 import {
   CONTEXT_MODE_OPTIONS,
@@ -67,9 +71,33 @@ const deleteProviderTarget = ref<AiProviderItem | null>(null)
 const deleteProviderOpen = ref(false)
 const deletingProvider = ref(false)
 const testingProviderId = ref<number | null>(null)
+const testingModelProviderId = ref<number | null>(null)
 const refreshingModelsId = ref<number | null>(null)
 const testResult = ref<AiProviderTestResult | null>(null)
 const verifyGenOnTest = ref(false)
+
+// LocalAI Health & Web Fetch Settings / Diagnostics
+const localAiHealth = ref<LocalAiHealthResponse | null>(null)
+const loadingLocalAiHealth = ref(false)
+const webFetchForm = ref<WebFetchSettings>({
+  enabled: true,
+  playwright_fallback: true,
+  timeout_seconds: 20,
+  cache_ttl_seconds: 900,
+  max_content_size: 2000000,
+})
+const webFetchPrecedenceNote = ref('Database settings saved in AI Management override .env WEB_FETCH_* defaults.')
+const savingWebFetch = ref(false)
+const webFetchTestForm = ref({
+  url: '',
+  instructions: '',
+  expect_json: false,
+  use_tool_calling: false,
+  bypass_cache: true,
+  force_playwright: false,
+})
+const runningWebFetchTest = ref(false)
+const webFetchTestResult = ref<WebFetchTestResult | null>(null)
 
 const providerForm = ref({
   name: 'Primary Gemini Free',
@@ -163,7 +191,7 @@ async function loadOverviewAndProviders() {
   errorMessage.value = null
   try {
     const wid = uiStore.selectedWebsiteId ?? undefined
-    const [provRes, usageRes, jobsRes, histRes, promptsRes, cacheRes] = await Promise.all([
+    const [provRes, usageRes, jobsRes, histRes, promptsRes, cacheRes, wfSettingsRes] = await Promise.all([
       request<AiProviderItem[]>('/api/v1/ai/providers'),
       request<AiUsageSummary>('/api/v1/ai/usage'),
       request<AiGenerationJobListResponse>('/api/v1/ai/jobs', {
@@ -181,6 +209,7 @@ async function loadOverviewAndProviders() {
       request<CacheStatsResponse>('/api/v1/ai/cache/stats', {
         query: { website_id: wid },
       }),
+      request<WebFetchSettings>('/api/v1/ai/web-fetch/settings').catch(() => null),
     ])
     providers.value = provRes
     usage.value = usageRes
@@ -188,6 +217,19 @@ async function loadOverviewAndProviders() {
     historyLogs.value = histRes.items
     prompts.value = promptsRes
     cacheStats.value = cacheRes
+    if (wfSettingsRes) {
+      webFetchForm.value = {
+        enabled: wfSettingsRes.enabled,
+        playwright_fallback: wfSettingsRes.playwright_fallback,
+        timeout_seconds: wfSettingsRes.timeout_seconds,
+        cache_ttl_seconds: wfSettingsRes.cache_ttl_seconds,
+        max_content_size: wfSettingsRes.max_content_size,
+      }
+      if (wfSettingsRes.precedence_note) {
+        webFetchPrecedenceNote.value = wfSettingsRes.precedence_note
+      }
+    }
+    void refreshLocalAiHealth()
   }
   catch (err) {
     errorMessage.value = extractErrorMessage(err, 'Failed to load AI Management workspace.')
@@ -227,18 +269,20 @@ function handleProviderTypeChange() {
     return
   }
   if (providerForm.value.provider_type === 'localai') {
+    providerForm.value.request_timeout_seconds = localAiHealth.value?.request_timeout_seconds ?? 300
     if (!providerForm.value.base_url.trim()) {
-      providerForm.value.base_url = 'http://127.0.0.1:8080/v1'
+      providerForm.value.base_url = localAiHealth.value?.base_url || 'http://localai:8080/v1'
     }
     if (providerForm.value.selected_model === 'gemini-3.5-flash-lite') {
-      providerForm.value.selected_model = 'qwen2.5-7b-instruct'
+      providerForm.value.selected_model = localAiHealth.value?.selected_model || 'qwen2.5-3b-instruct'
     }
     if (providerForm.value.name.startsWith('Primary Gemini') || providerForm.value.name.startsWith('AI Provider')) {
       providerForm.value.name = 'LocalAI Keyword Assistant'
     }
   }
   else {
-    if (providerForm.value.selected_model === 'qwen2.5-7b-instruct') {
+    providerForm.value.request_timeout_seconds = 45
+    if (providerForm.value.selected_model === (localAiHealth.value?.selected_model || 'qwen2.5-3b-instruct')) {
       providerForm.value.selected_model = 'gemini-3.5-flash-lite'
     }
     if (providerForm.value.name === 'LocalAI Keyword Assistant') {
@@ -349,21 +393,28 @@ async function saveProvider() {
   }
 }
 
-async function runConnectionTest(prov: AiProviderItem) {
-  testingProviderId.value = prov.id
+async function runConnectionTest(prov: AiProviderItem, forceVerifyGeneration?: boolean) {
+  const verifyGen = forceVerifyGeneration ?? verifyGenOnTest.value
+  if (forceVerifyGeneration) {
+    testingModelProviderId.value = prov.id
+  }
+  else {
+    testingProviderId.value = prov.id
+  }
   try {
     testResult.value = await request<AiProviderTestResult>(
       `/api/v1/ai/providers/${prov.id}/test`,
       {
         method: 'POST',
-        body: { verify_generation: verifyGenOnTest.value },
+        body: { verify_generation: verifyGen },
       },
     )
     const svcLabel = prov.provider_type === 'localai' ? 'LocalAI' : 'Gemini'
+    const actionLabel = verifyGen ? 'model inference' : 'connection'
     toast.add({
-      title: testResult.value.connected ? `${svcLabel} connection verified` : `${svcLabel} test failed`,
+      title: testResult.value.connected ? `${svcLabel} ${actionLabel} verified` : `${svcLabel} test failed`,
       description: testResult.value.connected
-        ? `Model ${testResult.value.selected_model} · ${testResult.value.discovered_model_count} models discovered`
+        ? `Model ${testResult.value.selected_model} · ${testResult.value.discovered_model_count} models discovered${testResult.value.latency_ms ? ` · ${testResult.value.latency_ms}ms` : ''}`
         : (testResult.value.error_detail || 'Verify endpoint/credentials and network connectivity.'),
       color: testResult.value.connected ? 'success' : 'error',
     })
@@ -378,6 +429,135 @@ async function runConnectionTest(prov: AiProviderItem) {
   }
   finally {
     testingProviderId.value = null
+    testingModelProviderId.value = null
+  }
+}
+
+async function refreshLocalAiHealth() {
+  loadingLocalAiHealth.value = true
+  try {
+    localAiHealth.value = await request<LocalAiHealthResponse>('/api/v1/ai/localai/health')
+  }
+  catch (err) {
+    localAiHealth.value = {
+      enabled: false,
+      source: 'unconfigured',
+      reachable: false,
+      ready: false,
+      authenticated: false,
+      base_url: null,
+      selected_model: null,
+      latency_ms: null,
+      models: [],
+      error_code: 'LOCALAI_HEALTH_ERROR',
+      error_detail: extractErrorMessage(err, 'Failed to check LocalAI health.'),
+    }
+  }
+  finally {
+    loadingLocalAiHealth.value = false
+  }
+}
+
+async function saveWebFetchSettings() {
+  savingWebFetch.value = true
+  try {
+    const updated = await request<WebFetchSettings>('/api/v1/ai/web-fetch/settings', {
+      method: 'PUT',
+      body: {
+        enabled: webFetchForm.value.enabled,
+        playwright_fallback: webFetchForm.value.playwright_fallback,
+        timeout_seconds: Number(webFetchForm.value.timeout_seconds),
+        cache_ttl_seconds: Number(webFetchForm.value.cache_ttl_seconds),
+        max_content_size: Number(webFetchForm.value.max_content_size),
+      },
+    })
+    webFetchForm.value = {
+      enabled: updated.enabled,
+      playwright_fallback: updated.playwright_fallback,
+      timeout_seconds: updated.timeout_seconds,
+      cache_ttl_seconds: updated.cache_ttl_seconds,
+      max_content_size: updated.max_content_size,
+    }
+    toast.add({ title: 'Web Fetch settings saved', color: 'success' })
+  }
+  catch (err) {
+    toast.add({
+      title: 'Could not save Web Fetch settings',
+      description: extractErrorMessage(err, 'Verify timeout, cache duration, and content size limits.'),
+      color: 'error',
+    })
+  }
+  finally {
+    savingWebFetch.value = false
+  }
+}
+
+function applyNbaWebFetchExample() {
+  webFetchTestForm.value = {
+    url: 'https://www.nba.com/schedule',
+    instructions: 'Read the supplied webpage content and extract upcoming NBA match schedules. Return a JSON array containing team names, confirmed match dates, match times, venue when available, and match status. Do not invent missing information.',
+    expect_json: true,
+    use_tool_calling: false,
+    bypass_cache: true,
+    force_playwright: false,
+  }
+}
+
+async function runWebFetchTest() {
+  const url = webFetchTestForm.value.url.trim()
+  if (!url) {
+    toast.add({ title: 'Enter a public HTTP or HTTPS URL to test.', color: 'warning' })
+    return
+  }
+  runningWebFetchTest.value = true
+  webFetchTestResult.value = null
+  try {
+    webFetchTestResult.value = await request<WebFetchTestResult>('/api/v1/ai/web-fetch/test', {
+      method: 'POST',
+      body: {
+        url,
+        instructions: webFetchTestForm.value.instructions.trim() || null,
+        expect_json: webFetchTestForm.value.expect_json,
+        use_tool_calling: webFetchTestForm.value.use_tool_calling,
+        bypass_cache: webFetchTestForm.value.bypass_cache,
+        force_playwright: webFetchTestForm.value.force_playwright,
+      },
+    })
+    if (webFetchTestResult.value.ok) {
+      toast.add({
+        title: `Fetched via ${webFetchTestResult.value.fetch_method || 'httpx'} (HTTP ${webFetchTestResult.value.http_status ?? '—'})`,
+        description: webFetchTestResult.value.localai_response
+          ? `Analyzed with ${webFetchTestResult.value.model_name || 'LocalAI'} in ${webFetchTestResult.value.total_duration_ms}ms.`
+          : `Extracted webpage content in ${webFetchTestResult.value.fetch_duration_ms}ms.`,
+        color: 'success',
+      })
+    }
+    else {
+      toast.add({
+        title: webFetchTestResult.value.error_code || 'Web Fetch failed',
+        description: webFetchTestResult.value.error_detail || 'Check the URL, Web Fetch settings, or LocalAI health.',
+        color: 'error',
+      })
+    }
+  }
+  catch (err) {
+    toast.add({
+      title: 'Web Fetch test failed',
+      description: extractErrorMessage(err, 'Could not run Web Fetch diagnostics.'),
+      color: 'error',
+    })
+  }
+  finally {
+    runningWebFetchTest.value = false
+  }
+}
+
+function formatJsonOutput(value: unknown): string {
+  try {
+    return JSON.stringify(value, null, 2)
+  }
+  catch {
+    return String(value)
   }
 }
 
@@ -894,11 +1074,62 @@ onMounted(() => {
       </div>
     </div>
 
-    <!-- TAB 2: GEMINI CONFIGURATION -->
+    <!-- TAB 2: AI CONFIGURATION (GEMINI & LOCALAI + WEB FETCH) -->
     <div
       v-else-if="activeTab === 'providers'"
       class="space-y-4 text-xs"
     >
+      <!-- LocalAI Runtime Health Banner -->
+      <div class="rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+        <div class="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <div class="flex flex-wrap items-center gap-2">
+              <ShieldCheck class="h-4 w-4 text-teal-600" />
+              <span class="text-sm font-semibold">LocalAI Runtime Health</span>
+              <UBadge
+                :color="localAiHealth?.ready && localAiHealth?.authenticated ? 'success' : (localAiHealth?.reachable ? 'warning' : 'neutral')"
+                variant="subtle"
+                size="xs"
+              >
+                {{
+                  localAiHealth?.ready && localAiHealth?.authenticated
+                    ? 'Healthy & Authenticated'
+                    : (localAiHealth?.reachable ? 'Degraded / Check Auth' : (localAiHealth?.enabled ? 'Offline' : 'Not Configured'))
+                }}
+              </UBadge>
+              <UBadge v-if="localAiHealth?.source" color="info" variant="subtle" size="xs">
+                Source: {{ localAiHealth.source === 'database' ? 'AI Management (DB)' : localAiHealth.source === 'environment' ? '.env Defaults' : 'Unconfigured' }}
+              </UBadge>
+            </div>
+            <p class="mt-1 font-mono text-[11px] text-slate-500">
+              Endpoint: <strong>{{ localAiHealth?.base_url || 'http://localai:8080/v1' }}</strong>
+              · Model: <strong>{{ localAiHealth?.selected_model || 'none' }}</strong>
+              <template v-if="localAiHealth?.request_timeout_seconds">
+                · Idle timeout: <strong>{{ localAiHealth.request_timeout_seconds }}s</strong>
+              </template>
+              · Installed Models: <strong>{{ localAiHealth?.models?.length ?? 0 }}</strong>
+              <template v-if="localAiHealth?.latency_ms !== null && localAiHealth?.latency_ms !== undefined">
+                · Latency: <strong>{{ localAiHealth.latency_ms }}ms</strong>
+              </template>
+            </p>
+            <p v-if="localAiHealth?.error_detail" class="mt-1 text-rose-600">
+              <strong v-if="localAiHealth.error_code">[{{ localAiHealth.error_code }}]</strong>
+              {{ localAiHealth.error_detail }}
+            </p>
+          </div>
+          <UButton
+            color="neutral"
+            variant="outline"
+            size="xs"
+            :loading="loadingLocalAiHealth"
+            @click="refreshLocalAiHealth"
+          >
+            <RefreshCw class="mr-1 h-3 w-3" />
+            Refresh Health
+          </UButton>
+        </div>
+      </div>
+
       <div class="flex items-center justify-between rounded-lg border border-slate-200 bg-white px-4 py-3 dark:border-slate-800 dark:bg-slate-900">
         <label class="flex cursor-pointer items-center gap-2">
           <input v-model="verifyGenOnTest" type="checkbox">
@@ -986,6 +1217,17 @@ onMounted(() => {
               Test Connection
             </UButton>
             <UButton
+              v-if="prov.provider_type === 'localai'"
+              color="info"
+              variant="subtle"
+              size="xs"
+              :loading="testingModelProviderId === prov.id"
+              @click="runConnectionTest(prov, true)"
+            >
+              <Play class="mr-1 h-3 w-3" />
+              Test Model
+            </UButton>
+            <UButton
               color="neutral"
               variant="outline"
               size="xs"
@@ -1032,6 +1274,182 @@ onMounted(() => {
             </option>
           </select>
         </div>
+      </div>
+
+      <!-- Web Fetch Settings & Test Web Fetch Diagnostics -->
+      <div class="grid grid-cols-1 gap-4 lg:grid-cols-2">
+        <section class="space-y-3 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+          <div class="flex items-start justify-between gap-2">
+            <div>
+              <h2 class="flex items-center gap-1.5 text-sm font-semibold">
+                <Globe class="h-4 w-4 text-teal-600" />
+                Web Fetch Settings
+              </h2>
+              <p class="mt-0.5 text-[11px] text-slate-500">
+                {{ webFetchPrecedenceNote }}
+              </p>
+            </div>
+            <UButton
+              color="primary"
+              size="xs"
+              :loading="savingWebFetch"
+              @click="saveWebFetchSettings"
+            >
+              Save Web Fetch Settings
+            </UButton>
+          </div>
+
+          <div class="grid grid-cols-1 gap-2 rounded-md border border-slate-200 p-3 sm:grid-cols-2 dark:border-slate-800">
+            <label class="flex cursor-pointer items-center gap-2">
+              <USwitch v-model="webFetchForm.enabled" size="xs" />
+              <span class="font-medium">Enable Web Fetch</span>
+            </label>
+            <label class="flex cursor-pointer items-center gap-2">
+              <USwitch v-model="webFetchForm.playwright_fallback" size="xs" />
+              <span class="font-medium">Enable Playwright Fallback</span>
+            </label>
+          </div>
+
+          <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <div>
+              <label class="mb-1 block font-medium">Request Timeout (sec)</label>
+              <UInput v-model.number="webFetchForm.timeout_seconds" type="number" min="3" max="120" size="sm" />
+            </div>
+            <div>
+              <label class="mb-1 block font-medium">Cache Duration (sec)</label>
+              <UInput v-model.number="webFetchForm.cache_ttl_seconds" type="number" min="0" max="86400" size="sm" />
+            </div>
+            <div>
+              <label class="mb-1 block font-medium">Max Content Size (bytes)</label>
+              <UInput v-model.number="webFetchForm.max_content_size" type="number" min="65536" max="10485760" step="65536" size="sm" />
+            </div>
+          </div>
+
+          <p class="text-[11px] text-slate-500">
+            HTTPX runs first with SSRF, DNS-pinning, and robots.txt protection. Playwright Chromium fallback runs only when JavaScript rendering is required and enabled. Zero Gemini tokens are used.
+          </p>
+        </section>
+
+        <section class="space-y-3 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 class="flex items-center gap-1.5 text-sm font-semibold">
+                <Zap class="h-4 w-4 text-teal-600" />
+                Test Web Fetch
+              </h2>
+              <p class="mt-0.5 text-[11px] text-slate-500">
+                Fetch a real public URL and optionally analyze its extracted content with LocalAI.
+              </p>
+            </div>
+            <UButton
+              color="neutral"
+              variant="outline"
+              size="xs"
+              @click="applyNbaWebFetchExample"
+            >
+              Load NBA Schedule Example
+            </UButton>
+          </div>
+
+          <div class="space-y-2.5">
+            <div>
+              <label class="mb-1 block font-medium">Target Public URL *</label>
+              <UInput
+                v-model="webFetchTestForm.url"
+                size="sm"
+                placeholder="https://www.nba.com/schedule"
+              />
+            </div>
+            <div>
+              <label class="mb-1 block font-medium">Optional Extraction Instructions (LocalAI)</label>
+              <textarea
+                v-model="webFetchTestForm.instructions"
+                rows="3"
+                placeholder="Leave blank to test HTTPX/Playwright extraction only, or enter extraction instructions for LocalAI..."
+                class="w-full rounded-md border border-slate-200 bg-white p-2 text-xs dark:border-slate-700 dark:bg-slate-950"
+              />
+            </div>
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex flex-wrap items-center gap-3 text-[11px]">
+                <label class="flex cursor-pointer items-center gap-1.5">
+                  <input v-model="webFetchTestForm.expect_json" type="checkbox">
+                  <span>Expect JSON output</span>
+                </label>
+                <label class="flex cursor-pointer items-center gap-1.5">
+                  <input v-model="webFetchTestForm.use_tool_calling" type="checkbox">
+                  <span>Enable tool calling</span>
+                </label>
+                <label class="flex cursor-pointer items-center gap-1.5">
+                  <input v-model="webFetchTestForm.bypass_cache" type="checkbox">
+                  <span>Bypass cache</span>
+                </label>
+              </div>
+              <UButton
+                color="primary"
+                size="xs"
+                :loading="runningWebFetchTest"
+                @click="runWebFetchTest"
+              >
+                <Play class="mr-1 h-3 w-3" />
+                Fetch and Analyze
+              </UButton>
+            </div>
+          </div>
+
+          <div
+            v-if="webFetchTestResult"
+            class="space-y-2.5 rounded-md border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950/60"
+          >
+            <div class="flex flex-wrap items-center gap-2">
+              <UBadge :color="webFetchTestResult.ok ? 'success' : 'error'" variant="subtle" size="xs">
+                {{ webFetchTestResult.ok ? 'Success' : (webFetchTestResult.error_code || 'Error') }}
+              </UBadge>
+              <span class="font-mono text-[11px]">
+                HTTP: <strong>{{ webFetchTestResult.http_status ?? '—' }}</strong>
+              </span>
+              <span class="font-mono text-[11px]">
+                Method: <strong>{{ webFetchTestResult.fetch_method || '—' }}</strong>
+              </span>
+              <span class="font-mono text-[11px]">
+                Duration: <strong>{{ webFetchTestResult.total_duration_ms }}ms</strong>
+                (fetch {{ webFetchTestResult.fetch_duration_ms }}ms / AI {{ webFetchTestResult.ai_duration_ms }}ms)
+              </span>
+              <UBadge v-if="webFetchTestResult.cached" color="info" variant="subtle" size="xs">
+                Page Cached
+              </UBadge>
+              <UBadge v-if="webFetchTestResult.model_name" color="neutral" variant="subtle" size="xs">
+                {{ webFetchTestResult.model_name }}
+              </UBadge>
+            </div>
+
+            <p v-if="webFetchTestResult.final_url" class="break-all font-mono text-[11px] text-slate-600 dark:text-slate-300">
+              Final URL: {{ webFetchTestResult.final_url }}
+            </p>
+
+            <div
+              v-if="webFetchTestResult.error_detail"
+              class="rounded border border-rose-200 bg-rose-50 p-2 text-rose-700 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300"
+            >
+              <strong v-if="webFetchTestResult.error_code">[{{ webFetchTestResult.error_code }}]</strong>
+              {{ webFetchTestResult.error_detail }}
+            </div>
+
+            <div v-if="webFetchTestResult.extracted_content_preview">
+              <p class="mb-1 font-medium text-slate-600 dark:text-slate-300">Extracted Content Preview</p>
+              <pre class="max-h-40 overflow-auto whitespace-pre-wrap rounded border border-slate-200 bg-white p-2 font-mono text-[10px] dark:border-slate-800 dark:bg-slate-900">{{ webFetchTestResult.extracted_content_preview }}</pre>
+            </div>
+
+            <div v-if="webFetchTestResult.json_output !== null && webFetchTestResult.json_output !== undefined">
+              <p class="mb-1 font-medium text-slate-600 dark:text-slate-300">JSON Output</p>
+              <pre class="max-h-56 overflow-auto whitespace-pre-wrap rounded border border-slate-200 bg-white p-2 font-mono text-[10px] dark:border-slate-800 dark:bg-slate-900">{{ formatJsonOutput(webFetchTestResult.json_output) }}</pre>
+            </div>
+
+            <div v-else-if="webFetchTestResult.localai_response">
+              <p class="mb-1 font-medium text-slate-600 dark:text-slate-300">LocalAI Response</p>
+              <pre class="max-h-56 overflow-auto whitespace-pre-wrap rounded border border-slate-200 bg-white p-2 font-mono text-[10px] dark:border-slate-800 dark:bg-slate-900">{{ webFetchTestResult.localai_response }}</pre>
+            </div>
+          </div>
+        </section>
       </div>
     </div>
 
@@ -1373,7 +1791,7 @@ onMounted(() => {
             </div>
             <div v-if="providerForm.provider_type === 'localai'">
               <label class="mb-1 block font-medium">LocalAI API Base URL</label>
-              <UInput v-model="providerForm.base_url" size="sm" placeholder="http://127.0.0.1:8080/v1" />
+              <UInput v-model="providerForm.base_url" size="sm" placeholder="http://localai:8080/v1" />
             </div>
             <div>
               <label class="mb-1 block font-medium">Configuration Name *</label>
@@ -1426,7 +1844,10 @@ onMounted(() => {
             </div>
             <div>
               <label class="mb-1 block font-medium">Timeout (sec)</label>
-              <UInput v-model.number="providerForm.request_timeout_seconds" type="number" size="sm" />
+              <UInput v-model.number="providerForm.request_timeout_seconds" type="number" min="5" max="300" size="sm" />
+              <p v-if="providerForm.provider_type === 'localai'" class="mt-1 text-xs text-muted">
+                Allows up to 300 seconds between response chunks. Use a longer timeout for CPU inference.
+              </p>
             </div>
             <div>
               <label class="mb-1 block font-medium">Temperature</label>

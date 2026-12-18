@@ -1,6 +1,9 @@
 import type { PaginationMeta } from '~/types/api'
 
 export type AutomationKind =
+  | 'maintenance'
+  | 'google_submit'
+  | 'resource_guardian'
   | 'scan'
   | 'keywords'
   | 'approval_prep'
@@ -41,6 +44,7 @@ export type AutomationJobStatus =
   | 'queued'
   | 'running'
   | 'completed'
+  | 'skipped'
   | 'failed'
   | 'deferred'
   | 'blocked'
@@ -75,7 +79,9 @@ export interface AutomationRuleInput {
 
 export interface AutomationRule extends AutomationRuleInput {
   id: number | null
-  website_id: number
+  scope: 'website' | 'source' | 'medium' | 'global'
+  review_reason: string | null
+  approval_required: boolean
   kind: AutomationKind
   label: string
   next_run_at: string | null
@@ -90,7 +96,9 @@ export interface AutomationRule extends AutomationRuleInput {
 
 export interface AutomationJob {
   id: number
-  website_id: number
+  website_id: number | null
+  website_name: string | null
+  position: number | null
   kind: AutomationKind
   status: AutomationJobStatus
   progress: number

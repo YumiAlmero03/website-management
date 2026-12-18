@@ -177,7 +177,8 @@ class EditorialRepositoryProtocol(Protocol):
     def list_publication_jobs(self, *, limit: int = 20) -> list[ArticlePublicationJob]: ...
     def list_due_publication_jobs(
         self, *, limit: int = 10, platform: str | None = None,
-        website_blog_id: int | None = None, stale_before: datetime | None = None,
+        website_id: int | None = None, website_blog_id: int | None = None,
+        stale_before: datetime | None = None,
     ) -> list[ArticlePublicationJob]: ...
     def get_topic_by_id(self, topic_id: int) -> EditorialTopic | None: ...
     def update_publication_job(
@@ -194,7 +195,8 @@ class EditorialRepositoryProtocol(Protocol):
         self, record: ArticlePublicationRecord, data: dict[str, Any], *, commit: bool = True
     ) -> ArticlePublicationRecord: ...
     def list_scheduled_publication_records(
-        self, *, platform: str, due_before: datetime, limit: int = 100
+        self, *, platform: str, due_before: datetime, limit: int = 100,
+        website_id: int | None = None,
     ) -> list[ArticlePublicationRecord]: ...
     def list_publication_records(self, article_id: int) -> list[ArticlePublicationRecord]: ...
     def rollback_publication(self) -> None: ...
@@ -1052,7 +1054,8 @@ class SQLAlchemyEditorialRepository:
 
     def list_due_publication_jobs(
         self, *, limit: int = 10, platform: str | None = None,
-        website_blog_id: int | None = None, stale_before: datetime | None = None,
+        website_id: int | None = None, website_blog_id: int | None = None,
+        stale_before: datetime | None = None,
     ) -> list[ArticlePublicationJob]:
         now = utc_now_naive()
         due = (
@@ -1069,6 +1072,13 @@ class SQLAlchemyEditorialRepository:
             .order_by(ArticlePublicationJob.available_at.asc(), ArticlePublicationJob.id.asc())
             .limit(limit)
         )
+        if website_id is not None:
+            statement = statement.join(
+                EditorialArticle, EditorialArticle.id == ArticlePublicationJob.article_id
+            ).where(
+                ArticlePublishingProfile.website_id == website_id,
+                EditorialArticle.website_id == website_id,
+            )
         if website_blog_id is None:
             statement = statement.where(
                 due, ArticlePublishingProfile.enabled.is_(True),
@@ -1133,7 +1143,8 @@ class SQLAlchemyEditorialRepository:
         return record
 
     def list_scheduled_publication_records(
-        self, *, platform: str, due_before: datetime, limit: int = 100
+        self, *, platform: str, due_before: datetime, limit: int = 100,
+        website_id: int | None = None,
     ) -> list[ArticlePublicationRecord]:
         statement = (
             select(ArticlePublicationRecord)
@@ -1145,6 +1156,16 @@ class SQLAlchemyEditorialRepository:
             .order_by(ArticlePublicationRecord.scheduled_at.asc())
             .limit(limit)
         )
+        if website_id is not None:
+            statement = statement.join(
+                EditorialArticle, EditorialArticle.id == ArticlePublicationRecord.article_id,
+            ).join(
+                ArticlePublishingProfile,
+                ArticlePublishingProfile.id == ArticlePublicationRecord.profile_id,
+            ).where(
+                EditorialArticle.website_id == website_id,
+                ArticlePublishingProfile.website_id == website_id,
+            )
         return list(self.db.execute(statement).scalars().all())
 
     def _save_publication_row(

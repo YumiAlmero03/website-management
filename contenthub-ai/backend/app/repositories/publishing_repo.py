@@ -448,6 +448,8 @@ class SQLAlchemyPublishingRepository:
             .where(
                 PublishingJob.id == job_id,
                 PublishingJob.status.in_(("queued", "deferred")),
+                func.coalesce(PublishingJob.next_retry_at, PublishingJob.available_at) <= now,
+                or_(PublishingJob.scheduled_at.is_(None), PublishingJob.scheduled_at <= now),
             )
             .with_for_update()
         )

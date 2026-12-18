@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import random
 import re
+import time
 import unicodedata
 from dataclasses import dataclass, field
 from typing import Any
@@ -33,8 +34,10 @@ from app.repositories.activity_log_repo import SQLAlchemyActivityLogRepository
 from app.repositories.banned_word_repo import SQLAlchemyBannedWordRepository
 from app.services.ai.banned_word_matching import BannedWordMatcher
 from app.services.ai.context_builder import sanitize_untrusted_text
-from app.services.ai.exceptions import AiError
+from app.services.ai.exceptions import AiError, AiTransientError
 from app.services.ai.localai import LocalAiProvider
+from app.services.ai.prompt_log import classify_ai_log_status, start_ai_prompt_log
+from app.services.ai.token_tracker import estimate_tokens_from_text
 from app.services.editorial.blog_category_service import (
     BlogCategoryService,
     normalize_category_name,
@@ -606,6 +609,7 @@ class BlogKeywordResearchService:
     def __init__(self, db: Session, settings: Settings) -> None:
         self.db = db
         self.settings = settings
+        self._last_localai_provider_id: int | None = None
 
     def _resolve_localai_config(self) -> tuple[str, str, str, int] | None:
         provider = self.db.scalar(
@@ -619,6 +623,7 @@ class BlogKeywordResearchService:
             .limit(1)
         )
         if provider is not None and provider.base_url and provider.selected_model:
+            self._last_localai_provider_id = getattr(provider, "id", None)
             api_key = ""
             if provider.encrypted_api_key:
                 try:
@@ -631,8 +636,9 @@ class BlogKeywordResearchService:
                 provider.base_url,
                 api_key,
                 provider.selected_model,
-                min(90, int(provider.request_timeout_seconds or 60)),
+                provider.request_timeout_seconds,
             )
+        self._last_localai_provider_id = None
         if (
             self.settings.localai_enabled
             and self.settings.localai_base_url
@@ -642,7 +648,7 @@ class BlogKeywordResearchService:
                 self.settings.localai_base_url,
                 self.settings.localai_api_key or "",
                 self.settings.localai_model,
-                min(90, int(self.settings.localai_timeout_seconds or 60)),
+                self.settings.localai_timeout_seconds,
             )
         return None
 
@@ -770,6 +776,7 @@ class BlogKeywordResearchService:
         language: str,
         count: int = 6,
         already_rejected_keywords: list[str] | None = None,
+        task_type: str = "blog_keyword_research",
     ) -> tuple[list[LocalAiKeywordCandidate], str | None]:
         """Request structured, unused keyword candidates for a single category from LocalAI ONLY."""
         cfg = self._resolve_localai_config()
@@ -832,25 +839,83 @@ class BlogKeywordResearchService:
             '"relevance_reason": "...", "research_required": false, "reference_urls": []}]}.'
         )
 
+        user_prompt = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        provider_id = getattr(self, "_last_localai_provider_id", None)
+        started = time.monotonic()
+        result = None
+        est_tokens = estimate_tokens_from_text(system_instruction + user_prompt)
+        log_session = start_ai_prompt_log(
+            db=self.db,
+            encryption_key=self.settings.app_encryption_key,
+            task_type=task_type,
+            model_name=model_name,
+            ai_provider_id=provider_id,
+            website_id=site.id,
+            system_instruction=system_instruction,
+            user_prompt=user_prompt,
+            estimated_input_tokens=est_tokens,
+            api_key=api_key,
+            initial_message=(
+                f"Started {task_type.replace('_', ' ')} for category '{category.name}' "
+                f"using {model_name}."
+            ),
+            initial_detail=(
+                f"Prompt: {len(user_prompt):,} chars (~{est_tokens:,} est. tokens)"
+            ),
+        )
         try:
+            log_session.step(
+                "request_sent",
+                f"Sending request to LocalAI (timeout {timeout}s).",
+                detail=f"Endpoint: {base_url}",
+            )
             result = LocalAiProvider().evaluate_blog_context(
                 base_url=base_url,
                 api_key=api_key,
                 model_name=model_name,
                 system_instruction=system_instruction,
-                user_prompt=json.dumps(payload, ensure_ascii=False),
+                user_prompt=user_prompt,
                 temperature=0.35,
                 max_output_tokens=2048,
                 timeout_seconds=timeout,
             )
+            log_session.step(
+                "response_received",
+                f"Received response ({len(result.raw_text):,} chars). Validating candidates...",
+            )
             parsed = _LocalAiResearchPayload.model_validate_json(result.raw_text)
+            log_session.step(
+                "validating",
+                f"Validated {len(parsed.candidates)} keyword candidate(s).",
+                level="success",
+            )
+            log_session.finish(
+                status="succeeded",
+                model_name=model_name,
+                provider_result=result,
+                latency_ms=int((time.monotonic() - started) * 1000)
+                if getattr(result, "latency_ms", None) is None
+                else None,
+            )
         except (AiError, ValidationError, ValueError) as exc:
+            log_session.finish(
+                status=classify_ai_log_status(exc),
+                model_name=model_name,
+                provider_result=result,
+                latency_ms=int((time.monotonic() - started) * 1000)
+                if getattr(result, "latency_ms", None) is None
+                else None,
+                exception=exc,
+            )
             logger.warning(
                 "LocalAI keyword research failed for website #%s category #%s: %s",
                 site.id,
                 category.id,
                 exc,
             )
+            if task_type == "planned_keyword_generation" and isinstance(exc, AiTransientError):
+                # Switching categories cannot restore an unavailable or stalled model.
+                raise
             return [], f"LocalAI keyword research failed for category '{category.name}': {exc}"
 
         sanitized: list[LocalAiKeywordCandidate] = []
@@ -872,6 +937,7 @@ class BlogKeywordResearchService:
         candidate: LocalAiKeywordCandidate,
         borderline_pages: tuple[ExistingPageSnapshot, ...],
         language: str,
+        website_id: int | None = None,
     ) -> CandidateDecision:
         """Ask LocalAI whether a borderline candidate is a genuinely distinct topic or duplicate."""
         if not borderline_pages:
@@ -910,19 +976,60 @@ class BlogKeywordResearchService:
             "the same primary keyword or topic. "
             'Return ONLY valid JSON: {"is_duplicate": false, "matched_title": "", "reason": "..."}.'
         )
+        user_prompt = json.dumps(prompt_payload, ensure_ascii=False)
+        provider_id = getattr(self, "_last_localai_provider_id", None)
+        started = time.monotonic()
+        result = None
+        est_tokens = estimate_tokens_from_text(system_instruction + user_prompt)
+        log_session = start_ai_prompt_log(
+            db=self.db,
+            encryption_key=self.settings.app_encryption_key,
+            task_type="blog_topic_similarity",
+            model_name=model_name,
+            ai_provider_id=provider_id,
+            website_id=website_id,
+            system_instruction=system_instruction,
+            user_prompt=user_prompt,
+            estimated_input_tokens=est_tokens,
+            api_key=api_key,
+            initial_message=f"Started duplicate topic similarity check using {model_name}.",
+        )
         try:
+            log_session.step(
+                "request_sent",
+                f"Sending similarity check to LocalAI (timeout {timeout}s).",
+                detail=f"Endpoint: {base_url}",
+            )
             result = LocalAiProvider().evaluate_blog_context(
                 base_url=base_url,
                 api_key=api_key,
                 model_name=model_name,
                 system_instruction=system_instruction,
-                user_prompt=json.dumps(prompt_payload, ensure_ascii=False),
+                user_prompt=user_prompt,
                 temperature=0.0,
                 max_output_tokens=512,
-                timeout_seconds=min(45, timeout),
+                timeout_seconds=timeout,
             )
             decision = _LocalAiDuplicateCheckResult.model_validate_json(result.raw_text)
-        except (AiError, ValidationError, ValueError):
+            log_session.finish(
+                status="succeeded",
+                model_name=model_name,
+                provider_result=result,
+                latency_ms=int((time.monotonic() - started) * 1000)
+                if getattr(result, "latency_ms", None) is None
+                else None,
+                final_detail=f"is_duplicate={decision.is_duplicate}",
+            )
+        except (AiError, ValidationError, ValueError) as exc:
+            log_session.finish(
+                status=classify_ai_log_status(exc),
+                model_name=model_name,
+                provider_result=result,
+                latency_ms=int((time.monotonic() - started) * 1000)
+                if getattr(result, "latency_ms", None) is None
+                else None,
+                exception=exc,
+            )
             return CandidateDecision(
                 accepted=True,
                 reason="Passed deterministic checks (semantic check skipped on error).",
@@ -1020,18 +1127,50 @@ class BlogKeywordResearchService:
                 '"search_intent": "informational", "seo_title": "...", "blog_title": "...", '
                 '"relevance_reason": "...", "research_required": false, "reference_urls": []}]}.'
             )
+            user_prompt = json.dumps(payload, ensure_ascii=False)
+            provider_id = getattr(self, "_last_localai_provider_id", None)
+            started = time.monotonic()
+            result = None
+            est_tokens = estimate_tokens_from_text(system_instruction + user_prompt)
+            log_session = start_ai_prompt_log(
+                db=self.db,
+                encryption_key=self.settings.app_encryption_key,
+                task_type="planned_keyword_generation",
+                model_name=model_name,
+                ai_provider_id=provider_id,
+                website_id=site.id,
+                system_instruction=system_instruction,
+                user_prompt=user_prompt,
+                estimated_input_tokens=est_tokens,
+                api_key=api_key,
+                initial_message=f"Started planned keyword preparation using {model_name}.",
+            )
             try:
+                log_session.step(
+                    "request_sent",
+                    f"Sending planned keyword prompt to LocalAI (timeout {timeout}s).",
+                    detail=f"Endpoint: {base_url}",
+                )
                 result = LocalAiProvider().evaluate_blog_context(
                     base_url=base_url,
                     api_key=api_key,
                     model_name=model_name,
                     system_instruction=system_instruction,
-                    user_prompt=json.dumps(payload, ensure_ascii=False),
+                    user_prompt=user_prompt,
                     temperature=0.2,
                     max_output_tokens=2048,
                     timeout_seconds=timeout,
                 )
                 parsed = _LocalAiResearchPayload.model_validate_json(result.raw_text)
+                log_session.finish(
+                    status="succeeded",
+                    model_name=model_name,
+                    provider_result=result,
+                    latency_ms=int((time.monotonic() - started) * 1000)
+                    if getattr(result, "latency_ms", None) is None
+                    else None,
+                    final_detail=f"Prepared {len(parsed.candidates)} keyword(s)",
+                )
                 for item in parsed.candidates:
                     key = normalize_keyword_identity(item.primary_keyword)
                     if key not in seen_ids or key in prepared_by_id:
@@ -1041,6 +1180,15 @@ class BlogKeywordResearchService:
                         update={"category_id": cat_id, "reference_urls": []}
                     )
             except (AiError, ValidationError, ValueError) as exc:
+                log_session.finish(
+                    status=classify_ai_log_status(exc),
+                    model_name=model_name,
+                    provider_result=result,
+                    latency_ms=int((time.monotonic() - started) * 1000)
+                    if getattr(result, "latency_ms", None) is None
+                    else None,
+                    exception=exc,
+                )
                 logger.info(
                     "LocalAI planned-keyword prep fallback for website #%s: %s", site.id, exc
                 )
@@ -1150,6 +1298,7 @@ class BlogKeywordResearchService:
                         candidate=raw,
                         borderline_pages=decision.borderline_pages,
                         language=language,
+                        website_id=site.id,
                     )
                     if not sem.accepted:
                         decision = sem
@@ -1184,16 +1333,26 @@ class BlogKeywordResearchService:
                     continue
                 attempts_per_cat[category.id] = cat_attempts + 1
                 calls_made += 1
-                batch_size = max(5, min(10, target_count - len(accepted) + 4))
-                raw_list, err = self.research_for_category(
-                    site=site,
-                    category=category,
-                    inventory=inventory,
-                    banned=banned,
-                    language=language,
-                    count=batch_size,
-                    already_rejected_keywords=rejected_keywords,
-                )
+                # Balance the remaining slots across categories with room for rejections.
+                available = max(1, len(categories) - len(exhausted_ids))
+                share = (target_count - len(accepted) + available - 1) // available
+                batch_size = min(10, share + 2)
+                try:
+                    raw_list, err = self.research_for_category(
+                        site=site,
+                        category=category,
+                        inventory=inventory,
+                        banned=banned,
+                        language=language,
+                        count=batch_size,
+                        already_rejected_keywords=rejected_keywords,
+                        task_type="planned_keyword_generation",
+                    )
+                except AiTransientError as exc:
+                    if not accepted:
+                        raise
+                    last_error = exc.detail
+                    break
                 if err:
                     last_error = err
                     if "LocalAI is not configured" in err:
@@ -1319,7 +1478,9 @@ class BlogKeywordResearchService:
                 f"{len(categories_used)} active categor"
                 f"{'y' if len(categories_used) == 1 else 'ies'} via LocalAI."
             )
-            if len(added_keywords) < target_count:
+            if last_error and len(added_keywords) < target_count:
+                msg += f" {last_error}"
+            elif len(added_keywords) < target_count:
                 msg += f" ({target_count - len(added_keywords)} short after filtering duplicates.)"
         else:
             msg = last_error or (

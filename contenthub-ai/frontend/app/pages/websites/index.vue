@@ -226,7 +226,6 @@ async function submitCreateWebsite() {
       scan_interval_minutes: Number(f.scan_interval_minutes) || 1440,
       crawl_batch_size: Number(f.crawl_batch_size) || 100,
       crawl_max_urls_per_run: Number(f.crawl_max_urls_per_run) || 1000,
-      auto_scan: f.auto_scan,
     }
     const created = await request<Website>('/api/v1/websites', {
       method: 'POST',

@@ -31,14 +31,17 @@ from app.services.ai.exceptions import (
     AiTransientError,
 )
 from app.services.ai.prompt_builder import render_sandboxed_prompt
-from app.services.ai.prompt_log import encrypt_prompt_exchange, redact_ai_log_text
+from app.services.ai.prompt_log import (
+    encrypt_prompt_exchange,
+    start_ai_prompt_log,
+)
 from app.services.ai.provider import AiProviderClientProtocol
 from app.services.ai.quota_manager import QuotaManager
 from app.services.ai.response_validator import (
     WebsiteKnowledgeAnalysisOutput,
     parse_structured_response,
 )
-from app.services.ai.token_tracker import estimate_tokens_from_text, resolve_usage_fields
+from app.services.ai.token_tracker import estimate_tokens_from_text
 
 _OVERRIDEABLE_FIELDS: tuple[str, ...] = (
     "brand_name",
@@ -393,7 +396,29 @@ class KnowledgeProfileService:
             raise
 
         gen_res = None
+        log_session = start_ai_prompt_log(
+            ai_repo=self.ai_repo,
+            encryption_key=self.settings.app_encryption_key,
+            task_type="knowledge_analysis",
+            model_name=provider.selected_model,
+            ai_provider_id=provider.id,
+            prompt_template_id=template.id if template else None,
+            website_id=website_id,
+            system_instruction=system_prompt,
+            user_prompt=user_prompt,
+            estimated_input_tokens=est_tokens,
+            api_key=api_key,
+            initial_message=(
+                f"Started website knowledge analysis for '{site.name}' "
+                f"using {provider.selected_model}."
+            ),
+        )
         try:
+            log_session.step(
+                "request_sent",
+                f"Sending knowledge analysis prompt to Gemini "
+                f"(timeout {provider.request_timeout_seconds}s).",
+            )
             gen_res = self.provider_client.generate_structured(
                 api_key=api_key,
                 model_name=provider.selected_model,
@@ -404,76 +429,43 @@ class KnowledgeProfileService:
                 max_output_tokens=provider.max_output_tokens,
                 timeout_seconds=provider.request_timeout_seconds,
             )
+            log_session.step(
+                "response_received",
+                f"Received response ({len(gen_res.raw_text):,} chars). Validating schema...",
+            )
             parsed = parse_structured_response(gen_res.raw_text, WebsiteKnowledgeAnalysisOutput)
             assert isinstance(parsed, WebsiteKnowledgeAnalysisOutput)
         except AiError as exc:
-            usage_fields = resolve_usage_fields(
-                estimated_input_tokens=est_tokens, provider_result=gen_res
+            err_status = (
+                "rate_limited"
+                if exc.code == "GEMINI_RATE_LIMITED"
+                else (
+                    "timeout"
+                    if exc.code == "GEMINI_TIMEOUT"
+                    else (
+                        "invalid_response"
+                        if not isinstance(exc, AiTransientError)
+                        else "failed"
+                    )
+                )
             )
-            self.ai_repo.create_log(
-                {
-                    "job_id": None,
-                    "ai_provider_id": provider.id,
-                    "prompt_template_id": template.id if template else None,
-                    "website_id": website_id,
-                    "website_content_id": None,
-                    "task_type": "knowledge_analysis",
-                    "model_name": gen_res.model_name if gen_res else provider.selected_model,
-                    "context_mode": "optimized",
-                    "cache_hit": False,
-                    "status": (
-                        "rate_limited"
-                        if exc.code == "GEMINI_RATE_LIMITED"
-                        else (
-                            "timeout"
-                            if exc.code == "GEMINI_TIMEOUT"
-                            else (
-                                "invalid_response"
-                                if not isinstance(exc, AiTransientError)
-                                else "failed"
-                            )
-                        )
-                    ),
-                    **usage_fields,
-                    "latency_ms": gen_res.latency_ms if gen_res else None,
-                    "error_code": exc.code,
-                    "error_message": redact_ai_log_text(str(exc), api_key)[:500],
-                    "encrypted_prompt_exchange": encrypt_prompt_exchange(
-                        self.settings.app_encryption_key,
-                        system_instruction=system_prompt,
-                        user_prompt=user_prompt,
-                        response=gen_res.raw_text if gen_res else None,
-                        api_key=api_key,
-                    ),
-                }
+            log_session.finish(
+                status=err_status,
+                model_name=gen_res.model_name if gen_res else provider.selected_model,
+                response_text=gen_res.raw_text if gen_res else None,
+                provider_result=gen_res,
+                error_code=exc.code,
+                error_message=str(exc),
+                exception=exc,
             )
             raise
 
-        usage_fields = resolve_usage_fields(
-            estimated_input_tokens=est_tokens, provider_result=gen_res
-        )
-        self.ai_repo.create_log(
-            {
-                "job_id": None,
-                "ai_provider_id": provider.id,
-                "prompt_template_id": template.id if template else None,
-                "website_id": website_id,
-                "website_content_id": None,
-                "task_type": "knowledge_analysis",
-                "model_name": gen_res.model_name,
-                "context_mode": "optimized",
-                "cache_hit": False,
-                "status": "succeeded",
-                **usage_fields,
-                "latency_ms": gen_res.latency_ms,
-                "encrypted_prompt_exchange": encrypt_prompt_exchange(
-                    self.settings.app_encryption_key,
-                    system_instruction=system_prompt,
-                    user_prompt=user_prompt,
-                    response=gen_res.raw_text,
-                    api_key=api_key,
-                ),
-            }
+        log_session.finish(
+            status="succeeded",
+            model_name=gen_res.model_name,
+            response_text=gen_res.raw_text,
+            provider_result=gen_res,
+            latency_ms=gen_res.latency_ms,
         )
 
         # Merge AI output while strictly preserving manual administrator overrides

@@ -283,3 +283,10 @@ dispatches due rules and a private Supervisor worker claims them. Readiness
 and resource checks run before execution. The dashboard aggregates those
 events and existing domain records. See [Automation Engine](AUTOMATION_ENGINE.md)
 for the workflow diagram and [Database](DATABASE.md) for relationships.
+
+## LocalAI Docker Service & Centralized Web Fetch
+
+- **LocalAI Container (`localai`):** Runs `localai/localai:v3.12.1` (optional NVIDIA GPU overlay in `docker-compose.localai-gpu.yml`) inside the application's private Docker Compose network. `api`, `worker`, and `scheduler` communicate via `http://localai:8080/v1` using Bearer API key authentication (`LOCALAI_API_KEY`). LocalAI is intentionally non-blocking so unrelated ContentHub features stay operational when LocalAI is offline.
+- **Centralized Web Fetch (`backend/app/services/web_fetch_service.py`):** Provides SSRF-protected, DNS-pinned HTTPX retrieval with `robots.txt` compliance, anti-bot/CAPTCHA non-bypass enforcement, optional sandboxed Playwright Chromium fallback (with subrequest SSRF routing), clean Markdown/table/JSON-LD/schedule extraction, TTL caching, Resource Guardian deferral, bounded OpenAI-compatible `web_fetch` tool calling + Python-managed fallback, and mandatory Prompt Logs recording (`task_type="web_fetch_analysis"`).
+- **Provider Isolation:** LocalAI handles keyword research, category classification, Content Sources extraction, Web Fetch analysis, and research evidence verification (consuming zero Gemini tokens); Gemini remains reserved for final full article generation.
+- See [LOCALAI_DOCKER_SETUP.md](LOCALAI_DOCKER_SETUP.md), [WEB_FETCH.md](WEB_FETCH.md), and [LOCALAI_TROUBLESHOOTING.md](LOCALAI_TROUBLESHOOTING.md).

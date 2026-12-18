@@ -31,7 +31,7 @@ def ai_request(monkeypatch: pytest.MonkeyPatch, test_settings: Settings) -> Mock
             provider_type="localai", selected_model="local-model", is_active=True,
             generation_enabled=True, base_url="http://localhost:8081/v1",
             encrypted_api_key=encrypt_secret("test-only", test_settings.app_encryption_key),
-            request_timeout_seconds=40, max_output_tokens=1500,
+            request_timeout_seconds=240, max_output_tokens=1500,
         ),
     ]
     monkeypatch.setattr(SQLAlchemyAiRepository, "list_providers", lambda self: providers)
@@ -72,6 +72,7 @@ def test_localai_gets_only_clean_evidence_and_fetch_instructions(
     assert item.retrieval_method == "localai"
     ai_request.assert_called_once()
     assert ai_request.call_args.args == ("http://localhost:8081/v1", "POST", "/chat/completions")
+    assert ai_request.call_args.kwargs["timeout_seconds"] == 240
     payload = ai_request.call_args.kwargs["json"]
     assert payload["model"] == "local-model"
     assert payload["response_format"]["type"] == "json_object"
@@ -197,13 +198,20 @@ def test_nested_events_are_deduplicated_and_sorted_before_the_context_limit(
     late = {**game, "identifier": "second", "startDate": "2099-02-01T18:00:00Z"}
     partial = {**game, "identifier": "partial", "startDate": "Dec 16"}
     data = {"props": {"calendar": {"events": [*history, late, early, early, partial]}}}
-    ai_request.return_value = _result({"records": [{"index": 0}, {"index": 1}, {"index": 2}]})
+    ai_request.return_value = _result({"records": [0, 1, 2, 0, False, -1, 999]})
     result = extract_with_localai(
         _page(f'<script type="application/json">{json.dumps(data)}</script>'),
         source_type="sports_schedule", instructions="Select NBA fixtures.",
         db=Mock(), settings=test_settings,
     )
     first, second, unknown = result.matches
+    assert result.invalid == 3
+    request = ai_request.call_args.kwargs["json"]
+    assert request["response_format"]["type"] == "json_schema"
+    data = json.loads(request["messages"][1]["content"].split("\n", 2)[2])
+    assert data["common"]["league"] == "NBA"
+    assert data["columns"][0] == "index"
+    assert data["rows"][2][0] == 2
     assert first.original_id == "first" and second.original_id == "second"
     assert unknown.starts_at is None and unknown.status == "unknown"
     assert unknown.reported_date == "Dec 16"

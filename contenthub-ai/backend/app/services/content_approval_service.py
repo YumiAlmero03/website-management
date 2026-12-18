@@ -57,9 +57,9 @@ from app.services.ai.localai import (
     LocalAiKeywordResponseError,
     LocalAiProvider,
 )
-from app.services.ai.prompt_log import encrypt_prompt_exchange, redact_ai_log_text
+from app.services.ai.prompt_log import start_ai_prompt_log
 from app.services.ai.provider import AiProviderClientProtocol, ProviderGenerationResult
-from app.services.ai.token_tracker import estimate_tokens_from_text, resolve_usage_fields
+from app.services.ai.token_tracker import estimate_tokens_from_text
 from app.services.content.keyword_suggester import (
     build_synced_anchor_texts,
     detect_cannibalization_warnings,
@@ -1592,7 +1592,7 @@ class ContentApprovalService:
             return _ResolvedLocalAiTarget(
                 provider_id=None,
                 provider_name="LocalAI",
-                base_url=getattr(self.settings, "localai_base_url", "http://127.0.0.1:8081/v1"),
+                base_url=getattr(self.settings, "localai_base_url", "http://localai:8080/v1"),
                 api_key=getattr(self.settings, "localai_api_key", "") or "",
                 model_name=settings_model,
                 temperature=float(getattr(self.settings, "localai_temperature", 0.1)),
@@ -1628,9 +1628,39 @@ class ContentApprovalService:
         error_message: str | None = None
         log_status = "succeeded"
         started = time.monotonic()
+        est_tokens = estimate_tokens_from_text(sys_inst + user_prompt)
+        resolved_base_url = target.base_url or getattr(
+            self.settings, "localai_base_url", "http://localai:8080/v1"
+        )
+        log_session = (
+            start_ai_prompt_log(
+                ai_repo=self.ai_repo,
+                encryption_key=self.settings.app_encryption_key,
+                task_type="keyword_refinement",
+                model_name=target.model_name,
+                ai_provider_id=target.provider_id,
+                website_id=site_id,
+                website_content_id=content_id,
+                system_instruction=sys_inst,
+                user_prompt=user_prompt,
+                estimated_input_tokens=est_tokens,
+                api_key=target.api_key,
+                initial_message=f"Started keyword refinement using {target.model_name}.",
+            )
+            if self.ai_repo is not None and target.provider_id is not None
+            else None
+        )
+        exc_caught: Exception | None = None
         try:
+            if log_session is not None:
+                log_session.step(
+                    "request_sent",
+                    f"Sending keyword refinement prompt to LocalAI "
+                    f"(timeout {target.timeout_seconds}s).",
+                    detail=f"Endpoint: {resolved_base_url}",
+                )
             parsed, exchange = LocalAiProvider().select_keywords(
-                base_url=target.base_url or "http://127.0.0.1:8081/v1",
+                base_url=resolved_base_url,
                 api_key=target.api_key,
                 model_name=target.model_name,
                 system_instruction=sys_inst,
@@ -1642,6 +1672,7 @@ class ContentApprovalService:
                 json_schema=json_schema,
             )
         except Exception as exc:
+            exc_caught = exc
             if isinstance(exc, LocalAiKeywordResponseError):
                 exchange = exc.result
             error_code = exc.code if isinstance(exc, AiError) else "LOCALAI_KEYWORD_FAILED"
@@ -1652,37 +1683,19 @@ class ContentApprovalService:
                 "invalid_response" if error_code == "LOCALAI_INVALID_RESPONSE" else "failed"
             )
 
-        if self.ai_repo is not None and target.provider_id is not None:
-            self.ai_repo.create_log({
-                "ai_provider_id": target.provider_id,
-                "website_id": site_id,
-                "website_content_id": content_id,
-                "task_type": "keyword_refinement",
-                "model_name": exchange.model_name if exchange else target.model_name,
-                "context_mode": "optimized",
-                "cache_hit": False,
-                "status": log_status,
-                "latency_ms": (
+        if log_session is not None:
+            log_session.finish(
+                status=log_status,
+                model_name=exchange.model_name if exchange else target.model_name,
+                response_text=(exchange.raw_text or None) if exchange else None,
+                provider_result=exchange,
+                latency_ms=(
                     exchange.latency_ms if exchange else int((time.monotonic() - started) * 1000)
                 ),
-                "error_code": error_code,
-                "error_message": (
-                    redact_ai_log_text(error_message, target.api_key)[:500]
-                    if error_message
-                    else None
-                ),
-                **resolve_usage_fields(
-                    estimated_input_tokens=estimate_tokens_from_text(sys_inst + user_prompt),
-                    provider_result=exchange,
-                ),
-                "encrypted_prompt_exchange": encrypt_prompt_exchange(
-                    self.settings.app_encryption_key,
-                    system_instruction=sys_inst,
-                    user_prompt=user_prompt,
-                    response=(exchange.raw_text or None) if exchange else None,
-                    api_key=target.api_key,
-                ),
-            })
+                error_code=error_code,
+                error_message=error_message,
+                exception=exc_caught,
+            )
         return parsed, exchange, error_code, error_message
 
     def _build_full_scan_keyword_prompt(

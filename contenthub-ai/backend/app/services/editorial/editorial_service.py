@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import time
 from collections import Counter
@@ -65,7 +66,12 @@ from app.services.ai.banned_word_policy import (
     check_social_caption,
 )
 from app.services.ai.exceptions import AiProviderNotConfiguredError
-from app.services.ai.localai import LocalAiProvider, LocalAiTopicSuggestion
+from app.services.ai.localai import (
+    LocalAiProvider,
+    LocalAiTopicSuggestion,
+    normalize_localai_base_url,
+)
+from app.services.ai.prompt_log import classify_ai_log_status, start_ai_prompt_log
 from app.services.content_approval_service import KeywordReuseService
 from app.services.editorial.blog_article import render_blog_body
 from app.services.editorial.blog_generation import BlogGenerationWorkflow
@@ -756,7 +762,9 @@ class EditorialService:
             ]
             if len(remaining_planned) != len(existing_planned):
                 if hasattr(self.website_repo, "update"):
-                    self.website_repo.update(website, {"planned_keyword_bank": remaining_planned})
+                    self.website_repo.update(
+                        website.id, {"planned_keyword_bank": remaining_planned}
+                    )
                 else:
                     website.planned_keyword_bank = remaining_planned
         return {"plan": plan, "topics": created_topics}
@@ -1378,6 +1386,7 @@ class EditorialService:
         ai_repo = self._ai_repository()
         configs: list[dict[str, Any]] = []
         seen_urls: set[tuple[str, str]] = set()
+        dead_keys: set[tuple[str, str]] = getattr(self, "_dead_localai_keys", set())
         if ai_repo is not None:
             from app.core.security import decrypt_secret
 
@@ -1396,26 +1405,27 @@ class EditorialService:
                 ),
             )
             enc_key = getattr(self.settings, "app_encryption_key", "")
-            dead_keys: set[tuple[str, str]] = getattr(self, "_dead_localai_keys", set())
             for provider in providers:
+                base_url = provider.base_url or getattr(
+                    self.settings, "localai_base_url", "http://localai:8080/v1"
+                )
+                model_name = provider.selected_model or "localai"
+                key = (normalize_localai_base_url(base_url), model_name)
+                if key in dead_keys or key in seen_urls:
+                    continue
                 api_key = ""
                 if provider.encrypted_api_key and enc_key:
                     api_key = decrypt_secret(provider.encrypted_api_key, enc_key)
-                base_url = provider.base_url or "http://127.0.0.1:8081/v1"
-                model_name = provider.selected_model or "localai"
-                key = (base_url.rstrip("/"), model_name)
-                if key in dead_keys:
-                    continue
-                timeout = min(max(int(getattr(provider, "request_timeout_seconds", 45)), 8), 60)
                 max_tok = max(
                     1800, min(int(getattr(provider, "max_output_tokens", 1800) or 1800), 3000)
                 )
                 configs.append(
                     {
+                        "provider_id": provider.id,
                         "base_url": base_url,
                         "api_key": api_key,
                         "model_name": model_name,
-                        "timeout_seconds": timeout,
+                        "timeout_seconds": provider.request_timeout_seconds,
                         "max_output_tokens": max_tok,
                     }
                 )
@@ -1423,20 +1433,17 @@ class EditorialService:
         if getattr(self.settings, "localai_enabled", False) and getattr(
             self.settings, "localai_model", ""
         ):
-            base_url = getattr(self.settings, "localai_base_url", "http://127.0.0.1:8081/v1")
+            base_url = getattr(self.settings, "localai_base_url", "http://localai:8080/v1")
             model_name = self.settings.localai_model
-            key = (base_url.rstrip("/"), model_name)
-            dead_keys = getattr(self, "_dead_localai_keys", set())
+            key = (normalize_localai_base_url(base_url), model_name)
             if key not in seen_urls and key not in dead_keys:
                 configs.append(
                     {
+                        "provider_id": None,
                         "base_url": base_url,
                         "api_key": getattr(self.settings, "localai_api_key", ""),
                         "model_name": model_name,
-                        "timeout_seconds": min(
-                            max(int(getattr(self.settings, "localai_timeout_seconds", 45)), 8),
-                            60,
-                        ),
+                        "timeout_seconds": self.settings.localai_timeout_seconds,
                         "max_output_tokens": 1500,
                     }
                 )
@@ -1450,12 +1457,34 @@ class EditorialService:
         max_output_tokens: int = 1500,
         temperature: float = 0.65,
         json_schema: dict[str, Any] | None = None,
+        website_id: int | None = None,
+        task_type: str = "editorial_topic_suggestion",
     ) -> tuple[list[LocalAiTopicSuggestion], str | None]:
         client = LocalAiProvider()
         banned_words = banned_words_for_repository(self.editorial_repo)
         system_instruction += banned_prompt(banned_words.phrases)
         dead_keys: set[tuple[str, str]] | None = getattr(self, "_dead_localai_keys", None)
+        ai_repo = self._ai_repository()
+        enc_key = getattr(self.settings, "app_encryption_key", "")
         for cfg in self._localai_providers():
+            started = time.monotonic()
+            log_session = start_ai_prompt_log(
+                ai_repo=ai_repo,
+                encryption_key=enc_key,
+                task_type=task_type,
+                model_name=cfg["model_name"],
+                ai_provider_id=cfg.get("provider_id"),
+                website_id=website_id,
+                system_instruction=system_instruction,
+                user_prompt=user_prompt,
+                api_key=str(cfg.get("api_key") or ""),
+                initial_message=f"Started {task_type.replace('_', ' ')} using {cfg['model_name']}.",
+            )
+            log_session.step(
+                "request_sent",
+                f"Sending prompt to LocalAI (timeout {cfg['timeout_seconds']}s).",
+                detail=f"Endpoint: {cfg['base_url']}",
+            )
             items = client.generate_topics(
                 base_url=cfg["base_url"],
                 api_key=cfg["api_key"],
@@ -1467,10 +1496,48 @@ class EditorialService:
                 timeout_seconds=cfg["timeout_seconds"],
                 json_schema=json_schema,
             )
+            last_res = getattr(client, "last_result", None)
+            last_err = getattr(client, "last_error", None)
+            elapsed_ms = (
+                last_res.latency_ms
+                if last_res is not None
+                else int((time.monotonic() - started) * 1000)
+            )
             if items:
+                response_text = (
+                    last_res.raw_text
+                    if last_res is not None
+                    else json.dumps(
+                        [item.model_dump() for item in items], ensure_ascii=False
+                    )
+                )
+                log_session.finish(
+                    status="succeeded",
+                    model_name=(last_res.model_name if last_res is not None else cfg["model_name"]),
+                    response_text=response_text,
+                    provider_result=last_res,
+                    latency_ms=elapsed_ms,
+                    final_detail=f"Generated {len(items)} item(s)",
+                )
                 return items, cfg["model_name"]
+            log_session.finish(
+                status=(
+                    classify_ai_log_status(last_err)
+                    if last_err is not None
+                    else "invalid_response"
+                ),
+                model_name=(last_res.model_name if last_res is not None else cfg["model_name"]),
+                response_text=(last_res.raw_text if last_res is not None else None),
+                provider_result=last_res,
+                latency_ms=elapsed_ms,
+                error_code=None if last_err is not None else "LOCALAI_EMPTY_TOPICS",
+                error_message=(
+                    None if last_err is not None else "LocalAI returned no valid topic items."
+                ),
+                exception=last_err,
+            )
             if dead_keys is not None:
-                dead_keys.add((cfg["base_url"].rstrip("/"), cfg["model_name"]))
+                dead_keys.add((normalize_localai_base_url(cfg["base_url"]), cfg["model_name"]))
         return [], None
 
     def _suggest_localai_plan_candidates(
@@ -1512,6 +1579,8 @@ class EditorialService:
             system_instruction=sys_inst,
             user_prompt=user_prompt,
             max_output_tokens=1024,
+            website_id=getattr(site, "id", None),
+            task_type="editorial_topic_suggestion",
         )
 
     def _localai_backlink_copies(
@@ -1552,6 +1621,8 @@ class EditorialService:
                 max_output_tokens=1500,
                 temperature=0.65,
                 json_schema=schema,
+                website_id=getattr(site, "id", None),
+                task_type="editorial_backlink_copy",
             )
             for offset_idx, item in enumerate(items[: len(chunk)]):
                 if item.title or item.caption:
@@ -1591,6 +1662,9 @@ class EditorialService:
 
         banned_suffix = banned_prompt(banned_words_for_repository(self.editorial_repo).phrases)
         client = LocalAiProvider()
+        ai_repo = self._ai_repository()
+        enc_key = getattr(self.settings, "app_encryption_key", "")
+        site_id = getattr(site, "id", None)
         dead_keys: set[tuple[str, str]] | None = getattr(self, "_dead_localai_keys", None)
         collected: list[dict[str, Any]] = []
         chunk_size = 3
@@ -1609,6 +1683,26 @@ class EditorialService:
             sys_inst += banned_suffix
             chunk_out: list[Any] = []
             for cfg in providers:
+                started = time.monotonic()
+                log_session = start_ai_prompt_log(
+                    ai_repo=ai_repo,
+                    encryption_key=enc_key,
+                    task_type="editorial_random_ideas",
+                    model_name=cfg["model_name"],
+                    ai_provider_id=cfg.get("provider_id"),
+                    website_id=site_id,
+                    system_instruction=sys_inst,
+                    user_prompt=user_prompt,
+                    api_key=str(cfg.get("api_key") or ""),
+                    initial_message=(
+                        f"Started editorial random ideas generation using {cfg['model_name']}."
+                    ),
+                )
+                log_session.step(
+                    "request_sent",
+                    f"Sending prompt to LocalAI (timeout {cfg['timeout_seconds']}s).",
+                    detail=f"Endpoint: {cfg['base_url']}",
+                )
                 chunk_out = client.generate_random_topics(
                     base_url=cfg["base_url"],
                     api_key=cfg["api_key"],
@@ -1620,10 +1714,54 @@ class EditorialService:
                     timeout_seconds=cfg["timeout_seconds"],
                     json_schema=RANDOM_TOPICS_JSON_SCHEMA,
                 )
+                last_res = getattr(client, "last_result", None)
+                last_err = getattr(client, "last_error", None)
+                elapsed_ms = (
+                    last_res.latency_ms
+                    if last_res is not None
+                    else int((time.monotonic() - started) * 1000)
+                )
                 if chunk_out:
+                    response_text = (
+                        last_res.raw_text
+                        if last_res is not None
+                        else json.dumps(
+                            [item.model_dump() for item in chunk_out], ensure_ascii=False
+                        )
+                    )
+                    log_session.finish(
+                        status="succeeded",
+                        model_name=(
+                            last_res.model_name if last_res is not None else cfg["model_name"]
+                        ),
+                        response_text=response_text,
+                        provider_result=last_res,
+                        latency_ms=elapsed_ms,
+                        final_detail=f"Generated {len(chunk_out)} idea(s)",
+                    )
                     break
+                log_session.finish(
+                    status=(
+                        classify_ai_log_status(last_err)
+                        if last_err is not None
+                        else "invalid_response"
+                    ),
+                    model_name=(
+                        last_res.model_name if last_res is not None else cfg["model_name"]
+                    ),
+                    response_text=(last_res.raw_text if last_res is not None else None),
+                    provider_result=last_res,
+                    latency_ms=elapsed_ms,
+                    error_code=None if last_err is not None else "LOCALAI_EMPTY_TOPICS",
+                    error_message=(
+                        None
+                        if last_err is not None
+                        else "LocalAI returned no valid random post ideas."
+                    ),
+                    exception=last_err,
+                )
                 if dead_keys is not None:
-                    dead_keys.add((cfg["base_url"].rstrip("/"), cfg["model_name"]))
+                    dead_keys.add((normalize_localai_base_url(cfg["base_url"]), cfg["model_name"]))
             for j in range(len(chunk)):
                 if j < len(chunk_out):
                     item = chunk_out[j]

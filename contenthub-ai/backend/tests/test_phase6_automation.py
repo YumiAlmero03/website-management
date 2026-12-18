@@ -9,7 +9,7 @@ from app.config import Settings
 from app.core.exceptions import ConflictError
 from app.models.automation import AutomationJob
 from app.routers.automation import automation_service
-from app.schemas.automation import JobResponse, RuleSettings
+from app.schemas.automation import RuleSettings
 from app.services.automation import (
     AutomationService,
     _recover,
@@ -102,37 +102,19 @@ def test_automation_actions_require_auth_and_csrf(
     anonymous = TestClient(client.app)
     assert anonymous.get("/api/v1/automation/settings").status_code == 401
     fake = Mock()
-    fake.run_now.return_value = JobResponse(
-        id=1,
-        website_id=1,
-        kind="daily_report",
-        status="queued",
-        progress=0,
-        priority=50,
-        attempt_count=0,
-        max_attempts=3,
-        scheduled_at=datetime(2026, 12, 2),
-        created_at=datetime(2026, 12, 2),
-        updated_at=datetime(2026, 12, 2),
-        started_at=None,
-        finished_at=None,
-        worker_id=None,
-        heartbeat_at=None,
-        lease_expires_at=None,
-        dry_run=True,
-        trigger="manual",
-        result=None,
-        error=None,
-        error_code=None,
-        dependency_reason=None,
-    )
+    fake.run_all.return_value = 3
+    fake.dispatch.return_value = 2
     monkeypatch.setitem(client.app.dependency_overrides, automation_service, lambda: fake)
-    path = "/api/v1/automation/websites/1/rules/daily_report/run"
+    path = "/api/v1/automation/rules/daily_report/run"
     assert authenticated.post(path, json={"dry_run": True}).status_code == 403
     response = authenticated.post(path, json={"dry_run": True}, headers={"X-CSRF-Token": csrf})
     assert response.status_code == 200
-    assert response.json()["dry_run"] is True
-    fake.run_now.assert_called_once()
+    assert response.json() == {"queued": 3}
+    fake.run_all.assert_called_once()
+    path = "/api/v1/automation/run-due"
+    assert authenticated.post(path).status_code == 403
+    assert authenticated.post(path, headers={"X-CSRF-Token": csrf}).json() == {"queued": 2}
+    assert anonymous.get("/api/v1/automation/rules").status_code == 401
 
 
 def test_daily_metrics_use_local_midnight_and_website_scope(
@@ -177,3 +159,136 @@ def test_daily_metrics_use_local_midnight_and_website_scope(
         website_id=2,
         category_id=None,
     )
+
+
+def test_task_order_respects_transitive_prerequisites_and_independent_frequency() -> None:
+    from app.models.automation import AutomationRule
+    from app.services.automation_handlers import HANDLER_CATALOG
+    from app.services.automation_plan import DEFAULT_ORDER, task_order
+
+    assert set(DEFAULT_ORDER) == set(HANDLER_CATALOG)
+    rules = [
+        AutomationRule(kind="website_blog_prepare", priority=1),
+        AutomationRule(kind="scan", priority=99),
+        AutomationRule(kind="daily_report", priority=2),
+        AutomationRule(kind="social_publish", priority=100),
+    ]
+    # Extraction and planned keywords are not due in this batch.
+    assert [rule.kind for rule in task_order(rules)] == [
+        "social_publish",
+        "daily_report",
+        "scan",
+        "website_blog_prepare",
+    ]
+
+
+def test_deferred_prerequisites_do_not_consume_attempts_or_cross_websites() -> None:
+    from app.services.automation import _wait_for_dependencies
+
+    now = datetime(2026, 12, 16)
+    job = AutomationJob(
+        website_id=2,
+        kind="keywords",
+        status="queued",
+        prerequisite_ids=[12],
+        active_key="2:live:keywords",
+        attempt_count=0,
+    )
+    waiting = AutomationJob(
+        id=12, website_id=2, kind="scan", status="deferred", scheduled_at=now + timedelta(hours=1)
+    )
+    repo = Mock()
+    repo.dependencies.return_value = [waiting]
+    assert _wait_for_dependencies(repo, job, now)
+    assert job.status == "deferred" and job.attempt_count == 0
+    assert job.scheduled_at == waiting.scheduled_at
+    waiting.status = "failed"
+    assert _wait_for_dependencies(repo, job, now)
+    assert job.status == "blocked" and job.active_key is None
+    assert job.dependency_reason and "#12" in job.dependency_reason
+    other = AutomationJob(website_id=3, kind="keywords", status="queued", prerequisite_ids=[])
+    assert not _wait_for_dependencies(repo, other, now)
+
+
+def test_shared_source_filter_and_provider_backoff(test_settings: Settings) -> None:
+    from app.models.content_source import ContentSource
+    from app.services.automation import _active_key
+    from app.services.content_source import ContentSourceService
+
+    service = ContentSourceService(Mock(), test_settings)
+    now = datetime(2026, 12, 16)
+    service.repo = Mock()
+    sources = [
+        ContentSource(id=i, source_url="https://example.test/games", source_type="sports_schedule")
+        for i in range(1, 5)
+    ]
+    sources[2].retry_after_at = now + timedelta(minutes=1)
+    service.repo.list_sources.return_value = sources
+    service.repo.assignments.return_value = ({1: [2, 3], 2: [4], 3: [3], 4: []}, {})
+    assert service.automation_sources([1, 2, 3], "sports_schedule_sync", now) == [(1, 2), (4, 1)]
+    params = {"source_id": 1}
+    live = _active_key("content_source_refresh", 2, False, params)
+    assert _active_key("sports_schedule_sync", None, False, params) == live
+    assert _active_key("content_source_refresh", 3, True, params) != live
+
+
+def test_global_catalog_defaults_and_review_gates(test_settings: Settings) -> None:
+    from app.services.automation_handlers import HANDLER_CATALOG
+
+    settings = test_settings.model_copy(update={"automation_managed_schedules": True})
+    service = AutomationService(settings, Mock())
+    repo = Mock()
+    service.repo = repo
+    repo.control.return_value.paused = False
+    repo.rules.return_value = []
+    repo.latest_jobs.return_value = {}
+    repo.last_runs.return_value = {}
+    items = service.list_rules()
+    rules = {item.kind: item for item in items}
+    assert len(items) == len(rules) == len(HANDLER_CATALOG)
+    assert all(not item.enabled for item in items)
+    assert rules["website_blog_prepare"].frequency == "weekly"
+    assert rules["social_publish"].approval_required
+    assert rules["scan"].scope == "website"
+    assert rules["daily_report"].scope == "global"
+    assert rules["medium_targets"].scope == "medium"
+    assert rules["content_source_refresh"].scope == "source"
+    repo.rule.return_value = None
+    with pytest.raises(ConflictError, match="Verify and approve"):
+        service.update_rule("social_publish", RuleSettings(enabled=True), actor="test")
+    with pytest.raises(ConflictError, match="enable"):
+        service.run_all("scan", dry_run=False, actor="test")
+
+
+def test_managed_social_publishing_rejects_wrong_site_and_changed_revision() -> None:
+    from types import SimpleNamespace
+
+    from app.services.publishing_service import PublishingService
+
+    service = Mock()
+    child = SimpleNamespace(
+        id=1, website_id=3, status="queued", approved_revision_id=11, social_post_id=4
+    )
+    service.pub_repo.get_job_by_id.return_value = child
+    with pytest.raises(ConflictError):
+        PublishingService.execute_job(service, 1, automation_website_id=2)
+    service.pub_repo.claim_job.assert_not_called()
+    service.health_service.get_system_resources.return_value.guardian_status = "normal"
+    service.pub_repo.count_processing_jobs.return_value = 0
+    service.settings.publishing_max_concurrent_jobs = 1
+    service.pub_repo.claim_job.return_value = child
+    service.pub_repo.get_latest_published_for_post.return_value = None
+    service.post_repo.get_by_id.return_value = SimpleNamespace(id=4, current_version=2)
+    service.post_repo.get_revision_by_id.return_value = SimpleNamespace(
+        social_post_id=4,
+        version_number=1,
+    )
+    service._gather_preflight_context.return_value = {
+        "profile": Mock(),
+        "platform": Mock(),
+        "connection": Mock(),
+    }
+    PublishingService.execute_job(service, 1, automation_website_id=3)
+    service._mark_job_failed.assert_called_once()
+    assert "revision" in service._mark_job_failed.call_args.kwargs["message"]
+    service._prepare_media_inputs.assert_not_called()

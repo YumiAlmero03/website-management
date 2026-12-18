@@ -126,6 +126,9 @@ class AiRepositoryProtocol(Protocol):
     def create_log(
         self, data: dict[str, Any], *, commit: bool = True
     ) -> AiGenerationLog: ...
+    def update_log(
+        self, log_id: int, data: dict[str, Any], *, commit: bool = True
+    ) -> AiGenerationLog | None: ...
     def get_log_by_id(self, log_id: int) -> AiGenerationLog | None: ...
     def list_logs(
         self,
@@ -741,6 +744,19 @@ class SQLAlchemyAiRepository:
     ) -> AiGenerationLog:
         row = AiGenerationLog(**data, created_at=utc_now_naive())
         self.db.add(row)
+        if commit:
+            self.db.commit()
+            self.db.refresh(row)
+        return row
+
+    def update_log(
+        self, log_id: int, data: dict[str, Any], *, commit: bool = True
+    ) -> AiGenerationLog | None:
+        row = self.db.get(AiGenerationLog, log_id)
+        if row is None:
+            return None
+        for key, value in data.items():
+            setattr(row, key, value)
         if commit:
             self.db.commit()
             self.db.refresh(row)

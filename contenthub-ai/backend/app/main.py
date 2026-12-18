@@ -233,13 +233,22 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
     if cfg.indexing_daily_schedule_enabled and not cfg.automation_managed_schedules:
         scheduler_task = asyncio.create_task(_daily_indexing_scheduler_loop(_app, cfg))
     telegraph_task: asyncio.Task[None] | None = None
-    if cfg.app_env != "test" and cfg.telegraph_auto_publish_poll_seconds > 0:
+    if (
+        cfg.app_env != "test" and not cfg.automation_managed_schedules
+        and cfg.telegraph_auto_publish_poll_seconds > 0
+    ):
         telegraph_task = asyncio.create_task(_telegraph_auto_publish_loop(_app, cfg))
     wordpress_com_task: asyncio.Task[None] | None = None
-    if cfg.app_env != "test" and cfg.wordpress_com_sync_poll_seconds > 0:
+    if (
+        cfg.app_env != "test" and not cfg.automation_managed_schedules
+        and cfg.wordpress_com_sync_poll_seconds > 0
+    ):
         wordpress_com_task = asyncio.create_task(_wordpress_com_sync_loop(_app, cfg))
     google_sub_task: asyncio.Task[None] | None = None
-    if cfg.app_env != "test" and cfg.google_submission_scheduler_poll_seconds > 0:
+    if (
+        cfg.app_env != "test" and not cfg.automation_managed_schedules
+        and cfg.google_submission_scheduler_poll_seconds > 0
+    ):
         google_sub_task = asyncio.create_task(_google_submission_scheduler_loop(_app, cfg))
     _app.state.indexing_scheduler_task = scheduler_task
     _app.state.telegraph_auto_publish_task = telegraph_task

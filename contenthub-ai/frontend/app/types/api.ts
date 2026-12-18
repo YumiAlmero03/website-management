@@ -814,6 +814,52 @@ export interface AiProviderModelsResponse {
   fetched_live: boolean
 }
 
+export interface LocalAiHealthResponse {
+  enabled: boolean
+  source: 'database' | 'environment' | 'unconfigured'
+  reachable: boolean
+  ready: boolean
+  authenticated: boolean
+  base_url: string | null
+  selected_model: string | null
+  request_timeout_seconds?: number | null
+  latency_ms: number | null
+  models: string[]
+  error_code: string | null
+  error_detail: string | null
+}
+
+export interface WebFetchSettings {
+  enabled: boolean
+  playwright_fallback: boolean
+  timeout_seconds: number
+  cache_ttl_seconds: number
+  max_content_size: number
+  precedence_note?: string
+}
+
+export interface WebFetchTestResult {
+  ok: boolean
+  requested_url: string
+  http_status: number | null
+  final_url: string | null
+  fetch_method: string | null
+  cached: boolean
+  ai_cached: boolean
+  title: string | null
+  meta_description: string | null
+  extracted_content_preview: string | null
+  localai_response: string | null
+  json_output: unknown | null
+  model_name: string | null
+  tool_calls_used: number
+  fetch_duration_ms: number
+  ai_duration_ms: number
+  total_duration_ms: number
+  error_code: string | null
+  error_detail: string | null
+}
+
 export interface KnowledgeInternalLink {
   title: string
   url: string
@@ -983,6 +1029,7 @@ export interface AiGenerationLogItem {
   website_name: string | null
   website_content_id: number | null
   task_type: string
+  source_page?: string | null
   model_name: string
   context_mode: string
   cache_hit: boolean
@@ -1007,11 +1054,34 @@ export interface AiGenerationLogListResponse {
   meta: PaginationMeta
 }
 
+export interface AiPromptLogEvent {
+  timestamp: string
+  elapsed_ms: number | null
+  stage: string
+  level: 'info' | 'success' | 'warning' | 'error'
+  message: string
+  detail?: string | null
+}
+
 export interface AiPromptLogDetail {
   capture_status: 'captured' | 'not_captured' | 'unavailable'
+  status?: string | null
+  is_processing?: boolean
+  started_at?: string | null
+  finished_at?: string | null
+  elapsed_ms?: number | null
+  latency_ms?: number | null
+  estimated_input_tokens?: number | null
+  measured_input_tokens?: number | null
+  measured_output_tokens?: number | null
+  total_measured_tokens?: number | null
+  error_code?: string | null
+  error_message?: string | null
   system_instruction: string | null
   user_prompt: string | null
   response: string | null
+  error_detail?: string | null
+  events?: AiPromptLogEvent[]
   truncated: boolean
 }
 

@@ -13,7 +13,9 @@ from app.schemas.cron import CronRun, CronStatus, CronTask
 
 logger = get_logger("cron")
 HISTORY_LIMIT = 30
-LEGACY_MANAGED_TASKS = {"scans", "ai", "publishing", "indexing", "indexing-scheduler"}
+LEGACY_MANAGED_TASKS = {
+    "scans", "ai", "publishing", "indexing", "indexing-scheduler", "google-submissions",
+}
 TASKS = {
     "automation": ("Automation dispatcher", 1),
     "google-submissions": ("Website Google submission schedule", 1440),
@@ -220,7 +222,7 @@ def get_cron_status(
 
     sub_poll = int(settings.google_submission_scheduler_poll_seconds)
     sub_status = "inactive"
-    if sub_poll <= 0:
+    if sub_poll <= 0 or settings.automation_managed_schedules:
         sub_status = "disabled"
     elif submission_scheduler_running:
         sub_status = "running"

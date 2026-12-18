@@ -1,148 +1,137 @@
 # Automation Engine
 
-**Automation** shows website rules, their next and last executions, dependency
-readiness, searchable jobs, and the dispatcher and worker heartbeats. Rules
-default to disabled. A manual **Run Now** starts an eligible action for the
-selected website. **Dry Run** previews the intent and dependency state using
-local data and records the preview in automation history.
+**Automation** has one schedule for each task. The dispatcher reads the active
+website registry whenever it prepares a run. Registering or activating a
+website makes it eligible for the next run without creating another schedule.
 
-| Handler | Readiness |
+## Operating the queue
+
+- **Edit** sets frequency, timezone, execution order, retry limit and notes.
+  The switch enables or disables the rule. New rules start disabled.
+- **Run All Due Tasks** uses the same due checks as cron. **Run Now** requests
+  an enabled task immediately. If its current slot is already due, this consumes
+  that slot. A future slot stays unchanged. **Dry Run** records a preview using
+  local evidence and makes no provider requests.
+- **Pause Automation** prevents new live claims and scheduled dispatch.
+  Executing operations can finish. **Resume Automation** releases the pause.
+  A preview is available during a pause.
+- **View Execution Queue** shows the shared queue in claim order, including
+  running jobs, pending work and deferred retries. Position is calculated
+  before pagination and filtering. **View Execution History** shows finished
+  work, including skips, blocks, failures, cancellations and outcomes needing
+  verification. Search by website, task, worker, job number or error.
+- Open **Details** for the reason, worker, attempts, timing, progress and
+  recorded result. Pause, resume or cancel waiting jobs. Retry a failed or
+  blocked job after correcting the cause. Reconcile an unknown publication
+  outcome in its publishing module before another attempt.
+
+A disabled integration can have a separate readiness warning. Enabling
+unattended social publication, weekly or monthly editorial planning, or shared
+editorial medium planning requires explicit administrator verification.
+Unverified Social Media backlink checks, Search Console research, content gaps,
+keyword opportunities and article SEO checks remain blocked. Backlink Bank
+verification and Google URL inspection are separate supported operations.
+
+## Scheduling and dependencies
+
+Schedules store UTC timestamps. Calendar occurrences use the rule timezone
+(default Asia/Manila). Hourly schedules use the selected minute. Weekly
+schedules take one weekday, specific days take one or more, and monthly
+schedules take a day from 1 to 28. Intervals count from evaluation time.
+Missed occurrences coalesce into a single due slot. A daily run cannot bring
+a future weekly or monthly task forward.
+
+Lower order numbers go first among ready tasks. The default sequence is
+website scanning, keyword extraction, shared source refresh, keyword research,
+website blogs, editorial planning, social generation, Google indexing,
+backlink indexing and the daily summary. Related tasks may share an order
+number. Ties use the default group and task key.
+
+The dispatcher takes the MySQL control row lock and inserts jobs in dependency
+order, then in website ID order. For example, with two active websites, the
+queue contains scan A, scan B, extract A, extract B. Jobs retain that order
+across restarts. Pending administrator pauses and safely deferred jobs yield
+their turn. Ordinary scheduled batches wait for queued and running work to
+drain. Publishing is independent.
+
+Each website job records prerequisite job IDs. A task can use the most recent
+result of an enabled prerequisite, including when that prerequisite runs less
+often. A waiting prerequisite defers its dependents without spending attempts.
+An unsuccessful prerequisite blocks only the dependent website jobs, with the
+job number and reason. Retry resolves the relevant prerequisite IDs again.
+Availability checks also run at claim time, so changes in website status,
+credentials or assignments can produce a visible skip.
+
+| Work | Scope and safeguards |
 |---|---|
-| Website scanning | Uses the existing incremental and resumable scanner for active sites |
-| Keyword extraction | Uses deterministic Python with optional LocalAI refinement |
-| Approval preparation | Prepares existing extracted content for human review |
-| Social draft generation | Requires a verified Gemini configuration, a completed initial scan, enabled profiles, a fresh approval and keyword mapping, and an eligible non-baseline blog post |
-| Google index rechecks | Requires verified Search Console access and explicit request evidence for each exact URL |
-| Daily activity report | Reads recorded counts and stores them on the job |
-| Backlink verification, Search Console refresh, editorial plans, content gaps, keyword opportunities, article generation, article SEO, and article publishing | Dependency-blocked pending administrator verification |
-| Scheduled social publishing | Dependency-blocked pending per-run exact revision and connection verification |
+| Scan, keyword extraction, approval preparation | Per active website. The existing scanner resumes incomplete work. Python prepares suggestions and preserves approved mappings. |
+| Keyword research and website blogs | Per website. Active approved Blog Categories and LocalAI support research. Website posting frequency, slots, keywords, instructions, content and integrations stay local. Gemini generates final drafts through the existing quota and cache controls, normally one request per article. |
+| Weekly and monthly editorial topics | Per website and period. Existing plans and content are checked first. Website blog plans remain separate. |
+| Social drafts | Per website. Requires a completed initial scan, approved new content and keywords, eligible automatic profiles and a verified free-first Gemini provider. |
+| Content source refresh and sports synchronization | One job per due supported source ID across both rules. An eligible active assignment supplies the context. Shared NBA and PBA sources retain caches, retrieval locks and provider cooldowns. Scheduled jobs never force a refresh. |
+| Medium work | One job per eligible account for the given task. Explicit assignments restrict eligibility. Unrestricted accounts can serve active sites. Each posting type uses its account period, approvals, existing plans and capacity. The worker tries eligible sites in order until it can prepare the work. |
+| Indexing and Backlink Bank | Website-scoped. Each inspection checks its property, URL evidence, monitoring window and quotas. The daily Google submission limit and sitemap setting stay on the website. Routine indexing and source refresh use no Gemini requests. |
+| Daily activity, Resource Guardian and maintenance | Once globally. The summary uses saved records across sites in the application-local day. Monitoring records host capacity. Maintenance removes stored activity, AI, publishing, scan, indexing, approval and automation logs older than seven days, while protecting outstanding dependencies and domain records. |
 
-The manual Content Library check retains its 10-URL cap. On a Content Library
-detail page, **Record indexing request** records a previously made request. The
-same operation is available through the API. The worker calls the Google URL
-Inspection API only for eligible monitored URLs. It stops on a confirmed
-indexed result or when the monitoring window closes. The scheduled recheck
-budget applies to each authorized property over a rolling 24-hour period.
-Each attempt revalidates the exact URL and its request evidence.
+Scheduled blog preparation targets the current Manila week on Monday and
+the following week on other days. Manual preparation in Blog Generation keeps
+its selected Monday. A manual source refresh still requires a valid assignment.
+Neither domain action rewrites a schedule.
 
-## Scheduling and execution
+## Workers and publishing
 
-Hourly, daily, weekly, monthly, interval, and specific weekday rules store
-their execution timestamps in UTC. Calendar rules use their configured time
-zone (default Asia/Manila). Weekly rules take one weekday. Specific-days rules
-take one or more weekdays. Monthly rules allow day 1 through 28 to give every
-month a valid occurrence. Intervals run from the last dispatcher evaluation.
+The existing Supervisor command runs one ordinary consumer and one dedicated
+publishing consumer against the same MySQL jobs table. Each has its own
+database advisory lock, including across multiple worker processes. Approved
+scheduled articles, website blogs and social posts can run during long scans
+or generation. New publishing rules default to five-minute checks. Actual
+timing also depends on the dispatcher interval.
 
-Each restart coalesces missed slots into at most one job per due rule and
-advances the rule to its next future occurrence. Rules for the same website
-retain independent due jobs. They share resource execution locks where their
-work could overlap.
+Claims record a token, attempt, heartbeat and renewable lease. The worker
+checks the token and pause again before execution. Resource Guardian defers
+work when capacity is insufficient. AI and Playwright limits still apply.
+Temporary failures use bounded exponential backoff and provider retry times.
+Expired replay-safe jobs resume within their retry limit. Ambiguous side
+effects require verification. The publishing services keep their own
+approval, revision, connection, due-time, capacity and duplicate checks.
+WordPress.com reconciliation runs within the website's article publication
+task. Scheduled publishing never approves a website blog.
 
-A worker claims a job transactionally, records its attempt and worker identity,
-and refreshes its lease while the handler is active. A recovered, replay-safe
-job uses the domain job and idempotency key already associated with that
-attempt. An interrupted job whose side effects cannot be safely replayed moves
-to **Needs Verification**. The engine does not automatically retry publication
-with an unknown external outcome.
+Managed mode disables competing API polling and legacy scheduled CLI paths for
+publishing, scanning, indexing and Google submission. The old prune command
+only dispatches due, enabled maintenance. Use the existing
+[aaPanel worker and dispatcher](AAPANEL_SCHEDULER_SETUP.md).
 
-Temporary failures defer with bounded exponential backoff and any supported
-provider retry time. Permanent validation or permission failures have a clear
-error and no automatic retry. Resource pressure creates a deferred event with
-the recheck reason. The app enforces one AI job and one Playwright browser slot
-by default using process-shared locks under persistent storage.
+## Upgrade and API
 
-The emergency pause stops new live work from starting. Work already executing
-can finish its current operation, and dry-run previews and separate manual
-domain features remain available. An administrator can pause queued work,
-resume a paused job, cancel work before execution, and retry eligible failures.
+Apply Alembic revision `20261216_0037` after `20261216_0036` with the matching
+worker, scheduler, API and frontend. Stop old dispatchers and workers during
+the switch. No reset or rule deletion is required. The queue view uses MySQL
+8 or later for window functions.
 
-```mermaid
-flowchart LR
-  Rules[Website rules] --> Cron[aaPanel Cron dispatcher]
-  Cron --> Queue[(MySQL jobs)]
-  Admin[Automation page] --> Queue
-  Queue --> Claim[Supervisor worker claims and renews lease]
-  Claim --> Gate{Pause, dependencies, resources}
-  Gate -->|Ready| Service[Existing domain service]
-  Gate -->|Unavailable| Events[(Execution events)]
-  Service --> Events
-  Service --> Domain[(Existing scanner, content, AI and indexing records)]
-  Events --> Dashboard[Dashboard daily activity]
-  Domain --> Dashboard
-```
+The migration retains original website rules, their job references, events,
+settings and pending work. Only global rules participate in new dispatches.
+Matching schedules use the earliest enabled next run. If any matching rule
+is enabled, the shared schedule is enabled. The first enabled rule supplies
+notes, retry settings and custom priority. Higher legacy priorities convert
+to lower execution order numbers. Conflicting cadences, times or timezones
+produce a disabled **Review required** row. Edit and save the intended global
+schedule, then enable it. Historical jobs retain their original rule and
+website references.
 
-## Daily activity
+The migration also imports daily Google submission times and preserves
+article polling for queued Telegraph or WordPress.com work, remote scheduled
+records or automatic Telegraph profiles where no article rule exists.
+Enable **System maintenance** to run the seven-day log cleanup automatically.
+Downgrade refuses to discard global job history.
 
-The dashboard counts records in the application-local day. Content and
-publication counts come from discovery, revisions, approvals, generation, and
-publication records. Distinct exact URLs with a saved Google result count as
-inspected. The first confirmed indexing result counts as newly indexed.
-Recorded indexing requests and provider errors are excluded. Gemini request
-counts use non-cache Gemini log entries, and token totals use measured fields.
-Failure, deferral, blocked dependency, and Guardian totals come from durable
-engine events. Pending approvals are current inventory. The report can be
-filtered by website or website category.
+Admin endpoints under `/api/v1/automation` use the existing session and CSRF
+checks. Read `GET /rules`, update `PUT /rules/{kind}`, and request
+`POST /rules/{kind}/run` with `dry_run` or `POST /run-due`. Explicitly verified
+integrations use `approve_integration=true` on enable. Both run endpoints
+return the number of jobs queued. Use `GET /jobs?view=queue` or
+`GET /jobs?view=history`, `GET /jobs/{id}`, `POST /jobs/{id}/actions/{action}`
+and `GET` or `PUT /settings`. The website-specific rule routes have been removed.
 
-Automation history retention applies to resolved engine history only. Keep
-unresolved jobs and domain records through backups and recovery.
-
-## Phase 6.1 rules
-
-Content source refresh and sports schedule synchronization use cached data,
-public source restrictions, shared execution locks, and durable provider
-backoff. Dry runs show the intended activity and dependency readiness.
-
-Backlink and random content preparation create draft Editorial topics and
-reserve capacity. Backlink targets must have current approval. Random
-preparation uses assigned references and excludes outdated or cancelled
-fixtures. Manual task creation stages source links and posting instructions
-for administrator review. Posting target calculation reads the account ledger.
-
-Each post type uses the Medium's selected Manila day, Monday-to-Sunday week,
-or calendar month. The scheduler spreads slots within the period and reads
-existing plans, reservations, and publications before proposing new ones.
-The account lock applies the capacity check again when a planner reserves a slot.
-
-New rules start disabled. The separate unattended Editorial medium planning
-rule remains dependency-blocked pending administrator verification of the
-deferred Editorial Planner workflows. [Medium management](MEDIUM_MANAGEMENT.md) ·
-[Content Sources](CONTENT_SOURCES.md)
-
-## Phase 6.2 Backlink Indexing rules
-
-Five optional, default-disabled replay-safe handlers integrate Backlink Indexing
-with Automation schedules (`AI_KINDS` and `PUBLISH_KINDS` are excluded — zero
-Gemini or LocalAI calls are made):
-
-- `backlink_detect`: Synchronizes newly published Editorial, Social, and Manual
-  medium URLs into `backlink_records`.
-- `backlink_verify`: Runs SSRF-safe technical URL checks (HTTP status, redirects,
-  robots, canonical, destination `<a href>`, anchor, and `rel`).
-- `backlink_indexnow`: Submits unchanged-guarded batches only to enabled and
-  verified IndexNow host integrations.
-- `backlink_google_inspect`: Calls Google Search Console URL Inspection API on
-  authorized properties (marks third-party URLs `not_verifiable`).
-- `backlink_index_recheck`: Rechecks due monitored backlinks according to the
-  `24h → 3d → 7d → periodic` cadence within `max_monitoring_days`.
-
-All execution handlers (except `backlink_detect` DB sync) enforce the Settings
-toggle `indexing.auto_processing_enabled`, respect Resource Guardian overload
-deferrals, and honour daily quota limits. See [Backlink Indexing Manager](BACKLINK_INDEXING.md).
-
-## Weekly website blogs
-
-The `website_blog_prepare` handler reserves eligible keyword and time slots
-and hands each draft to the existing article generation service. Manual
-preparation specifies the selected Monday. Scheduled preparation reads the
-website's Manila weekday and time. It starts disabled. The website settings
-own both Blog Generation rules. The Automation workspace shows their state and
-history.
-
-The `website_blog_publish` handler only claims due approved website blog jobs
-for its website. A connected same-site publishing profile enables its
-five-minute due check. Manual-posting websites can export approved drafts.
-Each managed publishing job pins an article revision. The worker rechecks
-approval, due time, publication capacity, and sourcing before using the
-existing CMS adapter. The publication ledger retains the confirmed URL,
-failure details, and ambiguous outcomes. No worker automatically approves a
-weekly article. [Blog Generation](BLOG_GENERATION.md)
+See [Blog Generation](BLOG_GENERATION.md), [Medium management](MEDIUM_MANAGEMENT.md),
+[Content Sources](CONTENT_SOURCES.md) and [Backlink Indexing](BACKLINK_INDEXING.md).

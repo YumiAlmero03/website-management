@@ -148,3 +148,10 @@ Use [aaPanel Scheduler Setup](AAPANEL_SCHEDULER_SETUP.md) for the Phase 6
 migration, private Supervisor worker, and cron dispatcher. The earlier
 scan, publishing, and daily indexing schedule examples are skipped in managed
 mode. Keep the pending AI recovery task for manually requested work.
+
+## Docker LocalAI & Web Fetch on aaPanel
+
+- Integrated `localai` service (`localai/localai:v3.12.1`) runs on the internal Docker Compose network at `http://localai:8080/v1` with localhost-only host port `127.0.0.1:8081:8080` and persistent volumes (`localai_models`, `localai_backends`, `localai_data`).
+- Use `bash deploy/docker/install-localai-model.sh` to install and verify `qwen2.5-3b-instruct` (Q4_K_M) without overwriting existing MySQL or model volumes.
+- Use `/www/wwwroot/website-management/deploy.sh` (or `deploy.sh --force` after `.env` changes) for non-destructive deployments; **never** run `docker compose down -v` during normal deployments.
+- Full guides: [LocalAI Docker Setup](LOCALAI_DOCKER_SETUP.md), [Web Fetch](WEB_FETCH.md), and [LocalAI Troubleshooting](LOCALAI_TROUBLESHOOTING.md).

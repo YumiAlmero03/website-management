@@ -417,7 +417,7 @@ class WebsiteService:
             )
 
         if added:
-            self.website_repo.update(site, {"planned_keyword_bank": updated_planned})
+            self.website_repo.update(site.id, {"planned_keyword_bank": updated_planned})
             self.activity_repo.create(
                 user_id=user_id,
                 actor_type="admin",
@@ -460,7 +460,7 @@ class WebsiteService:
         existing_planned = _clean_string_list(getattr(site, "planned_keyword_bank", None))
         remaining = [item for item in existing_planned if _keyword_match_key(item) != target_key]
         if len(remaining) != len(existing_planned):
-            self.website_repo.update(site, {"planned_keyword_bank": remaining})
+            self.website_repo.update(site.id, {"planned_keyword_bank": remaining})
             self.activity_repo.create(
                 user_id=user_id,
                 actor_type="admin",

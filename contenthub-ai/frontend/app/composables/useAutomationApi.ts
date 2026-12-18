@@ -12,7 +12,7 @@ const root = '/api/v1/automation'
 
 export function useAutomationApi() {
   const { request } = useApiClient()
-  const rulesPath = (websiteId: number) => `${root}/websites/${websiteId}/rules`
+  const rulesPath = `${root}/rules`
 
   return {
     getSettings: () => request<AutomationSettings>(`${root}/settings`),
@@ -20,14 +20,15 @@ export function useAutomationApi() {
       method: 'PUT',
       body: { paused },
     }),
-    listRules: (websiteId: number) => request<{ items: AutomationRule[] }>(rulesPath(websiteId)),
-    saveRule: (websiteId: number, kind: AutomationKind, rule: AutomationRuleInput) =>
-      request<AutomationRule>(`${rulesPath(websiteId)}/${kind}`, { method: 'PUT', body: { ...rule } }),
-    runRule: (websiteId: number, kind: AutomationKind, dryRun: boolean) =>
-      request<AutomationJob>(`${rulesPath(websiteId)}/${kind}/run`, {
+    listRules: () => request<{ items: AutomationRule[] }>(rulesPath),
+    saveRule: (kind: AutomationKind, rule: AutomationRuleInput, approve = false) =>
+      request<AutomationRule>(`${rulesPath}/${kind}`, { method: 'PUT', body: { ...rule }, query: { approve_integration: String(approve) } }),
+    runRule: (kind: AutomationKind, dryRun: boolean) =>
+      request<{ queued: number }>(`${rulesPath}/${kind}/run`, {
         method: 'POST',
         body: { dry_run: dryRun },
       }),
+    runDue: () => request<{ queued: number }>(`${root}/run-due`, { method: 'POST' }),
     listJobs: (query: Record<string, string | number | undefined>) =>
       request<AutomationJobList>(`${root}/jobs`, { query }),
     getJob: (jobId: number) => request<AutomationJob>(`${root}/jobs/${jobId}`),

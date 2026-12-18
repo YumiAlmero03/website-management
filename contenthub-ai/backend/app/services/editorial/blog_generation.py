@@ -24,7 +24,10 @@ from app.services.ai.exceptions import (
     AiQuotaExhaustedError,
 )
 from app.services.ai.model_registry import normalize_model_name
-from app.services.ai.prompt_log import encrypt_prompt_exchange, redact_ai_log_text
+from app.services.ai.prompt_log import (
+    redact_ai_log_text,
+    start_ai_prompt_log,
+)
 from app.services.ai.token_tracker import estimate_tokens_from_text, resolve_usage_fields
 from app.services.editorial.blog_article import (
     BLOG_SYSTEM_PROMPT,
@@ -633,7 +636,31 @@ class BlogGenerationWorkflow:
         code = None
         image_requests = 0
         violations: list[BannedWordViolation] | None = None
+        exc_caught: Exception | None = None
+        log_session = start_ai_prompt_log(
+            ai_repo=self.ai_repo,
+            encryption_key=self.settings.app_encryption_key,
+            task_type="article_generation",
+            model_name=provider.selected_model,
+            job_id=job.id,
+            ai_provider_id=provider.id,
+            website_id=site.id,
+            system_instruction=system_prompt,
+            user_prompt=user_prompt,
+            estimated_input_tokens=estimated,
+            api_key=api_key,
+            initial_message=(
+                f"Started {'website blog' if website_blog else 'blog'} generation "
+                f"for '{title[:80]}' using {provider.selected_model}."
+            ),
+            initial_detail=f"Estimated input: {estimated:,} tokens",
+        )
         try:
+            log_session.step(
+                "request_sent",
+                f"Sending article generation request to Gemini "
+                f"(timeout {provider.request_timeout_seconds}s).",
+            )
             result = self.service.provider_client.generate_structured(
                 api_key=api_key,
                 model_name=provider.selected_model,
@@ -644,6 +671,10 @@ class BlogGenerationWorkflow:
                 max_output_tokens=output_tokens,
                 timeout_seconds=provider.request_timeout_seconds,
                 allow_retries=False,
+            )
+            log_session.step(
+                "response_received",
+                f"Received response ({len(result.raw_text):,} chars). Validating article...",
             )
             generated, issues = self._parse(result.raw_text, output_model)
             if result.completion_status not in {None, "completed"}:
@@ -660,6 +691,7 @@ class BlogGenerationWorkflow:
                     body_markdown=generated.body_markdown,
                 )
         except AiError as exc:
+            exc_caught = exc
             result = getattr(exc, "provider_result", None)
             code = exc.code
             issues = [redact_ai_log_text(str(exc), api_key)[:500]]
@@ -730,33 +762,25 @@ class BlogGenerationWorkflow:
         if review_messages and code is None:
             code = "ARTICLE_VALIDATION_FAILED"
         usage = resolve_usage_fields(estimated_input_tokens=estimated, provider_result=result)
-        self.ai_repo.create_log(
-            {
-                "job_id": job.id,
-                "ai_provider_id": provider.id,
-                "website_id": site.id,
-                "website_content_id": None,
-                "task_type": "article_generation",
-                "model_name": result.model_name if result else provider.selected_model,
-                "context_mode": "optimized",
-                "cache_hit": False,
-                "status": "invalid_response"
-                if review_messages and result
-                else "failed"
-                if review_messages
-                else "succeeded",
-                "error_code": code,
-                "error_message": " ".join(review_messages)[:500] if review_messages else None,
-                **usage,
-                "latency_ms": result.latency_ms if result else None,
-                "encrypted_prompt_exchange": encrypt_prompt_exchange(
-                    self.settings.app_encryption_key,
-                    system_instruction=system_prompt,
-                    user_prompt=user_prompt,
-                    response=result.raw_text if result else None,
-                    api_key=api_key,
-                ),
-            }
+        final_status = (
+            "invalid_response"
+            if review_messages and result
+            else "failed"
+            if review_messages
+            else "succeeded"
+        )
+        log_session.finish(
+            status=final_status,
+            model_name=result.model_name if result else provider.selected_model,
+            response_text=result.raw_text if result else None,
+            provider_result=result,
+            latency_ms=result.latency_ms if result else None,
+            error_code=code,
+            error_message=" ".join(review_messages)[:500] if review_messages else None,
+            exception=exc_caught,
+            final_detail=(
+                f"Generated {image_requests} image(s)" if image_requests else None
+            ),
         )
         return self._finish(
             job,

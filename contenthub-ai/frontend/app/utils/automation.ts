@@ -10,13 +10,16 @@ import type {
 } from '~/types/automation'
 
 export const automationLabels: Record<AutomationKind, string> = {
+  resource_guardian: 'Resource Guardian monitoring',
+  maintenance: 'System maintenance',
+  google_submit: 'Google URL & sitemap submission',
   scan: 'Website scanning',
   keywords: 'Keyword extraction',
   approval_prep: 'Content approval preparation',
   social_drafts: 'Social draft generation',
   social_publish: 'Approved social publishing',
   index_recheck: 'Google index status rechecks',
-  backlink: 'Backlink verification',
+  backlink: 'Social backlink verification',
   search_console: 'Search Console refresh',
   weekly_plan: 'Weekly editorial plans',
   monthly_plan: 'Monthly editorial plans',
@@ -52,6 +55,7 @@ export const automationStatuses: Record<AutomationRuleStatus, { label: string; c
   scheduled: { label: 'Scheduled', color: 'info' },
   queued: { label: 'Queued', color: 'info' },
   running: { label: 'Running', color: 'primary' },
+  skipped: { label: 'Skipped', color: 'neutral' },
   completed: { label: 'Completed', color: 'success' },
   failed: { label: 'Failed', color: 'error' },
   deferred: { label: 'Deferred', color: 'warning' },
@@ -61,7 +65,7 @@ export const automationStatuses: Record<AutomationRuleStatus, { label: string; c
 }
 
 export const jobStatuses = [
-  'pending', 'scheduled', 'queued', 'running', 'completed', 'failed',
+  'pending', 'scheduled', 'queued', 'running', 'completed', 'skipped', 'failed',
   'deferred', 'blocked', 'cancelled', 'needs_verification',
 ] as const
 
@@ -85,6 +89,7 @@ export function describeSchedule(rule: AutomationRuleInput): string {
     case 'monthly':
       return `Monthly on day ${rule.day_of_month} at ${rule.time}`
     case 'weekly':
+      return `Weekly · ${weekdays[rule.weekdays[0] ?? 0]} at ${rule.time}`
     case 'specific_days':
       return `${rule.weekdays.map(day => weekdays[day]).join(', ')} at ${rule.time}`
     default:
@@ -146,4 +151,8 @@ export function getRuleInput(rule: AutomationRuleInput): AutomationRuleInput {
     priority: rule.priority,
     max_attempts: rule.max_attempts,
   }
+}
+
+export function automationTarget(job: Pick<AutomationJob, 'website_id' | 'website_name'>): string {
+  return job.website_id === null ? 'Global' : job.website_name || `Website #${job.website_id}`
 }

@@ -35,7 +35,22 @@ If startup or admin creation fails with a database error, check the API and MySQ
 docker compose --profile db logs --tail=60 api db
 ```
 
-To stop the containers and keep your data, run `docker compose --profile db stop`. See the [Docker guide](docs/DOCKER.md) for using an existing MySQL server.
+To stop the containers and keep your data, run `docker compose --profile db stop`. Never run `docker compose down -v` during normal deployments (that deletes database and LocalAI model volumes). See the [Docker guide](docs/DOCKER.md), [LocalAI Docker Setup](docs/LOCALAI_DOCKER_SETUP.md), [Web Fetch Guide](docs/WEB_FETCH.md), and [LocalAI Troubleshooting](docs/LOCALAI_TROUBLESHOOTING.md).
+
+---
+
+## LocalAI & Centralized Web Fetch (Docker)
+
+ContentHub AI bundles a pinned CPU `localai` service (`localai/localai:v3.12.1`) on the internal Docker network (`http://localai:8080/v1`) with API-key auth, conservative resource limits (4 CPUs / 8 GB RAM / 4 threads / 8192 context / 1 concurrent job), localhost-only admin binding (`127.0.0.1:8081:8080`), persistent named volumes (`localai_models`, `localai_backends`, `localai_data`), and an optional NVIDIA GPU overlay (`docker-compose.localai-gpu.yml`).
+
+- **Start LocalAI & install recommended 3B model (`qwen2.5-3b-instruct`):**
+  ```bash
+  cd contenthub-ai
+  docker compose up -d localai
+  bash deploy/docker/install-localai-model.sh
+  ```
+- **Web Fetch (`backend/app/services/web_fetch_service.py`):** SSRF-safe HTTPX + optional Playwright Chromium fallback extracts clean Markdown, headings, tables, JSON-LD, links, publication dates, and schedule signals from public URLs and sends them exclusively to LocalAI (zero Gemini tokens). Configure and test it inside **AI Management → AI Configuration** (Web Fetch Settings & Test Web Fetch).
+- See [docs/LOCALAI_DOCKER_SETUP.md](docs/LOCALAI_DOCKER_SETUP.md), [docs/WEB_FETCH.md](docs/WEB_FETCH.md), and [docs/LOCALAI_TROUBLESHOOTING.md](docs/LOCALAI_TROUBLESHOOTING.md) for full details.
 
 ---
 

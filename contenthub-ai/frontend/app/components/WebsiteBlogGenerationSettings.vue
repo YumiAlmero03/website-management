@@ -41,7 +41,6 @@ const editDescription = ref('')
 const deleteTarget = ref<BlogCategory | null>(null)
 const deleting = ref(false)
 
-const weekdays = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']
 const frequencies = [
   { label: 'Daily', value: 'daily' },
   { label: 'Weekly', value: 'weekly' },
@@ -334,19 +333,10 @@ watch(() => props.websiteId, () => {
         <UFormField label="Preferred publication time (Asia/Manila)">
           <UInput v-model="form.publication_time" type="time" required class="w-full" />
         </UFormField>
-        <UFormField label="Automatic weekly generation">
-          <USwitch v-model="form.automatic_generation_enabled" />
-        </UFormField>
-        <UFormField label="Weekly generation day">
-          <USelect
-            v-model="form.generation_day"
-            :items="weekdays.map((label, value) => ({ label, value }))"
-            class="w-full"
-          />
-        </UFormField>
-        <UFormField label="Weekly generation time (Asia/Manila)">
-          <UInput v-model="form.generation_time" type="time" required class="w-full" />
-        </UFormField>
+        <p class="text-sm text-muted sm:col-span-3">
+          Manage generation and publishing schedules in
+          <NuxtLink to="/automation" class="text-primary underline">Automation</NuxtLink>.
+        </p>
         <UFormField label="Publishing integration" class="sm:col-span-2">
           <USelect v-model="profileId" :items="profileOptions" class="w-full" />
         </UFormField>

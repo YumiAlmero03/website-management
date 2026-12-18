@@ -23,7 +23,12 @@ from app.repositories.blog_link_repo import BlogLinkRecord, BlogLinkRepository
 from app.services.ai.cache import AiResponseCacheService, compute_cache_key, compute_sha256_json
 from app.services.ai.context_builder import sanitize_untrusted_text
 from app.services.ai.exceptions import AiError
-from app.services.ai.localai import LocalAiProvider
+from app.services.ai.localai import LocalAiProvider, normalize_localai_base_url
+from app.services.ai.prompt_log import (
+    classify_ai_log_status,
+    record_ai_prompt_log,
+    start_ai_prompt_log,
+)
 from app.services.scanner.url_normalizer import is_same_site, normalize_url
 
 PAGE_TYPES = frozenset({"page", "game_page"})
@@ -444,7 +449,13 @@ class BlogLinkService:
             key=lambda item: (not item.is_default, item.last_test_status != "connected", item.id),
         )
         configs = []
+        seen: set[tuple[str, str]] = set()
         for provider in providers:
+            base_url = provider.base_url or self.settings.localai_base_url
+            key = (normalize_localai_base_url(base_url), provider.selected_model)
+            if key in seen:
+                continue
+            seen.add(key)
             api_key = ""
             if provider.encrypted_api_key and self.settings.app_encryption_key:
                 api_key = decrypt_secret(
@@ -453,21 +464,21 @@ class BlogLinkService:
             configs.append(
                 _LocalAIConfig(
                     provider.id,
-                    provider.base_url or self.settings.localai_base_url,
+                    base_url,
                     api_key,
                     provider.selected_model,
-                    max(8, min(provider.request_timeout_seconds, 90)),
+                    provider.request_timeout_seconds,
                     provider.response_caching_enabled,
                 )
             )
         if (
             self.settings.localai_enabled
             and self.settings.localai_model
-            and not any(
-                (item.base_url.rstrip("/"), item.model_name)
-                == (self.settings.localai_base_url.rstrip("/"), self.settings.localai_model)
-                for item in configs
+            and (
+                normalize_localai_base_url(self.settings.localai_base_url),
+                self.settings.localai_model,
             )
+            not in seen
         ):
             configs.append(
                 _LocalAIConfig(
@@ -475,7 +486,7 @@ class BlogLinkService:
                     self.settings.localai_base_url,
                     self.settings.localai_api_key,
                     self.settings.localai_model,
-                    max(8, min(self.settings.localai_timeout_seconds, 90)),
+                    self.settings.localai_timeout_seconds,
                     True,
                 )
             )
@@ -516,10 +527,47 @@ class BlogLinkService:
                 try:
                     cached = self._cached_selection(cache, config, cache_key, website.id)
                     if cached is not None:
-                        return self._selected_links(cached, by_id)
+                        approved_cached = self._selected_links(cached, by_id)
+                        record_ai_prompt_log(
+                            ai_repo=self.ai_repo,
+                            encryption_key=self.settings.app_encryption_key,
+                            task_type=_TASK_TYPE,
+                            model_name=config.model_name,
+                            status="succeeded",
+                            ai_provider_id=config.provider_id,
+                            website_id=website.id,
+                            cache_hit=True,
+                            cache_key_hash=cache_key,
+                            system_instruction=_LINK_INSTRUCTIONS,
+                            user_prompt=serialized,
+                            response_text=cached.model_dump_json(),
+                        )
+                        return approved_cached
                 except (ValidationError, ValueError):
                     pass
+            started = monotonic()
+            result = None
+            log_session = start_ai_prompt_log(
+                ai_repo=self.ai_repo,
+                encryption_key=self.settings.app_encryption_key,
+                task_type=_TASK_TYPE,
+                model_name=config.model_name,
+                ai_provider_id=config.provider_id,
+                website_id=website.id,
+                cache_key_hash=cache_key,
+                system_instruction=_LINK_INSTRUCTIONS,
+                user_prompt=serialized,
+                api_key=config.api_key,
+                initial_message=(
+                    f"Started internal link relevance check using {config.model_name}."
+                ),
+            )
             try:
+                log_session.step(
+                    "request_sent",
+                    f"Sending internal link check to LocalAI (timeout {config.timeout_seconds}s).",
+                    detail=f"Endpoint: {config.base_url}",
+                )
                 result = self.localai.evaluate_blog_context(
                     base_url=config.base_url,
                     api_key=config.api_key,
@@ -530,8 +578,30 @@ class BlogLinkService:
                 )
                 parsed = _Selections.model_validate_json(result.raw_text)
                 approved = self._selected_links(parsed, by_id)
-            except (AiError, ValidationError, ValueError):
+            except (AiError, ValidationError, ValueError) as exc:
+                log_session.finish(
+                    status=classify_ai_log_status(exc),
+                    model_name=(result.model_name if result is not None else config.model_name),
+                    response_text=(result.raw_text if result is not None else None),
+                    provider_result=result,
+                    latency_ms=(
+                        result.latency_ms
+                        if result is not None
+                        else int((monotonic() - started) * 1000)
+                    ),
+                    exception=exc,
+                )
                 continue
+            log_session.finish(
+                status="succeeded",
+                model_name=result.model_name or config.model_name,
+                response_text=result.raw_text,
+                provider_result=result,
+                latency_ms=result.latency_ms,
+                measured_input_tokens=result.measured_input_tokens,
+                measured_output_tokens=result.measured_output_tokens,
+                total_measured_tokens=result.total_measured_tokens,
+            )
             if config.caching_enabled:
                 if config.provider_id is not None:
                     try:

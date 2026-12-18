@@ -15,6 +15,7 @@ from app.core.dependencies import (
     require_admin,
     require_csrf,
 )
+from app.schemas.automation import JobResponse
 from app.schemas.common import MessageResponse
 from app.schemas.website import (
     GeneratedPlannedKeywordDetail,
@@ -39,6 +40,7 @@ from app.schemas.website import (
     WebsiteUrlRuleUpdateRequest,
 )
 from app.services.auth_service import AuthenticatedSession
+from app.services.automation import AutomationService
 from app.services.editorial.blog_keyword_research import BlogKeywordResearchService
 from app.services.scan_executor import ScanExecutorService
 from app.services.website_service import WebsiteService
@@ -126,7 +128,7 @@ def add_website_planned_keywords(
 
 @router.post(
     "/{website_id}/planned-keywords/generate",
-    response_model=PlannedKeywordsGenerateResponse,
+    response_model=PlannedKeywordsGenerateResponse | JobResponse,
 )
 def generate_website_planned_keywords(
     website_id: int,
@@ -135,8 +137,18 @@ def generate_website_planned_keywords(
     db: Annotated[Session, Depends(get_db_session)],
     settings: Annotated[Settings, Depends(get_app_settings)],
     payload: PlannedKeywordsGenerateRequest | None = None,
-) -> PlannedKeywordsGenerateResponse:
+    background: bool = False,
+) -> PlannedKeywordsGenerateResponse | JobResponse:
     count = payload.count if payload is not None else 10
+    if background and settings.automation_managed_schedules:
+        job = AutomationService(settings, db).run_now(
+            website_id,
+            "planned_keywords_generate",
+            dry_run=False,
+            actor=f"admin:{admin.user.id}",
+            parameters={"count": count, "user_id": admin.user.id},
+        )
+        return JobResponse.model_validate(job)
     result = BlogKeywordResearchService(db, settings).generate_planned_keywords(
         website_id,
         count=count,

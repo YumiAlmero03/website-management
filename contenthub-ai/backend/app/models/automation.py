@@ -33,18 +33,21 @@ class AutomationControl(TimestampMixin, Base):
 class AutomationRule(TimestampMixin, Base):
     __tablename__ = "automation_rules"
     __table_args__ = (
+        UniqueConstraint("global_kind", name="uq_automation_global_kind"),
         UniqueConstraint("website_id", "kind", name="uq_automation_rule_website_kind"),
         Index("ix_automation_rules_due", "enabled", "next_run_at", "id"),
         MYSQL_TABLE_ARGS,
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
-    website_id: Mapped[int] = mapped_column(
+    website_id: Mapped[int | None] = mapped_column(
         BigInteger,
         ForeignKey("websites.id", name="fk_automation_rule_website", ondelete="RESTRICT"),
-        nullable=False,
+        nullable=True,
     )
     kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    global_kind: Mapped[str | None] = mapped_column(String(32))
+    review_reason: Mapped[str | None] = mapped_column(Text)
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     frequency: Mapped[str] = mapped_column(String(24), nullable=False, default="daily")
     timezone: Mapped[str] = mapped_column(String(64), nullable=False, default="Asia/Manila")
@@ -76,10 +79,10 @@ class AutomationJob(TimestampMixin, Base):
         ForeignKey("automation_rules.id", name="fk_automation_job_rule", ondelete="RESTRICT"),
         nullable=False,
     )
-    website_id: Mapped[int] = mapped_column(
+    website_id: Mapped[int | None] = mapped_column(
         BigInteger,
         ForeignKey("websites.id", name="fk_automation_job_website", ondelete="RESTRICT"),
-        nullable=False,
+        nullable=True,
     )
     kind: Mapped[str] = mapped_column(String(32), nullable=False)
     status: Mapped[str] = mapped_column(String(24), nullable=False)
@@ -98,6 +101,7 @@ class AutomationJob(TimestampMixin, Base):
     lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime)
     dry_run: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     trigger: Mapped[str] = mapped_column(String(16), nullable=False)
+    prerequisite_ids: Mapped[list[int] | None] = mapped_column(JSON)
     parameters: Mapped[dict[str, Any] | None] = mapped_column(JSON)
     result: Mapped[dict[str, Any] | None] = mapped_column(JSON)
     error: Mapped[str | None] = mapped_column(String(1024))

@@ -75,7 +75,12 @@ from app.services.ai.exceptions import (
 )
 from app.services.ai.localai import LocalAiProvider
 from app.services.ai.prompt_builder import render_sandboxed_prompt
-from app.services.ai.prompt_log import encrypt_prompt_exchange, redact_ai_log_text
+from app.services.ai.prompt_log import (
+    AiPromptLogSession,
+    encrypt_prompt_exchange,
+    redact_ai_log_text,
+    start_ai_prompt_log,
+)
 from app.services.ai.provider import AiProviderClientProtocol, ProviderGenerationResult
 from app.services.ai.quota_manager import QuotaManager
 from app.services.ai.response_validator import (
@@ -466,7 +471,7 @@ class AiGenerationService:
             base_url = (
                 getattr(provider, "base_url", None)
                 or getattr(self.settings, "localai_base_url", None)
-                or "http://127.0.0.1:8081"
+                or "http://localai:8080/v1"
             )
             return LocalAiProvider().generate_article(
                 base_url=base_url,
@@ -1945,6 +1950,7 @@ class AiGenerationService:
         result: ProviderGenerationResult | None = None
         exchange_prompt = (system_prompt, user_prompt)
         used_fallback = False
+        article_log_session: AiPromptLogSession | None = None
         try:
             current_job = self.ai_repo.get_job_by_id(claimed.id)
             if current_job is None:
@@ -1985,7 +1991,32 @@ class AiGenerationService:
                         "result_summary_json": progress,
                     },
                 )
+                provider_kind = getattr(provider, "provider_type", "gemini")
+                article_log_session = start_ai_prompt_log(
+                    ai_repo=self.ai_repo,
+                    encryption_key=self.settings.app_encryption_key,
+                    task_type="article_generation",
+                    model_name=provider.selected_model,
+                    job_id=claimed.id,
+                    ai_provider_id=provider.id,
+                    website_id=site.id,
+                    cache_key_hash=cache_key,
+                    system_instruction=system_prompt,
+                    user_prompt=user_prompt,
+                    estimated_input_tokens=estimated_tokens,
+                    api_key=api_key,
+                    initial_message=(
+                        f"Started article {'correction' if fixing else 'generation'} "
+                        f"for '{article.title[:80]}' using {provider.selected_model}."
+                    ),
+                    initial_detail=f"Estimated input: {estimated_tokens:,} tokens",
+                )
                 try:
+                    article_log_session.step(
+                        "request_sent",
+                        f"Sending request to {provider_kind.upper()} "
+                        f"(timeout {provider.request_timeout_seconds}s).",
+                    )
                     result = self._call_article_provider(
                         provider,
                         api_key,
@@ -2017,6 +2048,13 @@ class AiGenerationService:
                     provider = fallback
                     api_key = fallback_key
                     used_fallback = True
+                    article_log_session.step(
+                        "fallback",
+                        f"Primary provider failed ({primary_exc}); falling back to LocalAI "
+                        f"({provider.selected_model}).",
+                        level="warning",
+                        model_name=provider.selected_model,
+                    )
                     result = self._call_article_provider(
                         provider,
                         api_key,
@@ -2024,6 +2062,13 @@ class AiGenerationService:
                         user_prompt=user_prompt,
                         estimated_tokens=estimated_tokens,
                     )
+                article_log_session.step(
+                    "response_received",
+                    (
+                        f"Received response ({len(result.raw_text):,} chars). "
+                        "Parsing and validating..."
+                    ),
+                )
                 generated_parsed = parse_structured_response(
                     result.raw_text, GeneratedArticleOutput
                 )
@@ -2174,32 +2219,49 @@ class AiGenerationService:
                     }
                 },
             )
-            self.ai_repo.create_log(
-                {
-                    "job_id": claimed.id,
-                    "ai_provider_id": provider.id,
-                    "website_id": site.id,
-                    "website_content_id": None,
-                    "task_type": "article_generation",
-                    "model_name": model_name,
-                    "context_mode": "optimized",
-                    "cache_hit": cached_entry is not None,
-                    "cache_key_hash": None if used_fallback else cache_key,
-                    "status": "invalid_response" if violations else "succeeded",
-                    "error_code": "ARTICLE_BANNED_WORDS" if violations else None,
-                    "error_message": review_messages[0][:500] if violations else None,
-                    **usage,
-                    "latency_ms": latency_ms,
-                    "encrypted_prompt_exchange": encrypt_prompt_exchange(
-                        self.settings.app_encryption_key,
-                        system_instruction=system_prompt,
-                        user_prompt=user_prompt,
-                        response=result.raw_text if result else generated.model_dump_json(),
-                        api_key=api_key,
+            if article_log_session is not None:
+                article_log_session.finish(
+                    status="invalid_response" if violations else "succeeded",
+                    model_name=model_name,
+                    response_text=result.raw_text if result else generated.model_dump_json(),
+                    provider_result=result,
+                    latency_ms=latency_ms,
+                    error_code="ARTICLE_BANNED_WORDS" if violations else None,
+                    error_message=review_messages[0][:500] if violations else None,
+                    cache_hit=cached_entry is not None,
+                    final_detail=(
+                        f"{word_count} words (LocalAI fallback)"
+                        if used_fallback
+                        else f"{word_count} words"
                     ),
-                },
-                commit=False,
-            )
+                )
+            else:
+                self.ai_repo.create_log(
+                    {
+                        "job_id": claimed.id,
+                        "ai_provider_id": provider.id,
+                        "website_id": site.id,
+                        "website_content_id": None,
+                        "task_type": "article_generation",
+                        "model_name": model_name,
+                        "context_mode": "optimized",
+                        "cache_hit": cached_entry is not None,
+                        "cache_key_hash": None if used_fallback else cache_key,
+                        "status": "invalid_response" if violations else "succeeded",
+                        "error_code": "ARTICLE_BANNED_WORDS" if violations else None,
+                        "error_message": review_messages[0][:500] if violations else None,
+                        **usage,
+                        "latency_ms": latency_ms,
+                        "encrypted_prompt_exchange": encrypt_prompt_exchange(
+                            self.settings.app_encryption_key,
+                            system_instruction=system_prompt,
+                            user_prompt=user_prompt,
+                            response=result.raw_text if result else generated.model_dump_json(),
+                            api_key=api_key,
+                        ),
+                    },
+                    commit=False,
+                )
             finished = self.ai_repo.update_job(
                 claimed.id,
                 {
@@ -2255,30 +2317,39 @@ class AiGenerationService:
                 )
             return self._to_job_response(finished)
         except AiQuotaExhaustedError as exc:
-            self.ai_repo.create_log(
-                {
-                    "job_id": claimed.id,
-                    "ai_provider_id": provider.id,
-                    "website_id": site.id,
-                    "website_content_id": None,
-                    "task_type": "article_generation",
-                    "model_name": provider.selected_model,
-                    "context_mode": "optimized",
-                    "cache_hit": False,
-                    "cache_key_hash": cache_key,
-                    "status": "quota_blocked",
-                    "estimated_input_tokens": estimated_tokens,
-                    "token_usage_status": "unknown",
-                    "error_code": exc.code,
-                    "error_message": str(exc)[:500],
-                    "encrypted_prompt_exchange": encrypt_prompt_exchange(
-                        self.settings.app_encryption_key,
-                        system_instruction=system_prompt,
-                        user_prompt=user_prompt,
-                        api_key=api_key,
-                    ),
-                }
-            )
+            if article_log_session is not None:
+                article_log_session.finish(
+                    status="quota_blocked",
+                    model_name=provider.selected_model,
+                    error_code=exc.code,
+                    error_message=str(exc),
+                    exception=exc,
+                )
+            else:
+                self.ai_repo.create_log(
+                    {
+                        "job_id": claimed.id,
+                        "ai_provider_id": provider.id,
+                        "website_id": site.id,
+                        "website_content_id": None,
+                        "task_type": "article_generation",
+                        "model_name": provider.selected_model,
+                        "context_mode": "optimized",
+                        "cache_hit": False,
+                        "cache_key_hash": cache_key,
+                        "status": "quota_blocked",
+                        "estimated_input_tokens": estimated_tokens,
+                        "token_usage_status": "unknown",
+                        "error_code": exc.code,
+                        "error_message": str(exc)[:500],
+                        "encrypted_prompt_exchange": encrypt_prompt_exchange(
+                            self.settings.app_encryption_key,
+                            system_instruction=system_prompt,
+                            user_prompt=user_prompt,
+                            api_key=api_key,
+                        ),
+                    }
+                )
             deferred = self.ai_repo.update_job(
                 claimed.id,
                 {
@@ -2295,29 +2366,38 @@ class AiGenerationService:
             assert deferred is not None
             return self._to_job_response(deferred)
         except AiTransientError as exc:
-            self.ai_repo.create_log(
-                {
-                    "job_id": claimed.id,
-                    "ai_provider_id": provider.id,
-                    "website_id": site.id,
-                    "website_content_id": None,
-                    "task_type": "article_generation",
-                    "model_name": provider.selected_model,
-                    "context_mode": "optimized",
-                    "cache_hit": False,
-                    "status": "rate_limited" if exc.code == "GEMINI_RATE_LIMITED" else "failed",
-                    "estimated_input_tokens": estimated_tokens,
-                    "token_usage_status": "unknown",
-                    "error_code": exc.code,
-                    "error_message": redact_ai_log_text(str(exc), api_key)[:500],
-                    "encrypted_prompt_exchange": encrypt_prompt_exchange(
-                        self.settings.app_encryption_key,
-                        system_instruction=exchange_prompt[0],
-                        user_prompt=exchange_prompt[1],
-                        api_key=api_key,
-                    ),
-                }
-            )
+            if article_log_session is not None:
+                article_log_session.finish(
+                    status="rate_limited" if exc.code == "GEMINI_RATE_LIMITED" else "failed",
+                    model_name=provider.selected_model,
+                    error_code=exc.code,
+                    error_message=str(exc),
+                    exception=exc,
+                )
+            else:
+                self.ai_repo.create_log(
+                    {
+                        "job_id": claimed.id,
+                        "ai_provider_id": provider.id,
+                        "website_id": site.id,
+                        "website_content_id": None,
+                        "task_type": "article_generation",
+                        "model_name": provider.selected_model,
+                        "context_mode": "optimized",
+                        "cache_hit": False,
+                        "status": "rate_limited" if exc.code == "GEMINI_RATE_LIMITED" else "failed",
+                        "estimated_input_tokens": estimated_tokens,
+                        "token_usage_status": "unknown",
+                        "error_code": exc.code,
+                        "error_message": redact_ai_log_text(str(exc), api_key)[:500],
+                        "encrypted_prompt_exchange": encrypt_prompt_exchange(
+                            self.settings.app_encryption_key,
+                            system_instruction=exchange_prompt[0],
+                            user_prompt=exchange_prompt[1],
+                            api_key=api_key,
+                        ),
+                    }
+                )
             if not fixing and claimed.attempt_count < claimed.max_attempts:
                 backoff_seconds = min(600, 30 * (2 ** max(0, claimed.attempt_count - 1)))
                 updated = self.ai_repo.update_job(
@@ -2345,36 +2425,51 @@ class AiGenerationService:
         except (AiPermanentError, AiError, ValidationAppError) as exc:
             code = getattr(exc, "code", "ARTICLE_GENERATION_FAILED")
             message = str(exc)
-            self.ai_repo.create_log(
-                {
-                    "job_id": claimed.id,
-                    "ai_provider_id": provider.id,
-                    "website_id": site.id,
-                    "website_content_id": None,
-                    "task_type": "article_generation",
-                    "model_name": result.model_name if result else provider.selected_model,
-                    "context_mode": "optimized",
-                    "cache_hit": False,
-                    "status": (
+            if article_log_session is not None:
+                article_log_session.finish(
+                    status=(
                         "invalid_response"
                         if code == "AI_RESPONSE_VALIDATION_ERROR"
                         else "failed"
                     ),
-                    **resolve_usage_fields(
-                        estimated_input_tokens=estimated_tokens, provider_result=result
-                    ),
-                    "latency_ms": result.latency_ms if result else None,
-                    "error_code": code,
-                    "error_message": redact_ai_log_text(message, api_key)[:500],
-                    "encrypted_prompt_exchange": encrypt_prompt_exchange(
-                        self.settings.app_encryption_key,
-                        system_instruction=system_prompt,
-                        user_prompt=user_prompt,
-                        response=result.raw_text if result else None,
-                        api_key=api_key,
-                    ),
-                }
-            )
+                    model_name=result.model_name if result else provider.selected_model,
+                    response_text=result.raw_text if result else None,
+                    provider_result=result,
+                    error_code=code,
+                    error_message=message,
+                    exception=exc,
+                )
+            else:
+                self.ai_repo.create_log(
+                    {
+                        "job_id": claimed.id,
+                        "ai_provider_id": provider.id,
+                        "website_id": site.id,
+                        "website_content_id": None,
+                        "task_type": "article_generation",
+                        "model_name": result.model_name if result else provider.selected_model,
+                        "context_mode": "optimized",
+                        "cache_hit": False,
+                        "status": (
+                            "invalid_response"
+                            if code == "AI_RESPONSE_VALIDATION_ERROR"
+                            else "failed"
+                        ),
+                        **resolve_usage_fields(
+                            estimated_input_tokens=estimated_tokens, provider_result=result
+                        ),
+                        "latency_ms": result.latency_ms if result else None,
+                        "error_code": code,
+                        "error_message": redact_ai_log_text(message, api_key)[:500],
+                        "encrypted_prompt_exchange": encrypt_prompt_exchange(
+                            self.settings.app_encryption_key,
+                            system_instruction=system_prompt,
+                            user_prompt=user_prompt,
+                            response=result.raw_text if result else None,
+                            api_key=api_key,
+                        ),
+                    }
+                )
             failed = self.ai_repo.update_job(
                 claimed.id,
                 {
@@ -2686,6 +2781,7 @@ class AiGenerationService:
 
         exchange_prompt: tuple[str, str] | None = None
         exchange_result: ProviderGenerationResult | None = None
+        social_log_session: AiPromptLogSession | None = None
         exchange_estimate: int | None = None
         exchange_template_id: int | None = None
         try:
@@ -2935,6 +3031,34 @@ class AiGenerationService:
                     exchange_prompt = (system_prompt, user_prompt)
                     exchange_estimate = est_tokens
                     exchange_template_id = batch_prompt.id if batch_prompt else None
+                    social_log_session = start_ai_prompt_log(
+                        ai_repo=self.ai_repo,
+                        encryption_key=self.settings.app_encryption_key,
+                        task_type="social_generation",
+                        model_name=provider.selected_model,
+                        job_id=claimed.id,
+                        ai_provider_id=provider.id,
+                        prompt_template_id=exchange_template_id,
+                        website_id=site.id,
+                        website_content_id=content.id,
+                        context_mode=pkg.context_mode,
+                        cache_key_hash=cache_key,
+                        system_instruction=system_prompt,
+                        user_prompt=user_prompt,
+                        estimated_input_tokens=est_tokens,
+                        truncated_input=pkg.truncated,
+                        truncation_note=pkg.truncation_note,
+                        api_key=api_key,
+                        initial_message=(
+                            f"Started social draft generation ({len(pending_batch)} profile(s)) "
+                            f"using {provider.selected_model}."
+                        ),
+                    )
+                    social_log_session.step(
+                        "request_sent",
+                        f"Sending social draft prompt to Gemini "
+                        f"(timeout {provider.request_timeout_seconds}s).",
+                    )
                     gen_res = self.provider_client.generate_structured(
                         api_key=api_key,
                         model_name=provider.selected_model,
@@ -2947,41 +3071,24 @@ class AiGenerationService:
                     )
                     exchange_result = gen_res
                     api_calls += 1
+                    social_log_session.step(
+                        "response_received",
+                        f"Received response ({len(gen_res.raw_text):,} chars). Validating JSON...",
+                    )
                     parsed_raw = parse_structured_response(
                         gen_res.raw_text, MultiProfileSocialBatchOutput
                     )
                     assert isinstance(parsed_raw, MultiProfileSocialBatchOutput)
                     parsed_batch = parsed_raw
 
-                    usage_fields = resolve_usage_fields(
-                        estimated_input_tokens=est_tokens, provider_result=gen_res
+                    social_log_session.finish(
+                        status="succeeded",
+                        model_name=gen_res.model_name,
+                        response_text=gen_res.raw_text,
+                        provider_result=gen_res,
+                        latency_ms=gen_res.latency_ms,
                     )
-                    self.ai_repo.create_log(
-                        {
-                            "job_id": claimed.id,
-                            "ai_provider_id": provider.id,
-                            "prompt_template_id": batch_prompt.id if batch_prompt else None,
-                            "website_id": site.id,
-                            "website_content_id": content.id,
-                            "task_type": "social_generation",
-                            "model_name": gen_res.model_name,
-                            "context_mode": pkg.context_mode,
-                            "cache_hit": False,
-                            "cache_key_hash": cache_key,
-                            "status": "succeeded",
-                            **usage_fields,
-                            "latency_ms": gen_res.latency_ms,
-                            "truncated_input": pkg.truncated,
-                            "truncation_note": pkg.truncation_note,
-                            "encrypted_prompt_exchange": encrypt_prompt_exchange(
-                                self.settings.app_encryption_key,
-                                system_instruction=system_prompt,
-                                user_prompt=user_prompt,
-                                response=gen_res.raw_text,
-                                api_key=api_key,
-                            ),
-                        }
-                    )
+                    social_log_session = None
 
                     gen_res_raw = gen_res
                     exchange_prompt = None
@@ -3089,32 +3196,44 @@ class AiGenerationService:
             return self._to_job_response(deferred)
 
         except AiTransientError as exc:
-            self.ai_repo.create_log(
-                {
-                    "job_id": claimed.id,
-                    "ai_provider_id": provider.id,
-                    "prompt_template_id": exchange_template_id,
-                    "website_id": site.id,
-                    "website_content_id": content.id,
-                    "task_type": "social_generation",
-                    "model_name": provider.selected_model,
-                    "context_mode": pkg.context_mode,
-                    "cache_hit": False,
-                    "status": "rate_limited"
-                    if exc.code == "GEMINI_RATE_LIMITED"
-                    else ("timeout" if exc.code == "GEMINI_TIMEOUT" else "failed"),
-                    "token_usage_status": "unknown",
-                    "estimated_input_tokens": exchange_estimate,
-                    "error_code": exc.code,
-                    "error_message": redact_ai_log_text(str(exc), api_key)[:500],
-                    "encrypted_prompt_exchange": encrypt_prompt_exchange(
-                        self.settings.app_encryption_key,
-                        system_instruction=exchange_prompt[0],
-                        user_prompt=exchange_prompt[1],
-                        api_key=api_key,
-                    ) if exchange_prompt else None,
-                }
+            err_status = (
+                "rate_limited"
+                if exc.code == "GEMINI_RATE_LIMITED"
+                else ("timeout" if exc.code == "GEMINI_TIMEOUT" else "failed")
             )
+            if social_log_session is not None:
+                social_log_session.finish(
+                    status=err_status,
+                    model_name=provider.selected_model,
+                    error_code=exc.code,
+                    error_message=str(exc),
+                    exception=exc,
+                )
+            else:
+                self.ai_repo.create_log(
+                    {
+                        "job_id": claimed.id,
+                        "ai_provider_id": provider.id,
+                        "prompt_template_id": exchange_template_id,
+                        "website_id": site.id,
+                        "website_content_id": content.id,
+                        "task_type": "social_generation",
+                        "model_name": provider.selected_model,
+                        "context_mode": pkg.context_mode,
+                        "cache_hit": False,
+                        "status": err_status,
+                        "token_usage_status": "unknown",
+                        "estimated_input_tokens": exchange_estimate,
+                        "error_code": exc.code,
+                        "error_message": redact_ai_log_text(str(exc), api_key)[:500],
+                        "encrypted_prompt_exchange": encrypt_prompt_exchange(
+                            self.settings.app_encryption_key,
+                            system_instruction=exchange_prompt[0],
+                            user_prompt=exchange_prompt[1],
+                            api_key=api_key,
+                        ) if exchange_prompt else None,
+                    }
+                )
             if claimed.attempt_count < claimed.max_attempts:
                 backoff_secs = min(600, 30 * (2 ** max(0, claimed.attempt_count - 1)))
                 deferred = self.ai_repo.update_job(
@@ -3142,39 +3261,56 @@ class AiGenerationService:
             return self._to_job_response(failed)
 
         except (AiPermanentError, AiError) as exc:
-            self.ai_repo.create_log(
-                {
-                    "job_id": claimed.id,
-                    "ai_provider_id": provider.id,
-                    "prompt_template_id": exchange_template_id,
-                    "website_id": site.id,
-                    "website_content_id": content.id,
-                    "task_type": "social_generation",
-                    "model_name": (
+            err_status = (
+                "invalid_response"
+                if exc.code == "AI_RESPONSE_VALIDATION_ERROR"
+                else "failed"
+            )
+            if social_log_session is not None:
+                social_log_session.finish(
+                    status=err_status,
+                    model_name=(
                         exchange_result.model_name if exchange_result else provider.selected_model
                     ),
-                    "context_mode": pkg.context_mode,
-                    "cache_hit": False,
-                    "status": (
-                        "invalid_response"
-                        if exc.code == "AI_RESPONSE_VALIDATION_ERROR"
-                        else "failed"
-                    ),
-                    **resolve_usage_fields(
-                        estimated_input_tokens=exchange_estimate, provider_result=exchange_result
-                    ),
-                    "latency_ms": exchange_result.latency_ms if exchange_result else None,
-                    "error_code": exc.code,
-                    "error_message": redact_ai_log_text(str(exc), api_key)[:500],
-                    "encrypted_prompt_exchange": encrypt_prompt_exchange(
-                        self.settings.app_encryption_key,
-                        system_instruction=exchange_prompt[0],
-                        user_prompt=exchange_prompt[1],
-                        response=exchange_result.raw_text if exchange_result else None,
-                        api_key=api_key,
-                    ) if exchange_prompt else None,
-                }
-            )
+                    response_text=exchange_result.raw_text if exchange_result else None,
+                    provider_result=exchange_result,
+                    error_code=exc.code,
+                    error_message=str(exc),
+                    exception=exc,
+                )
+            else:
+                self.ai_repo.create_log(
+                    {
+                        "job_id": claimed.id,
+                        "ai_provider_id": provider.id,
+                        "prompt_template_id": exchange_template_id,
+                        "website_id": site.id,
+                        "website_content_id": content.id,
+                        "task_type": "social_generation",
+                        "model_name": (
+                            exchange_result.model_name
+                            if exchange_result
+                            else provider.selected_model
+                        ),
+                        "context_mode": pkg.context_mode,
+                        "cache_hit": False,
+                        "status": err_status,
+                        **resolve_usage_fields(
+                            estimated_input_tokens=exchange_estimate,
+                            provider_result=exchange_result,
+                        ),
+                        "latency_ms": exchange_result.latency_ms if exchange_result else None,
+                        "error_code": exc.code,
+                        "error_message": redact_ai_log_text(str(exc), api_key)[:500],
+                        "encrypted_prompt_exchange": encrypt_prompt_exchange(
+                            self.settings.app_encryption_key,
+                            system_instruction=exchange_prompt[0],
+                            user_prompt=exchange_prompt[1],
+                            response=exchange_result.raw_text if exchange_result else None,
+                            api_key=api_key,
+                        ) if exchange_prompt else None,
+                    }
+                )
             failed = self.ai_repo.update_job(
                 claimed.id,
                 {

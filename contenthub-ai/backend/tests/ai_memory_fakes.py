@@ -605,10 +605,22 @@ class InMemoryAiRepository:
     def count_jobs_by_status(self, status: str) -> int:
         return sum(1 for r in self._jobs.values() if r.status == status)
 
-    def create_log(self, data: dict[str, Any]) -> AiGenerationLog:
+    def create_log(self, data: dict[str, Any], *, commit: bool = True) -> AiGenerationLog:
+        del commit
         self._log_seq += 1
         row = AiGenerationLog(id=self._log_seq, **data, created_at=utc_now_naive())
         self._logs.append(row)
+        return row
+
+    def update_log(
+        self, log_id: int, data: dict[str, Any], *, commit: bool = True
+    ) -> AiGenerationLog | None:
+        del commit
+        row = self.get_log_by_id(log_id)
+        if row is None:
+            return None
+        for key, value in data.items():
+            setattr(row, key, value)
         return row
 
     def get_log_by_id(self, log_id: int) -> AiGenerationLog | None:

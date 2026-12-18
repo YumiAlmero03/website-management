@@ -3,8 +3,8 @@
 Use the app's private Supervisor daemon, its existing MySQL database, and the
 same app account and persistent storage as the API. Confirm the [database
 backup and restore procedure](DEPLOYMENT.md) before upgrading an existing
-installation. The Phase 6 migration upgrades `20261128_0012` to
-`20261202_0013`.
+installation. The global scheduling migration upgrades `20261216_0036` to
+`20261216_0037`.
 
 The commands below use the documented deployment path
 `/www/wwwroot/webtracker.com/contenthub-ai`, persistent storage
@@ -53,7 +53,8 @@ existing app paths if they differ.
    ```
 
 4. Disable legacy ContentHub cron tasks using `run-due-scans`,
-   `run-due-publishes`, and `run-daily-indexing`. Managed mode skips those
+   `run-due-publishes`, `run-due-article-publishes`, `run-google-submissions`
+   and `run-daily-indexing`. Managed mode skips those
    commands and the API's built-in daily indexing trigger. The manual **Run
    Indexing** action remains available.
 
@@ -67,22 +68,14 @@ existing app paths if they differ.
    runuser -u www -- .venv/bin/python -m app.cli run-pending-ai-jobs --limit 10
    ```
 
-5. Optionally add a private daily aaPanel task for application history cleanup
-   after choosing `AUTOMATION_HISTORY_RETENTION_DAYS`.
+5. Set `AUTOMATION_HISTORY_RETENTION_DAYS` and enable **System maintenance**
+   in Automation to schedule cleanup. A separate prune cron entry is unnecessary.
 
-   ```bash
-   cd /www/wwwroot/webtracker.com/contenthub-ai/backend
-   runuser -u www -- .venv/bin/python -m workers.automation prune
-   ```
-
-6. Open **Automation** and confirm new rules are disabled. Use **Dry Run** on
-   one active test site and inspect the completed job in **Job queue and
-   history**. Check the dispatcher under **Cron & Scheduler** and the worker
+6. Open **Automation** and review migrated rules and any schedule conflicts.
+   Use **Dry Run** to preview eligible targets and inspect **View Execution
+   History**. Check the dispatcher under **Cron & Scheduler** and the worker
    log at `logs/automation-worker.log` under persistent storage.
 
-For an incident, use **Emergency pause** in the app and inspect running jobs.
-The worker and scheduler heartbeats identify which process needs attention.
-For an app rollback, restore the previously verified app services using the
-existing deployment procedure. Reverting the additive migration removes
-automation rules and history, so do it only after a verified backup and a
-review of the stored jobs.
+For an incident, use **Pause Automation** and inspect running jobs and worker
+heartbeats. Follow the existing backup procedure before rolling back. The
+migration refuses to drop global job history. See [Automation Engine](AUTOMATION_ENGINE.md).

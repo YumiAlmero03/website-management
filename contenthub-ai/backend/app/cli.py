@@ -1133,7 +1133,9 @@ def main(argv: list[str] | None = None) -> int:
     legacy_tasks = {
         "run-due-scans": "scans",
         "run-due-publishes": "publishing",
+        "run-due-article-publishes": "publishing",
         "run-daily-indexing": "indexing",
+        "run-google-submissions": "google-submissions",
     }
     if args.command in legacy_tasks and get_settings().automation_managed_schedules:
 

@@ -366,6 +366,7 @@ class AiGenerationLogResponse(BaseModel):
     website_name: str | None = None
     website_content_id: int | None = None
     task_type: str
+    source_page: str | None = None
     model_name: str
     context_mode: str
     cache_hit: bool
@@ -390,11 +391,34 @@ class AiGenerationLogListResponse(BaseModel):
     meta: PaginationMeta
 
 
+class AiPromptLogEventResponse(BaseModel):
+    timestamp: str
+    elapsed_ms: int | None = None
+    stage: str
+    level: Literal["info", "success", "warning", "error"] = "info"
+    message: str
+    detail: str | None = None
+
+
 class AiPromptLogDetailResponse(BaseModel):
     capture_status: str = "not_captured"
+    status: str | None = None
+    is_processing: bool = False
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    elapsed_ms: int | None = None
+    latency_ms: int | None = None
+    estimated_input_tokens: int | None = None
+    measured_input_tokens: int | None = None
+    measured_output_tokens: int | None = None
+    total_measured_tokens: int | None = None
+    error_code: str | None = None
+    error_message: str | None = None
     system_instruction: str | None = None
     user_prompt: str | None = None
     response: str | None = None
+    error_detail: str | None = None
+    events: list[AiPromptLogEventResponse] = Field(default_factory=list)
     truncated: bool = False
 
 
@@ -469,3 +493,71 @@ class AiUsageSummaryResponse(BaseModel):
     usage_by_website: list[AiUsageBreakdownItem] = Field(default_factory=list)
     usage_by_model: list[AiUsageBreakdownItem] = Field(default_factory=list)
     usage_by_task_type: list[AiUsageBreakdownItem] = Field(default_factory=list)
+
+
+# ==============================================================================
+# LocalAI Health & Centralized Web Fetch Settings / Diagnostics
+# ==============================================================================
+class LocalAiHealthResponse(BaseModel):
+    enabled: bool = False
+    source: Literal["database", "environment", "unconfigured"] = "unconfigured"
+    reachable: bool = False
+    ready: bool = False
+    authenticated: bool = False
+    base_url: str | None = None
+    selected_model: str | None = None
+    request_timeout_seconds: int | None = None
+    latency_ms: int | None = None
+    models: list[str] = Field(default_factory=list)
+    error_code: str | None = None
+    error_detail: str | None = None
+
+
+class WebFetchSettingsResponse(BaseModel):
+    enabled: bool = True
+    playwright_fallback: bool = True
+    timeout_seconds: float = 20.0
+    cache_ttl_seconds: int = 900
+    max_content_size: int = 2_000_000
+    precedence_note: str = (
+        "Database settings saved in AI Management override .env WEB_FETCH_* defaults."
+    )
+
+
+class WebFetchSettingsUpdateRequest(BaseModel):
+    enabled: bool = True
+    playwright_fallback: bool = True
+    timeout_seconds: float = Field(default=20.0, ge=3.0, le=120.0)
+    cache_ttl_seconds: int = Field(default=900, ge=0, le=86400)
+    max_content_size: int = Field(default=2_000_000, ge=65536, le=10485760)
+
+
+class WebFetchTestRequest(BaseModel):
+    url: str = Field(min_length=4, max_length=2048)
+    instructions: str | None = Field(default=None, max_length=4000)
+    expect_json: bool = False
+    use_tool_calling: bool = False
+    bypass_cache: bool = True
+    force_playwright: bool = False
+
+
+class WebFetchTestResponse(BaseModel):
+    ok: bool = False
+    requested_url: str
+    http_status: int | None = None
+    final_url: str | None = None
+    fetch_method: str | None = None
+    cached: bool = False
+    ai_cached: bool = False
+    title: str | None = None
+    meta_description: str | None = None
+    extracted_content_preview: str | None = None
+    localai_response: str | None = None
+    json_output: Any | None = None
+    model_name: str | None = None
+    tool_calls_used: int = 0
+    fetch_duration_ms: int = 0
+    ai_duration_ms: int = 0
+    total_duration_ms: int = 0
+    error_code: str | None = None
+    error_detail: str | None = None

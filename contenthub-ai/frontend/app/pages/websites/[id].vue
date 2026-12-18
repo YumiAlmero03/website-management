@@ -37,6 +37,7 @@ import type {
   WebsiteDiscoverySource,
   WebsiteUrlRule,
 } from '~/types/api'
+import type { AutomationJob } from '~/types/automation'
 import {
   DISCOVERY_METHOD_OPTIONS,
   WEBSITE_TECHNOLOGY_OPTIONS,
@@ -68,6 +69,7 @@ const plannedKeywords = ref<string[]>([])
 const plannedKeywordsInput = ref('')
 const addingPlannedKeywords = ref(false)
 const generatingPlannedKeywords = ref(false)
+let keywordRequestVersion = 0
 const removingPlannedKeyword = ref<string | null>(null)
 const plannedKeywordsFeedback = ref<{
   type: 'warning' | 'error' | 'success'
@@ -637,16 +639,50 @@ async function addPlannedKeywords() {
 
 async function generatePlannedKeywords(count = 10) {
   if (generatingPlannedKeywords.value) return
+  const version = ++keywordRequestVersion
+  const id = websiteId.value
   plannedKeywordsFeedback.value = null
   generatingPlannedKeywords.value = true
   try {
-    const res = await request<PlannedKeywordsGenerateResponse>(
-      `/api/v1/websites/${websiteId.value}/planned-keywords/generate`,
+    const response = await request<PlannedKeywordsGenerateResponse | AutomationJob>(
+      `/api/v1/websites/${id}/planned-keywords/generate`,
       {
         method: 'POST',
+        query: { background: true },
         body: { count },
       },
     )
+    if (version !== keywordRequestVersion) return
+    let res
+    if ('id' in response) {
+      let job = response
+      while (['queued', 'running', 'pending', 'scheduled', 'deferred'].includes(job.status)) {
+        plannedKeywordsFeedback.value = {
+          type: 'warning',
+          message: `LocalAI job #${job.id} is ${job.status}. ${job.error || 'You can leave this page and follow it in Automation.'}`,
+        }
+        await new Promise(resolve => setTimeout(resolve, 5000))
+        if (version !== keywordRequestVersion) return
+        job = await request<AutomationJob>(`/api/v1/automation/jobs/${job.id}`)
+        if (version !== keywordRequestVersion) return
+      }
+      if (job.status !== 'completed' || !job.result) {
+        throw new Error(job.error || job.dependency_reason || `LocalAI job #${job.id} was ${job.status}.`)
+      }
+      const bank = await request<PlannedKeywordsResponse>(`/api/v1/websites/${id}/planned-keywords`)
+      if (version !== keywordRequestVersion) return
+      res = {
+        planned_keywords: bank.planned_keywords,
+        added: Array.isArray(job.result.added_keywords) ? job.result.added_keywords : [],
+        categories_used: Array.isArray(job.result.categories_used) ? job.result.categories_used : [],
+        rejected_count: Number(job.result.rejected_count || 0),
+        inventory_warning: String(job.result.inventory_warning || ''),
+        message: String(job.result.summary || ''),
+      }
+    }
+    else {
+      res = response
+    }
     plannedKeywords.value = res.planned_keywords
     if (website.value) {
       website.value.planned_keyword_bank = [...res.planned_keywords]
@@ -675,6 +711,7 @@ async function generatePlannedKeywords(count = 10) {
     })
   }
   catch (err) {
+    if (version !== keywordRequestVersion) return
     const msg = extractErrorMessage(err, 'Could not generate planned keywords with LocalAI.')
     plannedKeywordsFeedback.value = { type: 'error', message: msg }
     toast.add({
@@ -684,7 +721,7 @@ async function generatePlannedKeywords(count = 10) {
     })
   }
   finally {
-    generatingPlannedKeywords.value = false
+    if (version === keywordRequestVersion) generatingPlannedKeywords.value = false
   }
 }
 
@@ -1084,16 +1121,12 @@ async function saveWebsiteSettings() {
       llms_url: f.llms_url.trim() || null,
       api_endpoint: f.api_endpoint.trim() || null,
       gsc_property_url: f.gsc_property_url.trim() || null,
-      google_index_auto_submit: Boolean(f.google_index_auto_submit),
-      google_index_submit_hour: parseScheduleTime(f.google_index_submit_time).hour,
-      google_index_submit_minute: parseScheduleTime(f.google_index_submit_time).minute,
       google_index_daily_limit: Math.max(1, Math.min(2000, Number(f.google_index_daily_limit) || 200)),
       google_index_submit_sitemap: Boolean(f.google_index_submit_sitemap),
       excluded_url_patterns: parseCsvOrLines(f.excluded_url_patterns_text),
       scan_interval_minutes: Number(f.scan_interval_minutes) || 1440,
       crawl_batch_size: Number(f.crawl_batch_size) || 100,
       crawl_max_urls_per_run: Number(f.crawl_max_urls_per_run) || 1000,
-      auto_scan: f.auto_scan,
     }
     const updated = await request<Website>(`/api/v1/websites/${websiteId.value}`, {
       method: 'PATCH',
@@ -1138,6 +1171,10 @@ watch(inspectFilter, () => {
 })
 
 watch(websiteId, () => {
+  keywordRequestVersion++
+  generatingPlannedKeywords.value = false
+  plannedKeywordsFeedback.value = null
+  plannedKeywords.value = []
   stopIndexingPolling()
   indexingStatus.value = {
     state: 'idle',
@@ -1179,6 +1216,7 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  keywordRequestVersion++
   window.removeEventListener('focus', refreshWebsiteContent)
   stopPolling()
   stopIndexingPolling()
@@ -2208,8 +2246,11 @@ onUnmounted(() => {
             <UInput v-model="settingsForm.rss_url" />
           </div>
           <div>
-            <label class="mb-1 block font-medium">Scan Interval (minutes)</label>
-            <UInput v-model="settingsForm.scan_interval_minutes" type="number" />
+            <p class="text-sm text-muted">
+              Scanning is managed centrally in
+              <NuxtLink to="/automation" class="text-primary underline">Automation</NuxtLink>
+              and automatically includes eligible active websites.
+            </p>
           </div>
         </div>
 
@@ -2242,10 +2283,6 @@ onUnmounted(() => {
         </div>
 
         <div class="flex flex-wrap gap-6">
-          <label class="flex items-center gap-2">
-            <USwitch v-model="settingsForm.auto_scan" />
-            <span>Enable Scheduled Auto-Scan</span>
-          </label>
           <label class="flex items-center gap-2">
             <USwitch v-model="settingsForm.single_source_only" />
             <span>Single-Source Manual Override Mode</span>
@@ -2303,22 +2340,15 @@ onUnmounted(() => {
             {{ indexingStatusError }}
           </p>
           <div class="grid gap-4 rounded-md border border-slate-200/80 bg-slate-50/70 p-3 dark:border-slate-700/80 dark:bg-slate-800/40 sm:grid-cols-2 lg:grid-cols-4">
-            <label class="flex items-center gap-2 sm:col-span-2">
-              <USwitch v-model="settingsForm.google_index_auto_submit" />
-              <span class="font-medium">Enable Daily Auto-Submit Schedule</span>
-            </label>
+            <p class="text-sm text-muted sm:col-span-2">
+              Google submission timing is managed once in
+              <NuxtLink to="/automation" class="text-primary underline">Automation</NuxtLink>.
+              This website keeps its property, URL limit, and sitemap settings.
+            </p>
             <label class="flex items-center gap-2 sm:col-span-2">
               <USwitch v-model="settingsForm.google_index_submit_sitemap" />
               <span class="font-medium">Include Sitemap Submit (Search Console)</span>
             </label>
-            <div>
-              <label class="mb-1 block font-medium">Daily Schedule Time (Asia/Manila)</label>
-              <UInput
-                v-model="settingsForm.google_index_submit_time"
-                type="time"
-                :disabled="!settingsForm.google_index_auto_submit"
-              />
-            </div>
             <div>
               <label class="mb-1 block font-medium">Daily URL Limit</label>
               <UInput
@@ -2326,7 +2356,6 @@ onUnmounted(() => {
                 type="number"
                 :min="1"
                 :max="2000"
-                :disabled="!settingsForm.google_index_auto_submit"
               />
               <p class="mt-1 text-[11px] text-slate-500">
                 The limit applies to URLs confirmed as not indexed.

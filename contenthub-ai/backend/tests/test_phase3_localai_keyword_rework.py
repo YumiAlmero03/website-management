@@ -250,7 +250,7 @@ def test_localai_select_keywords_json_schema_fallback_and_truncated_reasoning_lo
     )
     assert out.secondary_keywords == ["privacy notice", "user rules"]
     assert sent_payloads[0]["response_format"]["type"] == "json_schema"
-    assert sent_payloads[0]["chat_template_kwargs"] == {"enable_thinking": True}
+    assert sent_payloads[0]["chat_template_kwargs"] == {"enable_thinking": False}
     assert sent_payloads[1]["response_format"] == {"type": "json_object"}
     assert "chat_template_kwargs" not in sent_payloads[1]
 

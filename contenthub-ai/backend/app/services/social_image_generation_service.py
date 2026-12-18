@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import time
 from contextlib import suppress
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 from uuid import uuid4
 
 from app.config import Settings
@@ -11,6 +12,7 @@ from app.models.media_asset import MediaAsset
 from app.repositories.ai_repo import AiRepositoryProtocol
 from app.repositories.media_repo import MediaRepositoryProtocol
 from app.services.ai.exceptions import AiProviderNotConfiguredError, AiResponseValidationError
+from app.services.ai.prompt_log import classify_ai_log_status, start_ai_prompt_log
 from app.services.content.media import (
     ALLOWED_IMAGE_MIMES,
     MediaValidationError,
@@ -45,7 +47,7 @@ class SocialImageGenerationService:
         self.media_repo = media_repo
         self.provider_client = provider_client
 
-    def _api_key(self) -> str:
+    def _provider_and_api_key(self) -> tuple[Any, str]:
         provider = self.ai_repo.get_default_provider()
         if provider is None or provider.provider_type != "gemini":
             raise AiProviderNotConfiguredError(
@@ -56,12 +58,18 @@ class SocialImageGenerationService:
                 "Image generation is disabled for the default Gemini provider."
             )
         if provider.encrypted_api_key:
-            return decrypt_secret(provider.encrypted_api_key, self.settings.app_encryption_key)
+            return provider, decrypt_secret(
+                provider.encrypted_api_key, self.settings.app_encryption_key
+            )
         if self.settings.gemini_api_key.strip():
-            return self.settings.gemini_api_key.strip()
+            return provider, self.settings.gemini_api_key.strip()
         raise AiProviderNotConfiguredError(
             "The default Gemini provider does not have an API key configured."
         )
+
+    def _api_key(self) -> str:
+        _, key = self._provider_and_api_key()
+        return key
 
     def generate_for_website(
         self,
@@ -75,15 +83,47 @@ class SocialImageGenerationService:
         if len(cleaned_prompt) < 5 or len(cleaned_prompt) > 1500:
             raise AiResponseValidationError("Image prompt must be between 5 and 1500 characters.")
 
-        image_bytes = self.provider_client.generate_image(
-            api_key=self._api_key(),
+        provider, api_key = self._provider_and_api_key()
+        full_prompt = (
+            f"Create a polished, editorial-quality {image_context} that visually "
+            "represents the supplied context. Do not include text, logos, or watermarks.\n\n"
+            f"Post context: {cleaned_prompt}"
+        )
+        started = time.monotonic()
+        log_session = start_ai_prompt_log(
+            ai_repo=self.ai_repo,
+            encryption_key=self.settings.app_encryption_key,
+            task_type="social_image_generation",
             model_name=IMAGEN_MODEL,
-            prompt=(
-                f"Create a polished, editorial-quality {image_context} that visually "
-                "represents the supplied context. Do not include text, logos, or watermarks.\n\n"
-                f"Post context: {cleaned_prompt}"
-            ),
-            timeout_seconds=self.settings.ai_request_timeout_seconds,
+            ai_provider_id=getattr(provider, "id", None),
+            website_id=website_id,
+            user_prompt=full_prompt,
+            api_key=api_key,
+            initial_message=f"Started social image generation using {IMAGEN_MODEL}.",
+        )
+        try:
+            log_session.step(
+                "request_sent",
+                f"Sending image generation prompt to Gemini Imagen "
+                f"(timeout {self.settings.ai_request_timeout_seconds}s).",
+            )
+            image_bytes = self.provider_client.generate_image(
+                api_key=api_key,
+                model_name=IMAGEN_MODEL,
+                prompt=full_prompt,
+                timeout_seconds=self.settings.ai_request_timeout_seconds,
+            )
+        except Exception as exc:
+            log_session.finish(
+                status=classify_ai_log_status(exc),
+                latency_ms=int((time.monotonic() - started) * 1000),
+                exception=exc,
+            )
+            raise
+        latency_ms = int((time.monotonic() - started) * 1000)
+        log_session.step(
+            "response_received",
+            f"Received {len(image_bytes):,} image bytes. Validating format...",
         )
         try:
             mime_type, width, height, checksum = validate_image_bytes(
@@ -92,6 +132,13 @@ class SocialImageGenerationService:
                 max_dimension_px=self.settings.media_max_dimension_px,
             )
         except MediaValidationError as exc:
+            log_session.finish(
+                status="invalid_response",
+                response_text=f"Invalid image payload ({len(image_bytes)} bytes)",
+                latency_ms=latency_ms,
+                error_code="MEDIA_VALIDATION_ERROR",
+                error_message=str(exc),
+            )
             raise AiResponseValidationError(str(exc)) from exc
         extension = ALLOWED_IMAGE_MIMES[mime_type]
         filename = f"social_{website_id}_{uuid4().hex}.{extension}"
@@ -101,7 +148,7 @@ class SocialImageGenerationService:
 
         try:
             destination.write_bytes(image_bytes)
-            return self.media_repo.create(
+            asset = self.media_repo.create(
                 website_id=website_id,
                 file_name=filename,
                 file_path=relative_path.as_posix(),
@@ -113,6 +160,15 @@ class SocialImageGenerationService:
                 alt_text=(alt_text or f"AI-generated {image_context}: {cleaned_prompt}")[:255],
                 checksum=checksum,
             )
+            log_session.finish(
+                status="succeeded",
+                response_text=(
+                    f"Generated {mime_type} image ({width}x{height}, "
+                    f"{len(image_bytes)} bytes) saved as {filename}"
+                ),
+                latency_ms=latency_ms,
+            )
+            return asset
         except Exception:
             with suppress(OSError):
                 destination.unlink(missing_ok=True)

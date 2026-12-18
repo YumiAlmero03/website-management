@@ -160,7 +160,9 @@ def test_auto_links_send_ids_and_reuse_cached_relevance() -> None:
 
 def test_link_review_rejects_invented_ids_and_allows_manual_replacements() -> None:
     localai = _LocalAI([2, 999])
-    service = BlogLinkService(None, Settings(), _AiRepo(), localai, link_repo=_Links())
+    service = BlogLinkService(
+        None, Settings(localai_enabled=False), _AiRepo(), localai, link_repo=_Links()
+    )
     site = _site()
     with pytest.raises(BlogLinkReviewError, match="could not verify"):
         service.select(site, **_selection_args())

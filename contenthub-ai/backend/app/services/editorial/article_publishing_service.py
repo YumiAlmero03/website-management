@@ -2086,7 +2086,9 @@ class ArticlePublishingService:
             )
         return record
 
-    def sync_wordpress_com_publications(self, *, limit: int = 50) -> int:
+    def sync_wordpress_com_publications(
+        self, *, limit: int = 50, website_id: int | None = None,
+    ) -> int:
         list_scheduled = getattr(
             self.editorial_repo, "list_scheduled_publication_records", None
         )
@@ -2097,6 +2099,7 @@ class ArticlePublishingService:
             platform="wordpress_com",
             due_before=now + timedelta(minutes=5),
             limit=limit,
+            **({"website_id": website_id} if website_id is not None else {}),
         )
         synchronized = 0
         for record in records:

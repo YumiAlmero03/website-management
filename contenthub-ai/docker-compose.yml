@@ -21,6 +21,10 @@ x-backend: &backend
     DB_PORT: ${DOCKER_DB_PORT:-3306}
     BACKEND_HOST: 0.0.0.0
     SCANNER_ENABLE_PLAYWRIGHT: ${SCANNER_ENABLE_PLAYWRIGHT:-true}
+    LOCALAI_BASE_URL: ${LOCALAI_BASE_URL:-http://localai:8080/v1}
+    LOCALAI_ENABLED: ${LOCALAI_ENABLED:-true}
+    WEB_FETCH_ENABLED: ${WEB_FETCH_ENABLED:-true}
+    WEB_FETCH_PLAYWRIGHT_FALLBACK: ${WEB_FETCH_PLAYWRIGHT_FALLBACK:-true}
   extra_hosts:
     - "host.docker.internal:host-gateway"
   volumes:
@@ -82,6 +86,42 @@ services:
       api:
         condition: service_healthy
 
+  # Dedicated self-hosted LocalAI inference container (CPU-first, persistent models).
+  # API, worker, and scheduler reach it internally at http://localai:8080/v1.
+  # Unrelated ContentHub AI features stay operational even if LocalAI is stopped.
+  # For optional NVIDIA GPU acceleration, compose with:
+  #   docker compose -f docker-compose.yml -f docker-compose.localai-gpu.yml up -d
+  localai:
+    image: ${LOCALAI_IMAGE:-localai/localai:v3.12.1}
+    restart: unless-stopped
+    cpus: ${LOCALAI_CPU_LIMIT:-4}
+    mem_limit: ${LOCALAI_MEMORY_LIMIT:-8g}
+    environment:
+      API_KEY: ${LOCALAI_API_KEY:-}
+      LOCALAI_API_KEY: ${LOCALAI_API_KEY:-}
+      THREADS: ${LOCALAI_THREADS:-4}
+      CONTEXT_SIZE: ${LOCALAI_CONTEXT_SIZE:-8192}
+      PARALLEL_REQUESTS: "false"
+      SINGLE_ACTIVE_BACKEND: "true"
+      MODELS_PATH: /models
+      BACKENDS_PATH: /backends
+      LOCALAI_DATA_PATH: /data
+      DEBUG: ${LOCALAI_DEBUG:-false}
+    ports:
+      # Localhost-only admin/diagnostic binding; never exposed publicly.
+      - "127.0.0.1:${LOCALAI_PUBLISH_PORT:-8081}:8080"
+    volumes:
+      - localai_models:/models
+      - localai_backends:/backends
+      - localai_config:/configuration
+      - localai_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/readyz"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
   # Optional bundled MySQL for local use only (enable with: --profile db and
   # DOCKER_DB_HOST=db in .env). Production should keep using the existing MySQL.
   db:
@@ -105,5 +145,13 @@ services:
 
 volumes:
   storage:
+  localai_models:
+    name: ${LOCALAI_MODELS_VOLUME:-${COMPOSE_PROJECT_NAME}_localai_models}
+  localai_backends:
+    name: ${LOCALAI_BACKENDS_VOLUME:-${COMPOSE_PROJECT_NAME}_localai_backends}
+  localai_config:
+    name: ${LOCALAI_CONFIG_VOLUME:-${COMPOSE_PROJECT_NAME}_localai_config}
+  localai_data:
+    name: ${LOCALAI_DATA_VOLUME:-${COMPOSE_PROJECT_NAME}_localai_data}
   dbdata:
     name: ${DOCKER_DB_VOLUME:-${COMPOSE_PROJECT_NAME}_dbdata}

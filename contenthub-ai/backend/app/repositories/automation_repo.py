@@ -2,15 +2,19 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
-from sqlalchemy import delete, exists, func, or_, select, update
+from sqlalchemy import case, delete, exists, func, or_, select, text, update
 from sqlalchemy.orm import Session
 
 from app.models.ai_generation_job import AiGenerationJob
 from app.models.automation import AutomationControl, AutomationEvent, AutomationJob, AutomationRule
+from app.models.editorial import EditorialPlan
+from app.models.medium import Medium, MediumPlatform, WebsiteMediumAssignment
+from app.models.publishing import PublishingJob
 from app.models.website import Website
 
 CLAIMABLE = ("queued", "scheduled", "deferred")
-RESOLVED = ("completed", "cancelled")
+RESOLVED = ("completed", "cancelled", "skipped")
+OPEN = (*CLAIMABLE, "pending", "running")
 
 
 class AutomationRepository:
@@ -26,26 +30,147 @@ class AutomationRepository:
     def website_exists(self, website_id: int) -> bool:
         return bool(self.db.scalar(select(exists().where(Website.id == website_id))))
 
-    def rules(self, website_id: int) -> list[AutomationRule]:
-        stmt = select(AutomationRule).where(AutomationRule.website_id == website_id)
-        return list(self.db.scalars(stmt))
-
-    def rule(self, website_id: int, kind: str) -> AutomationRule | None:
-        return self.db.scalar(
-            select(AutomationRule).where(
-                AutomationRule.website_id == website_id,
-                AutomationRule.kind == kind,
+    def active_sites(self) -> list[int]:
+        return list(
+            self.db.scalars(
+                select(Website.id).where(Website.status == "active").order_by(Website.id)
             )
         )
 
-    def due_rules(self, now: datetime, limit: int = 100) -> list[AutomationRule]:
+    def medium_sites(self, category: str | None) -> list[tuple[int, int]]:
+        # An account without explicit assignments is shared by all active sites.
         stmt = (
-            select(AutomationRule)
-            .where(AutomationRule.enabled.is_(True), AutomationRule.next_run_at <= now)
-            .order_by(AutomationRule.next_run_at, AutomationRule.id)
-            .limit(limit)
+            select(Medium.id, Website.id)
+            .select_from(Medium)
+            .join(MediumPlatform, Medium.platform_id == MediumPlatform.id)
+            .outerjoin(WebsiteMediumAssignment, WebsiteMediumAssignment.medium_id == Medium.id)
+            .join(
+                Website,
+                or_(
+                    WebsiteMediumAssignment.website_id == Website.id,
+                    WebsiteMediumAssignment.website_id.is_(None),
+                ),
+            )
+            .where(
+                Website.status == "active",
+                Medium.is_active,
+                ~Medium.is_archived,
+                MediumPlatform.is_active,
+            )
+            .order_by(Medium.id, Website.id)
         )
-        return list(self.db.scalars(stmt))
+        if category:
+            stmt = stmt.where(MediumPlatform.category == category)
+        return list(self.db.execute(stmt).tuples())
+
+    def has_plan(
+        self,
+        site_id: int,
+        start: datetime,
+        end: datetime,
+        period: str,
+        medium_id: int | None = None,
+        post_type: str | None = None,
+    ) -> bool:
+        stmt = select(EditorialPlan.id).where(
+            EditorialPlan.medium_id == medium_id,
+            EditorialPlan.post_type == post_type,
+            EditorialPlan.starts_at <= end,
+            EditorialPlan.ends_at >= start,
+            EditorialPlan.status.not_in(("cancelled", "archived")),
+        )
+        if medium_id is None:
+            stmt = stmt.where(
+                EditorialPlan.website_id == site_id,
+                EditorialPlan.plan_type == period,
+                ~EditorialPlan.title.startswith("Website blogs · "),
+            )
+        return self.db.scalar(stmt.limit(1)) is not None
+
+    def social_due(self, website_id: int, now: datetime) -> list[int]:
+        return list(
+            self.db.scalars(
+                select(PublishingJob.id)
+                .where(
+                    PublishingJob.website_id == website_id,
+                    PublishingJob.status.in_(("queued", "deferred")),
+                    PublishingJob.publishing_method == "api",
+                    func.coalesce(PublishingJob.next_retry_at, PublishingJob.available_at) <= now,
+                    or_(PublishingJob.scheduled_at.is_(None), PublishingJob.scheduled_at <= now),
+                )
+                .order_by(PublishingJob.priority, PublishingJob.id)
+                .limit(10)
+            )
+        )
+
+    def rules(self) -> list[AutomationRule]:
+        # Only migrated global rows belong in the centralized schedule catalog.
+        # Legacy website rows remain available for history and migration review.
+        return list(
+            self.db.scalars(
+                select(AutomationRule).where(
+                    AutomationRule.website_id.is_(None),
+                    AutomationRule.global_kind.is_not(None),
+                )
+            )
+        )
+
+    def rule(self, kind: str) -> AutomationRule | None:
+        return self.db.scalar(
+            select(AutomationRule)
+            .where(AutomationRule.global_kind == kind)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+
+    def due_rules(self, now: datetime) -> list[AutomationRule]:
+        return list(
+            self.db.scalars(
+                select(AutomationRule)
+                .where(
+                    AutomationRule.website_id.is_(None),
+                    AutomationRule.enabled,
+                    AutomationRule.review_reason.is_(None),
+                    AutomationRule.next_run_at <= now,
+                )
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        )
+
+    def outstanding(self, publishing: set[str], *, running_only: bool = False) -> bool:
+        states = ("running",) if running_only else ("queued", "scheduled", "running")
+        return bool(
+            self.db.scalar(
+                select(
+                    exists().where(
+                        AutomationJob.status.in_(states),
+                        AutomationJob.kind.not_in(publishing),
+                        AutomationJob.dry_run.is_(False),
+                    )
+                )
+            )
+        )
+
+    def prerequisite_jobs(self, website_id: int, kinds: set[str]) -> list[AutomationJob]:
+        ids = (
+            select(func.max(AutomationJob.id))
+            .join(AutomationRule, AutomationRule.id == AutomationJob.rule_id)
+            .where(
+                AutomationJob.website_id == website_id,
+                AutomationJob.kind.in_(kinds),
+                ~AutomationJob.dry_run,
+                or_(
+                    (AutomationRule.website_id.is_(None) & AutomationRule.enabled),
+                    AutomationJob.status.in_(OPEN),
+                ),
+            )
+            .group_by(AutomationJob.kind)
+        )
+        return list(self.db.scalars(select(AutomationJob).where(AutomationJob.id.in_(ids))))
+
+    def dependencies(self, ids: list[int]) -> list[AutomationJob]:
+        return list(self.db.scalars(select(AutomationJob).where(AutomationJob.id.in_(ids))))
 
     def add_rule(self, rule: AutomationRule) -> None:
         self.db.add(rule)
@@ -64,31 +189,53 @@ class AutomationRepository:
     def rule_by_id(self, rule_id: int) -> AutomationRule | None:
         return self.db.get(AutomationRule, rule_id)
 
-    def latest_jobs(self, website_id: int) -> dict[str, AutomationJob]:
+    def latest_jobs(self) -> dict[str, AutomationJob]:
         ids = (
-            select(func.max(AutomationJob.id).label("job_id"))
-            .where(AutomationJob.website_id == website_id, AutomationJob.dry_run.is_(False))
+            select(func.max(AutomationJob.id))
+            .where(~AutomationJob.dry_run)
             .group_by(AutomationJob.kind)
         )
-        stmt = select(AutomationJob).where(AutomationJob.id.in_(ids))
-        return {job.kind: job for job in self.db.scalars(stmt)}
-
-    def latest_executions(self, website_id: int) -> dict[str, AutomationJob]:
-        ids = (
-            select(func.max(AutomationJob.id).label("job_id"))
+        jobs = self.db.scalars(
+            select(AutomationJob)
             .where(
-                AutomationJob.website_id == website_id,
-                AutomationJob.dry_run.is_(False),
-                AutomationJob.started_at.is_not(None),
-                AutomationJob.finished_at.is_not(None),
+                ~AutomationJob.dry_run,
+                or_(AutomationJob.id.in_(ids), AutomationJob.status.in_(OPEN)),
             )
-            .group_by(AutomationJob.kind)
+            .order_by(AutomationJob.id.desc())
         )
-        stmt = select(AutomationJob).where(AutomationJob.id.in_(ids))
-        return {job.kind: job for job in self.db.scalars(stmt)}
+        result: dict[str, AutomationJob] = {}
+        rank = {"running": 4, "queued": 3, "scheduled": 3, "deferred": 2, "pending": 1}
+        for job in jobs:
+            prev = result.get(job.kind)
+            if prev is None or rank.get(job.status, 0) > rank.get(prev.status, 0):
+                result[job.kind] = job
+        return result
+
+    def last_runs(self) -> dict[str, datetime]:
+        return dict(
+            self.db.execute(
+                select(AutomationJob.kind, func.max(AutomationJob.started_at))
+                .where(~AutomationJob.dry_run, AutomationJob.started_at.is_not(None))
+                .group_by(AutomationJob.kind)
+            )
+            .tuples()
+            .all()
+        )
 
     def active_job(self, key: str) -> AutomationJob | None:
-        return self.db.scalar(select(AutomationJob).where(AutomationJob.active_key == key))
+        return self.db.scalar(
+            select(AutomationJob).where(AutomationJob.active_key == key).with_for_update()
+        )
+
+    def slot_exists(self, key: str) -> bool:
+        return (
+            self.db.scalar(
+                select(AutomationJob.id)
+                .where(AutomationJob.idempotency_key == key)
+                .with_for_update()
+            )
+            is not None
+        )
 
     def queued_jobs(
         self,
@@ -96,17 +243,21 @@ class AutomationRepository:
         *,
         dry_only: bool = False,
         limit: int = 25,
+        publishing: set[str],
+        publish_only: bool | None,
     ) -> list[AutomationJob]:
         stmt = select(AutomationJob).where(
             AutomationJob.status.in_(CLAIMABLE),
             AutomationJob.scheduled_at <= now,
         )
+        if publish_only is not None:
+            is_publish = AutomationJob.kind.in_(publishing)
+            stmt = stmt.where(is_publish if publish_only else ~is_publish)
         if dry_only:
             stmt = stmt.where(AutomationJob.dry_run.is_(True))
         stmt = (
             stmt.order_by(
-                AutomationJob.priority.desc(),
-                AutomationJob.scheduled_at,
+                AutomationJob.kind.in_(publishing).desc(),
                 AutomationJob.id,
             )
             .limit(limit)
@@ -206,8 +357,14 @@ class AutomationRepository:
         page: int,
         page_size: int,
         search_kinds: tuple[str, ...] = (),
+        view: str = "all",
+        publishing: set[str] | None = None,
     ) -> tuple[list[AutomationJob], int]:
         conditions = []
+        if view == "queue":
+            conditions.append(AutomationJob.status.in_(OPEN))
+        elif view == "history":
+            conditions.append(AutomationJob.status.not_in(OPEN))
         for column, value in (
             (AutomationJob.website_id, website_id),
             (AutomationJob.kind, kind),
@@ -223,6 +380,9 @@ class AutomationRepository:
             job_number = search.removeprefix("#")
             conditions.append(
                 or_(
+                    AutomationJob.website_id.in_(
+                        select(Website.id).where(Website.name.icontains(search, autoescape=True))
+                    ),
                     AutomationJob.kind.icontains(search, autoescape=True),
                     AutomationJob.kind.in_(search_kinds) if search_kinds else False,
                     AutomationJob.error.icontains(search, autoescape=True),
@@ -236,17 +396,44 @@ class AutomationRepository:
                 )
             )
         count = self.db.scalar(select(func.count()).select_from(AutomationJob).where(*conditions))
-        stmt = (
-            select(AutomationJob)
-            .where(*conditions)
-            .order_by(
-                AutomationJob.created_at.desc(),
-                AutomationJob.id.desc(),
-            )
-            .offset((page - 1) * page_size)
-            .limit(page_size)
+        stmt = select(AutomationJob, Website.name).outerjoin(
+            Website, Website.id == AutomationJob.website_id
         )
-        return list(self.db.scalars(stmt)), int(count or 0)
+        if view == "queue":
+            # Rank the entire queue before filtering or paging. Both claim lanes
+            # use FIFO job IDs assigned in dependency order under the control lock.
+            order = (
+                case(
+                    (AutomationJob.status == "running", 0),
+                    (AutomationJob.status == "pending", 3),
+                    (AutomationJob.scheduled_at > func.utc_timestamp(), 2),
+                    else_=1,
+                ),
+                AutomationJob.kind.in_(publishing or set()).desc(),
+                AutomationJob.id,
+            )
+            ranked = (
+                select(AutomationJob.id, func.row_number().over(order_by=order).label("position"))
+                .where(AutomationJob.status.in_(OPEN))
+                .subquery()
+            )
+            stmt = (
+                stmt.join(ranked, ranked.c.id == AutomationJob.id)
+                .add_columns(ranked.c.position)
+                .order_by(ranked.c.position)
+            )
+        else:
+            stmt = stmt.order_by(AutomationJob.created_at.desc(), AutomationJob.id.desc())
+        rows = self.db.execute(
+            stmt.where(*conditions).offset((page - 1) * page_size).limit(page_size)
+        )
+        jobs = []
+        for row in rows:
+            job = row[0]
+            job.website_name = row[1]
+            job.position = row[2] if view == "queue" else None
+            jobs.append(job)
+        return jobs, int(count or 0)
 
     def prune(self, cutoff: datetime) -> int:
         event_ids = list(
@@ -270,6 +457,12 @@ class AutomationRepository:
                 .group_by(AutomationJob.rule_id)
             )
         )
+        for ids in self.db.scalars(
+            select(AutomationJob.prerequisite_ids).where(
+                AutomationJob.status.in_((*OPEN, "blocked", "failed"))
+            )
+        ):
+            keep_ids.extend(ids or [])
         job_ids = list(
             self.db.scalars(
                 select(AutomationJob.id)
@@ -285,3 +478,23 @@ class AutomationRepository:
         if job_ids:
             self.db.execute(delete(AutomationJob).where(AutomationJob.id.in_(job_ids)))
         return len(event_ids) + len(job_ids)
+
+    def prune_logs(self, cutoff: datetime) -> int:
+        """Delete expired diagnostic and audit logs while keeping domain records."""
+        log_tables = (
+            ("activity_logs", "created_at"),
+            ("ai_generation_logs", "created_at"),
+            ("publishing_logs", "created_at"),
+            ("website_scan_logs", "created_at"),
+            ("indexing_history", "created_at"),
+            ("indexing_submission_history", "created_at"),
+            ("content_approval_history", "created_at"),
+        )
+        removed = 0
+        for table, column in log_tables:
+            result = self.db.execute(
+                text(f"DELETE FROM `{table}` WHERE `{column}` < :cutoff"),
+                {"cutoff": cutoff},
+            )
+            removed += result.rowcount or 0
+        return removed

@@ -25,7 +25,8 @@ dependency installation run as RUN_USER (default www), never as root.
 Requires existing Python 3.12, Node >=22.12, npm, PM2, Supervisor, and MySQL.
 Creates no database server, database, OS package, Nginx site, or global service.
 
-Optional environment: APP_DIR, STORAGE_ROOT, RUN_USER, APP_URL; executable paths
+Optional environment: APP_DIR, STORAGE_ROOT, RUN_USER, APP_URL, LOCALAI_PUBLISH_PORT
+Executable paths
 PYTHON_BIN, NODE_BIN, NPM_BIN, PM2_BIN, SUPERVISORD_BIN, SUPERVISORCTL_BIN.
 Keep APP_DIR and STORAGE_ROOT identical for setup and subsequent --start calls.
 HELP
@@ -228,6 +229,7 @@ if [[ ! -f "$APP_DIR/.env" ]]; then
   read -r -s -p 'Database password: ' SETUP_DB_PASSWORD
   printf '\n'
   export SETUP_APP_URL SETUP_DB_HOST SETUP_DB_PORT SETUP_DB_NAME SETUP_DB_USER SETUP_DB_PASSWORD
+  export SETUP_LOCALAI_PORT="${LOCALAI_PUBLISH_PORT:-8081}"
   as_app "$APP_DIR/backend/.venv/bin/python" - "$APP_DIR" "$STORAGE_ROOT" <<'PY'
 import json
 import os
@@ -239,6 +241,9 @@ from urllib.parse import urlsplit
 from cryptography.fernet import Fernet
 
 root, storage = map(Path, sys.argv[1:])
+localai_port = os.environ["SETUP_LOCALAI_PORT"]
+if not localai_port.isdigit() or not 1 <= int(localai_port) <= 65535:
+    raise SystemExit("Invalid LOCALAI_PUBLISH_PORT.")
 values = {
     "APP_ENV": "development", "APP_DEBUG": "false", "APP_TIMEZONE": "Asia/Manila",
     "APP_URL": os.environ["SETUP_APP_URL"], "API_BASE_URL": "http://127.0.0.1:8100",
@@ -248,6 +253,10 @@ values = {
     "DB_NAME": os.environ["SETUP_DB_NAME"], "DB_USER": os.environ["SETUP_DB_USER"],
     "DB_PASSWORD": os.environ["SETUP_DB_PASSWORD"], "STORAGE_ROOT": str(storage),
     "NUXT_API_PROXY_TARGET": "http://127.0.0.1:8100",
+    # Supervisor runs the API on the host. Only Compose clients use Docker DNS.
+    "LOCALAI_BASE_URL": f"http://127.0.0.1:{localai_port}/v1",
+    "LOCALAI_PUBLISH_PORT": localai_port,
+    "LOCALAI_API_KEY": secrets.token_urlsafe(32),
 }
 url = urlsplit(values["APP_URL"])
 if url.scheme not in {"http", "https"} or not url.hostname or url.username or url.query or url.fragment or url.path not in {"", "/"}:
@@ -271,7 +280,7 @@ with (root / ".env").open("x") as handle:
 os.chmod(root / ".env", 0o600)
 print("Created private app .env with generated application keys.")
 PY
-  unset SETUP_DB_PASSWORD SETUP_APP_URL SETUP_DB_HOST SETUP_DB_PORT SETUP_DB_NAME SETUP_DB_USER
+  unset SETUP_DB_PASSWORD SETUP_APP_URL SETUP_DB_HOST SETUP_DB_PORT SETUP_DB_NAME SETUP_DB_USER SETUP_LOCALAI_PORT
 fi
 
 note 'Checking dedicated DB and configuration without exposing credentials.'

@@ -65,6 +65,14 @@ def test_automation_persists_deduplicates_and_dispatches_after_pause(
         assert control is not None
         saved = (control.paused, control.worker_checked_at, control.scheduler_checked_at)
         assert db.scalar(select(AutomationRule.id).where(AutomationRule.enabled.is_(True))) is None
+        assert (
+            db.scalar(
+                select(AutomationRule.id).where(
+                    AutomationRule.kind.in_(("daily_report", "backlink"))
+                )
+            )
+            is None
+        )
         site = Website(name=name, brand_name=name, domain=f"{name}.example.test")
         db.add(site)
         db.commit()
@@ -74,15 +82,14 @@ def test_automation_persists_deduplicates_and_dispatches_after_pause(
         with sessions() as db:
             service = AutomationService(settings, db)
             service.set_paused(False, actor=name)
-            before = service.list_rules(site_id)
+            before = service.list_rules()
             assert all(not rule.enabled for rule in before)
             service.update_rule(
-                site_id,
                 "daily_report",
                 RuleSettings(enabled=True, frequency="interval", interval_minutes=10),
                 actor=name,
             )
-            rule = service.repo.rule(site_id, "daily_report")
+            rule = service.repo.rule("daily_report")
             assert rule is not None
             rule.next_run_at = utc_now_naive() - timedelta(days=3)
             db.commit()
@@ -92,7 +99,11 @@ def test_automation_persists_deduplicates_and_dispatches_after_pause(
         assert sum(dispatches) == 1
         with sessions() as db:
             service = AutomationService(settings, db)
-            live = db.scalar(select(AutomationJob).where(AutomationJob.website_id == site_id))
+            live = db.scalar(
+                select(AutomationJob).where(
+                    AutomationJob.kind == "daily_report", AutomationJob.website_id.is_(None)
+                )
+            )
             assert live is not None
             live_id = live.id
             service.set_paused(True, actor=name)
@@ -140,7 +151,7 @@ def test_automation_persists_deduplicates_and_dispatches_after_pause(
             assert summary.urls_inspected == 0 and summary.failed_tasks == 0
             assert service.control().worker_available
             items, count = service.repo.list_jobs(
-                website_id=site_id,
+                website_id=None,
                 status="completed",
                 kind=None,
                 search=f"#{live_id}",
@@ -159,12 +170,21 @@ def test_automation_persists_deduplicates_and_dispatches_after_pause(
             db.execute(
                 delete(AutomationEvent).where(
                     (AutomationEvent.website_id == site_id)
+                    | (AutomationEvent.kind == "daily_report")
                     | (AutomationEvent.actor == name)
                     | AutomationEvent.detail.like(f"%website #{site_id}.")
                 )
             )
-            db.execute(delete(AutomationJob).where(AutomationJob.website_id == site_id))
-            db.execute(delete(AutomationRule).where(AutomationRule.website_id == site_id))
+            db.execute(
+                delete(AutomationJob).where(
+                    (AutomationJob.website_id == site_id) | (AutomationJob.kind == "daily_report")
+                )
+            )
+            db.execute(
+                delete(AutomationRule).where(
+                    AutomationRule.global_kind.in_(("daily_report", "backlink"))
+                )
+            )
             db.execute(delete(Website).where(Website.id == site_id))
             control = db.get(AutomationControl, 1)
             assert control is not None
@@ -306,4 +326,163 @@ def test_only_recorded_requests_use_the_indexing_budget(
             db.execute(delete(IndexingJob).where(IndexingJob.website_id == site_id))
             db.execute(delete(WebsiteContent).where(WebsiteContent.website_id == site_id))
             db.execute(delete(Website).where(Website.id == site_id))
+            db.commit()
+
+
+@pytest.mark.mysql
+def test_global_task_order_isolation_and_publishing_lane(
+    phase6_mysql: tuple[Settings, sessionmaker],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.models.content_source import ContentSource
+    from app.models.medium import Medium, MediumPlatform, WebsiteMediumAssignment
+    from app.services.automation import PUBLISH_KINDS, _claim, _record_outcome
+    from app.services.automation_handlers import HandlerRegistry
+
+    settings, sessions = phase6_mysql
+    name = f"queue-{uuid4().hex[:10]}"
+    now = utc_now_naive() - timedelta(seconds=5)
+    kinds = [
+        "scan",
+        "keywords",
+        "weekly_plan",
+        "daily_report",
+        "social_publish",
+        "medium_targets",
+        "sports_schedule_sync",
+        "content_source_refresh",
+    ]
+    monkeypatch.setattr(
+        "app.services.automation.HealthService.get_system_resources",
+        lambda *_args, **_kw: SimpleNamespace(
+            guardian_status="normal",
+            thresholds=SimpleNamespace(
+                max_concurrent_generation=1,
+                max_concurrent_browsers=1,
+                recheck_interval_minutes=5,
+            ),
+        ),
+    )
+    # Keep all domain side effects local to this test.
+    executed = []
+
+    def record(_registry, job):
+        executed.append((job.kind, job.website_id))
+        return {"succeeded": 1}
+
+    monkeypatch.setattr(HandlerRegistry, "execute_job", record)
+    with sessions() as db:
+        assert not db.scalar(select(AutomationRule.id).where(AutomationRule.kind.in_(kinds)))
+        assert not db.scalar(select(Website.id).where(Website.status == "active"))
+        sites = [
+            Website(
+                name=f"{name}{i}",
+                brand_name=name,
+                domain=f"{name}{i}.example.test",
+                status="active" if i < 2 else "inactive",
+            )
+            for i in range(3)
+        ]
+        platform = MediumPlatform(category="editorial", key=name, name=name)
+        source = ContentSource(
+            name=name, source_type="sports_schedule", source_url="https://example.test/schedule"
+        )
+        db.add_all([*sites, platform, source])
+        db.flush()
+        medium = Medium(platform_id=platform.id, account_name=name)
+        db.add(medium)
+        db.flush()
+        a, b, c = [site.id for site in sites]
+        db.add_all([WebsiteMediumAssignment(medium_id=medium.id, website_id=i) for i in (a, b)])
+        for kind in kinds:
+            db.add(
+                AutomationRule(
+                    kind=kind,
+                    global_kind=kind,
+                    enabled=True,
+                    frequency="weekly" if kind == "weekly_plan" else "daily",
+                    weekdays=[0],
+                    priority={"scan": 2, "keywords": 1}.get(kind, 10),
+                    next_run_at=now + timedelta(days=1)
+                    if kind in {"weekly_plan", "social_publish"}
+                    else now,
+                )
+            )
+        db.commit()
+    try:
+        assert dispatch_once(settings, sessions) == 7
+        assert dispatch_once(settings, sessions) == 0
+        with sessions() as db:
+            service = AutomationService(settings, db)
+            rows, count = service.repo.list_jobs(
+                view="queue",
+                publishing=PUBLISH_KINDS,
+                website_id=None,
+                kind=None,
+                status=None,
+                search=None,
+                date_from=None,
+                date_to=None,
+                page=1,
+                page_size=20,
+            )
+            assert count == 7
+            assert [job.position for job in rows] == list(range(1, 8))
+            assert [job.website_name for job in rows[:2]] == [name + "0", name + "1"]
+            assert [(job.kind, job.website_id) for job in rows[:4]] == [
+                ("scan", a),
+                ("scan", b),
+                ("keywords", a),
+                ("keywords", b),
+            ]
+            assert rows[2].prerequisite_ids == [rows[0].id]
+            assert rows[3].prerequisite_ids == [rows[1].id]
+            assert sum((job.parameters or {}).get("source_id") == source.id for job in rows) == 1
+            assert sum((job.parameters or {}).get("medium_id") == medium.id for job in rows) == 1
+            assert rows[-1].kind == "daily_report" and rows[-1].website_id is None
+            assert service.run_all("scan", dry_run=False, actor=name) == 0
+        first = _claim(settings, sessions, "scanner")
+        assert first and first.website_id == a
+        assert _claim(settings, sessions, "second") is None
+        with sessions() as db:
+            service = AutomationService(settings, db)
+            assert service.run_all("social_publish", dry_run=False, actor=name) == 2
+        assert run_worker_once(settings, sessions, "publishing", publish_only=True)
+        assert executed == [("social_publish", a)]
+        _record_outcome(sessions, first, status="failed", error="Test failure")
+        for _ in range(10):
+            if not run_worker_once(settings, sessions, "worker"):
+                break
+        assert ("keywords", a) not in executed and ("keywords", b) in executed
+        with sessions() as db:
+            assert db.get(AutomationJob, rows[2].id).status == "blocked"
+            assert db.get(AutomationJob, rows[3].id).status == "completed"
+            service = AutomationService(settings, db)
+            service.repo.rule("scan").next_run_at = now
+            db.commit()
+        # Replaying an already completed slot must be harmless.
+        assert dispatch_once(settings, sessions) == 0
+        with sessions() as db:
+            db.get(Website, c).status = "active"
+            service = AutomationService(settings, db)
+            service.repo.rule("scan").next_run_at = now + timedelta(seconds=1)
+            db.commit()
+        assert dispatch_once(settings, sessions) == 3
+        with sessions() as db:
+            assert db.scalar(
+                select(AutomationJob.id).where(
+                    AutomationJob.website_id == c, AutomationJob.kind == "scan"
+                )
+            )
+    finally:
+        with sessions() as db:
+            rule_ids = select(AutomationRule.id).where(AutomationRule.global_kind.in_(kinds))
+            jobs = select(AutomationJob.id).where(AutomationJob.rule_id.in_(rule_ids))
+            db.execute(delete(AutomationEvent).where(AutomationEvent.job_id.in_(jobs)))
+            db.execute(delete(AutomationJob).where(AutomationJob.rule_id.in_(rule_ids)))
+            db.execute(delete(AutomationRule).where(AutomationRule.global_kind.in_(kinds)))
+            db.execute(delete(Medium).where(Medium.id == medium.id))
+            db.execute(delete(MediumPlatform).where(MediumPlatform.id == platform.id))
+            db.execute(delete(ContentSource).where(ContentSource.id == source.id))
+            db.execute(delete(Website).where(Website.id.in_([a, b, c])))
             db.commit()
