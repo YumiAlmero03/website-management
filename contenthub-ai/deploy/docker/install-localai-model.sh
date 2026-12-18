@@ -163,15 +163,22 @@ fi
 echo "Verifying JSON inference for $MODEL_NAME (timeout ${TIMEOUT}s)..."
 localai_request /v1/chat/completions "$TIMEOUT" \
   -H "Content-Type: application/json" \
-  -d "{\"model\":\"${MODEL_NAME}\",\"messages\":[{\"role\":\"system\",\"content\":\"Return only valid JSON.\"},{\"role\":\"user\",\"content\":\"Return {\\\"status\\\":\\\"ready\\\"}\"}],\"chat_template_kwargs\":{\"enable_thinking\":false},\"response_format\":{\"type\":\"json_object\"},\"temperature\":0,\"max_tokens\":64}" \
+  -d "{\"model\":\"${MODEL_NAME}\",\"messages\":[{\"role\":\"system\",\"content\":\"Return only valid JSON.\"},{\"role\":\"user\",\"content\":\"Return {\\\"status\\\":\\\"ready\\\"}\"}],\"chat_template_kwargs\":{\"enable_thinking\":false},\"response_format\":{\"type\":\"json_object\"},\"temperature\":0,\"max_tokens\":128}" \
   | python3 -c '
 import json, re, sys
+raw = sys.stdin.read()
 try:
-    choice = json.load(sys.stdin)["choices"][0]
-    content = re.sub(r"(?s)^\s*<think>.*?</think>", "", choice["message"]["content"])
+    payload = json.loads(raw)
+    if "error" in payload:
+        raise ValueError(f"LocalAI error: {payload[\"error\"]}")
+    choice = payload["choices"][0]
+    content = re.sub(r"(?s)^\s*<think>.*?</think>", "", choice["message"]["content"]).strip()
     if choice.get("finish_reason") == "length" or json.loads(content) != {"status": "ready"}:
-        raise ValueError
-except (KeyError, IndexError, TypeError, ValueError):
-    raise SystemExit("LocalAI returned an invalid or incomplete JSON verification response.")
+        raise ValueError(f"Unexpected output (finish_reason={choice.get(\"finish_reason\")}): {content[:200]}")
+except Exception as exc:
+    raise SystemExit(
+        f"LocalAI returned an invalid or incomplete JSON verification response ({exc}). "
+        f"Raw: {raw[:200]}"
+    )
 '
 echo "LocalAI model '$MODEL_NAME' is installed and verified."

@@ -40,9 +40,8 @@ def test_exact_game_template_and_anchor_sync():
 
     assert result.focus_keyphrase == "Gates of Olympus slots"
     assert result.secondary_keywords == [
-        "Gates of Olympus provider",
         "Gates of Olympus Pragmatic Play slots",
-        "Pragmatic Play",
+        "Gates of Olympus Pragmatic Play",
         "Gates of Olympus",
         "Gates of Olympus Bygame",
         "Gates of Olympus slot game",

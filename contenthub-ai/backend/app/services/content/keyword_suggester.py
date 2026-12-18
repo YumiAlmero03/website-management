@@ -409,10 +409,10 @@ def build_game_page_keywords(
             (website.name if website and website.name else "") or "").strip()
     )
     focus = f"{game_name} slots"
-    secondary: list[str] = [f"{game_name} provider"]
+    secondary: list[str] = []
     if provider_name:
         secondary.append(f"{game_name} {provider_name} slots")
-        secondary.append(provider_name)
+        secondary.append(f"{game_name} {provider_name}")
     secondary.append(game_name)
     if brand_name:
         secondary.append(f"{game_name} {brand_name}")
