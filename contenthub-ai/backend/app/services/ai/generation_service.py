@@ -1919,10 +1919,20 @@ class AiGenerationService:
                 "mention, promote, or relate the article to any client website or brand, and "
                 "include NO backlinks or promotional links."
             )
+        default_min_words = (
+            150
+            if getattr(provider, "provider_type", "gemini") == "localai"
+            else 300
+        )
         if medium_min_words is not None and medium_max_words is not None:
             system_prompt += (
                 f" The article body must contain {medium_min_words} to {medium_max_words} "
                 f"words, including its headings. Aim for about {target_words} words."
+            )
+        else:
+            system_prompt += (
+                f" The article body must contain at least {default_min_words} words, "
+                f"including its headings. Aim for about {target_words} words."
             )
         system_prompt += banned_prompt(banned_words.phrases)
         if fixing:
@@ -2081,32 +2091,282 @@ class AiGenerationService:
                 latency_ms = result.latency_ms
 
             prompt_links = list(generation_context.get("approved_internal_links") or [])
-            structured_html = self._ensure_article_headings(
-                generated.body_html,
-                generated.title or article.title or topic.title,
-            )
-            raw_body_html = self._ensure_backlink_anchor(
-                structured_html,
-                topic,
-                internal_links=prompt_links,
-                website_domain=site.domain,
-            )
-            safe_html = sanitize_article_html(raw_body_html)
-            word_count = len(BeautifulSoup(safe_html, "html.parser").get_text(" ").split())
+
+            def _normalize_and_count(
+                candidate: GeneratedArticleOutput,
+            ) -> tuple[str, int]:
+                structured = self._ensure_article_headings(
+                    candidate.body_html,
+                    candidate.title or article.title or topic.title,
+                )
+                with_anchor = self._ensure_backlink_anchor(
+                    structured,
+                    topic,
+                    internal_links=prompt_links,
+                    website_domain=site.domain,
+                )
+                cleaned = sanitize_article_html(with_anchor)
+                words = len(BeautifulSoup(cleaned, "html.parser").get_text(" ").split())
+                return cleaned, words
+
+            def _merge_provider_results(
+                prev: ProviderGenerationResult | None,
+                curr: ProviderGenerationResult,
+            ) -> ProviderGenerationResult:
+                if prev is None:
+                    return curr
+
+                def _sum_opt(a: int | None, b: int | None) -> int | None:
+                    if a is None and b is None:
+                        return None
+                    return (a or 0) + (b or 0)
+
+                return ProviderGenerationResult(
+                    raw_text=curr.raw_text,
+                    model_name=curr.model_name,
+                    latency_ms=(prev.latency_ms or 0) + (curr.latency_ms or 0),
+                    measured_input_tokens=_sum_opt(
+                        prev.measured_input_tokens, curr.measured_input_tokens
+                    ),
+                    measured_output_tokens=_sum_opt(
+                        prev.measured_output_tokens, curr.measured_output_tokens
+                    ),
+                    total_measured_tokens=_sum_opt(
+                        prev.total_measured_tokens, curr.total_measured_tokens
+                    ),
+                    raw_usage_available=prev.raw_usage_available or curr.raw_usage_available,
+                )
+
+            safe_html, word_count = _normalize_and_count(generated)
             min_words = (
                 150
                 if getattr(provider, "provider_type", "gemini") == "localai"
                 else 300
             )
+            required_min = (
+                medium_min_words
+                if (medium_min_words is not None and medium_max_words is not None)
+                else min_words
+            )
+            max_length_reworks = 2
+            rework_attempts = 0
+
+            while word_count < required_min and rework_attempts < max_length_reworks:
+                rework_attempts += 1
+                current_job = self.ai_repo.get_job_by_id(claimed.id)
+                if current_job is None:
+                    raise NotFoundError(f"AI job #{claimed.id} not found.")
+                if current_job.status == "cancelled":
+                    if article_log_session is not None:
+                        article_log_session.finish(
+                            status="failed",
+                            model_name=model_name,
+                            error_code="JOB_CANCELLED",
+                            error_message="Article generation job was cancelled before rework.",
+                        )
+                    return self._to_job_response(current_job)
+
+                self.ai_repo.update_job(
+                    claimed.id,
+                    {
+                        "heartbeat_at": utc_now_naive(),
+                        "result_summary_json": {
+                            "stage": "reworking",
+                            "progress": min(85, 45 + rework_attempts * 15),
+                            "article_id": article_id,
+                            "rework_attempt": rework_attempts,
+                            "previous_word_count": word_count,
+                            "required_min_words": required_min,
+                        },
+                    },
+                )
+                range_note = (
+                    f"Keep the total between {medium_min_words} and {medium_max_words} words "
+                    f"(aim for about {target_words} words)."
+                    if (medium_min_words is not None and medium_max_words is not None)
+                    else (
+                        f"Write at least {required_min} words "
+                        f"(aim for about {target_words} words)."
+                    )
+                )
+                rework_system_prompt = (
+                    f"{system_prompt} Your previous draft only had {word_count} words, which "
+                    f"is below the required minimum of {required_min} words. {range_note} "
+                    "Rework and substantially expand the article with richer analysis, concrete "
+                    "examples, and well-structured HTML headings (<h2>/<h3>) while preserving "
+                    "all topic facts, approved links, and banned-word restrictions. Avoid "
+                    "repetitive filler. Return the complete reworked article."
+                )
+                rework_context = {
+                    **generation_context,
+                    "rework_feedback": {
+                        "reason": "below_minimum_word_count",
+                        "previous_word_count": word_count,
+                        "minimum_required_words": required_min,
+                        "maximum_allowed_words": medium_max_words,
+                        "target_word_count": target_words,
+                        "attempt": rework_attempts,
+                    },
+                    "previous_short_draft": {
+                        "title": generated.title,
+                        "seo_title": generated.seo_title,
+                        "meta_description": generated.meta_description,
+                        "body_html": safe_html[:16_000],
+                    },
+                }
+                rework_user_prompt = json.dumps(rework_context, ensure_ascii=True, default=str)
+                rework_est_tokens = estimate_tokens_from_text(
+                    rework_system_prompt + rework_user_prompt
+                )
+                exchange_prompt = (rework_system_prompt, rework_user_prompt)
+
+                # If the initial short draft came from cache, switch to a live generation call.
+                if cached_entry is not None:
+                    cached_entry = None
+                if article_log_session is None:
+                    article_log_session = start_ai_prompt_log(
+                        ai_repo=self.ai_repo,
+                        encryption_key=self.settings.app_encryption_key,
+                        task_type="article_generation",
+                        model_name=provider.selected_model,
+                        job_id=claimed.id,
+                        ai_provider_id=provider.id,
+                        website_id=site.id,
+                        cache_key_hash=cache_key,
+                        system_instruction=rework_system_prompt,
+                        user_prompt=rework_user_prompt,
+                        estimated_input_tokens=rework_est_tokens,
+                        api_key=api_key,
+                        initial_message=(
+                            f"Reworking short article draft ({word_count} < {required_min} "
+                            f"words) using {provider.selected_model}."
+                        ),
+                    )
+                else:
+                    article_log_session.step(
+                        "rework",
+                        (
+                            f"Draft had {word_count} words (minimum required: {required_min}). "
+                            f"Reworking generation (attempt {rework_attempts}/"
+                            f"{max_length_reworks})..."
+                        ),
+                        level="warning",
+                        detail=f"Target: {target_words} words",
+                        system_instruction=rework_system_prompt,
+                        user_prompt=rework_user_prompt,
+                        estimated_input_tokens=rework_est_tokens,
+                    )
+
+                provider_kind = getattr(provider, "provider_type", "gemini")
+                if fixing and provider_kind == "gemini":
+                    self.quota_manager.ensure_available(
+                        provider, planned_input_tokens=rework_est_tokens
+                    )
+                article_log_session.step(
+                    "request_sent",
+                    (
+                        f"Sending length rework attempt {rework_attempts}/{max_length_reworks} "
+                        f"to {provider_kind.upper()} "
+                        f"(timeout {provider.request_timeout_seconds}s)."
+                    ),
+                )
+                try:
+                    rework_res = self._call_article_provider(
+                        provider,
+                        api_key,
+                        system_prompt=rework_system_prompt,
+                        user_prompt=rework_user_prompt,
+                        estimated_tokens=rework_est_tokens,
+                        fixing=fixing,
+                    )
+                except (
+                    AiQuotaExhaustedError,
+                    AiTransientError,
+                    AiPermanentError,
+                    ValidationAppError,
+                ) as rework_exc:
+                    allow_fallback = (claimed.job_payload_json or {}).get(
+                        "allow_localai_fallback"
+                    )
+                    fallback = (
+                        self._localai_fallback_provider()
+                        if allow_fallback
+                        and getattr(provider, "provider_type", "gemini") == "gemini"
+                        else None
+                    )
+                    if fallback is None:
+                        raise rework_exc
+                    fallback_key = (
+                        decrypt_secret(
+                            fallback.encrypted_api_key, self.settings.app_encryption_key
+                        )
+                        if getattr(fallback, "encrypted_api_key", None)
+                        else ""
+                    )
+                    provider = fallback
+                    api_key = fallback_key
+                    used_fallback = True
+                    article_log_session.step(
+                        "fallback",
+                        (
+                            f"Primary provider failed during rework ({rework_exc}); "
+                            f"falling back to LocalAI ({provider.selected_model})."
+                        ),
+                        level="warning",
+                        model_name=provider.selected_model,
+                    )
+                    rework_res = self._call_article_provider(
+                        provider,
+                        api_key,
+                        system_prompt=rework_system_prompt,
+                        user_prompt=rework_user_prompt,
+                        estimated_tokens=rework_est_tokens,
+                    )
+                    if medium_min_words is None or medium_max_words is None:
+                        min_words = 150
+                        required_min = min_words
+
+                rework_parsed = parse_structured_response(
+                    rework_res.raw_text, GeneratedArticleOutput
+                )
+                assert isinstance(rework_parsed, GeneratedArticleOutput)
+                generated = rework_parsed
+                result = _merge_provider_results(result, rework_res)
+                estimated_tokens += rework_est_tokens
+                usage = resolve_usage_fields(
+                    estimated_input_tokens=estimated_tokens, provider_result=result
+                )
+                model_name = result.model_name
+                latency_ms = result.latency_ms
+                safe_html, word_count = _normalize_and_count(generated)
+                article_log_session.step(
+                    "response_received",
+                    (
+                        f"Rework attempt {rework_attempts} produced {word_count} words "
+                        f"({len(rework_res.raw_text):,} chars)."
+                    ),
+                )
+
             if medium_min_words is not None and medium_max_words is not None:
                 if not medium_min_words <= word_count <= medium_max_words:
+                    rework_note = (
+                        f" after {rework_attempts} rework attempt(s)"
+                        if rework_attempts
+                        else ""
+                    )
                     raise ValidationAppError(
-                        f"Generated article has {word_count} words. "
+                        f"Generated article has {word_count} words{rework_note}. "
                         f"This Medium requires {medium_min_words} to {medium_max_words} words."
                     )
             elif word_count < min_words:
+                rework_note = (
+                    f" (got {word_count} words after {rework_attempts} rework attempt(s))"
+                    if rework_attempts
+                    else ""
+                )
                 raise ValidationAppError(
-                    f"Generated article is shorter than the minimum of {min_words} words."
+                    f"Generated article is shorter than the minimum of {min_words} "
+                    f"words{rework_note}."
                 )
             active_bans = self.banned_words()
             worker_id, attempt_count = claimed.worker_id, claimed.attempt_count
@@ -2220,6 +2480,12 @@ class AiGenerationService:
                 },
             )
             if article_log_session is not None:
+                final_notes: list[str] = []
+                if rework_attempts:
+                    final_notes.append(f"reworked {rework_attempts}x")
+                if used_fallback:
+                    final_notes.append("LocalAI fallback")
+                suffix = f" ({', '.join(final_notes)})" if final_notes else ""
                 article_log_session.finish(
                     status="invalid_response" if violations else "succeeded",
                     model_name=model_name,
@@ -2229,11 +2495,7 @@ class AiGenerationService:
                     error_code="ARTICLE_BANNED_WORDS" if violations else None,
                     error_message=review_messages[0][:500] if violations else None,
                     cache_hit=cached_entry is not None,
-                    final_detail=(
-                        f"{word_count} words (LocalAI fallback)"
-                        if used_fallback
-                        else f"{word_count} words"
-                    ),
+                    final_detail=f"{word_count} words{suffix}",
                 )
             else:
                 self.ai_repo.create_log(
@@ -2276,6 +2538,7 @@ class AiGenerationService:
                         "progress": 100,
                         "article_id": article.id,
                         "word_count": word_count,
+                        "length_rework_attempts": rework_attempts,
                         "cache_hit": cached_entry is not None,
                         "provider_type": getattr(provider, "provider_type", "gemini"),
                         "banned_word_violations": violations,

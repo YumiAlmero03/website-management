@@ -264,6 +264,15 @@ class FacebookPagesAdapter(BasePublisherAdapter):
             },
         )
         if page_resp.status_code != 200:
+            err_body = page_resp.text or ""
+            if page_id == "me" and "nonexisting field (category)" in err_body:
+                raise PublisherError(
+                    "No Facebook Page is selected yet, or the token is a personal User Access "
+                    "Token instead of a Facebook Page Access Token. Select a managed Facebook "
+                    "Page from the Target dropdown first (or paste a Page Access Token).",
+                    error_category="unsupported_account",
+                    code="FB_PAGE_SELECTION_REQUIRED",
+                )
             raise classify_http_failure(page_resp)
         page_data = page_resp.json()
         resolved_id = str(page_data.get("id") or page_id)

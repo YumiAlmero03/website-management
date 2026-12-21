@@ -1118,6 +1118,7 @@ class LocalAiProvider:
             temperature=temperature,
             max_output_tokens=max(2048, min(max_output_tokens, 4096)),
             timeout_seconds=timeout_seconds,
+            enable_thinking=False,
         )
         if not raw:
             raise AiPermanentError(
