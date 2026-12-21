@@ -1079,6 +1079,7 @@ class LocalAiProvider:
         max_output_tokens: int = 1536,
         timeout_seconds: int = 45,
         enable_thinking: bool = False,
+        json_schema: dict[str, Any] | None = None,
     ) -> ProviderGenerationResult:
         """Request structured, local-only Blog Planner analysis."""
         _, result = self._chat_json_with_result(
@@ -1091,6 +1092,7 @@ class LocalAiProvider:
             max_output_tokens=max_output_tokens,
             timeout_seconds=timeout_seconds,
             enable_thinking=enable_thinking,
+            json_schema=json_schema,
         )
         return result
 

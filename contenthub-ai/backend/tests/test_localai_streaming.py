@@ -111,17 +111,19 @@ def test_keyword_read_timeout_is_not_immediately_replayed(monkeypatch: pytest.Mo
     send.assert_called_once()
 
 
-def test_planned_batch_stops_on_first_timeout(
+@pytest.fixture
+def planned_service(
     test_settings: Settings,
     monkeypatch: pytest.MonkeyPatch,
-) -> None:
+) -> research.BlogKeywordResearchService:
     db = Mock()
     db.get.return_value = Website(
         id=1,
         name="Example",
         domain="example.org",
         primary_language="en",
-        planned_keyword_bank=[],
+        keyword_bank=["Existing keyword"],
+        planned_keyword_bank=["Already queued"],
         restricted_keywords=[],
     )
     service = research.BlogKeywordResearchService(db, test_settings)
@@ -135,26 +137,23 @@ def test_planned_batch_stops_on_first_timeout(
         research.SQLAlchemyBannedWordRepository, "list_active_phrases", Mock(return_value=[])
     )
     monkeypatch.setattr(
-        research,
-        "build_website_keyword_inventory",
-        Mock(return_value=research.WebsiteKeywordInventory(website_id=1)),
-    )
-    monkeypatch.setattr(
         service, "_resolve_localai_config", lambda: ("http://localai", "", "m", 300)
     )
-    monkeypatch.setattr(
-        service,
-        "_gather_python_context",
-        Mock(
-            return_value={
-                "research_references": [],
-                "knowledge_summary": "",
-                "gsc_queries": [],
-                "relevant_summaries": [],
-            }
-        ),
-    )
     monkeypatch.setattr(research, "start_ai_prompt_log", Mock())
+    monkeypatch.setattr(
+        research.SQLAlchemyKeywordApprovalRepository,
+        "list_content_keyword_sources",
+        Mock(return_value=[("Page focus", ["Secondary phrase"], ["Scanned phrase"])]),
+    )
+    monkeypatch.setattr(research.SQLAlchemyActivityLogRepository, "create", Mock())
+    return service
+
+
+def test_planned_batch_stops_on_first_timeout(
+    planned_service: research.BlogKeywordResearchService,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = planned_service
     send = Mock(side_effect=AiTransientError("timed out", code="LOCALAI_TIMEOUT"))
     monkeypatch.setattr(LocalAiProvider, "evaluate_blog_context", send)
     with pytest.raises(AiTransientError, match="timed out"):
@@ -162,7 +161,74 @@ def test_planned_batch_stops_on_first_timeout(
     send.assert_called_once()
     assert json.loads(send.call_args.kwargs["user_prompt"])["requested_candidates"] == 4
     assert send.call_args.kwargs["timeout_seconds"] == 300
-    db.commit.assert_not_called()
+    service.db.commit.assert_not_called()
+
+
+def test_python_filters_bank_and_refills_partial_empty_and_duplicate_batches(
+    planned_service: research.BlogKeywordResearchService,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = planned_service
+    site = service.db.get.return_value
+    replies = iter(
+        [
+            {},
+            {"keywords": []},
+            {"keywords": ["  EXISTING-keyword ", "already QUEUED", "Page Focus"]},
+            {"keywords": ["Secondary phrase", "SCANNED-PHRASE", "Fresh Idea", "fresh-idea"]},
+            {"keywords": ["More ideas", "Last idea"]},
+            {"keywords": ["Extra idea", "Excess"]},
+        ]
+    )
+    counts = []
+
+    def respond(**kwargs):
+        text = kwargs["user_prompt"]
+        counts.append(json.loads(text)["requested_candidates"])
+        for omitted in ("Existing keyword", "Already queued", "Page focus", "do_not_reuse"):
+            assert omitted not in text
+        assert kwargs["json_schema"]["required"] == ["keywords"]
+        if len(counts) == 5:
+            # A simultaneous manual edit must displace the pending suggestion.
+            site.keyword_bank.append("Fresh Idea")
+        return Mock(raw_text=json.dumps(next(replies)))
+
+    monkeypatch.setattr(LocalAiProvider, "evaluate_blog_context", Mock(side_effect=respond))
+    monkeypatch.setattr(service, "verify_semantic_uniqueness", Mock(side_effect=AssertionError))
+    result = service.generate_planned_keywords(1, count=3)
+    assert counts == [3, 3, 3, 3, 2, 1]
+    assert result.added == ["More ideas", "Last idea", "Extra idea"]
+    assert site.planned_keyword_bank == ["Already queued", *result.added]
+    assert result.rejected_count == 7
+    assert not result.inventory_warning
+
+
+def test_repeated_empty_results_are_bounded_and_preserve_the_existing_bank(
+    planned_service: research.BlogKeywordResearchService,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    empty = Mock(return_value=[])
+    monkeypatch.setattr(planned_service, "_planned_keyword_batch", empty)
+    result = planned_service.generate_planned_keywords(1)
+    assert result.planned_keywords == ["Already queued"]
+    assert not result.added and result.inventory_warning
+    assert empty.call_count == 12
+
+
+def test_one_category_continues_to_fill_even_after_many_small_replies(
+    planned_service: research.BlogKeywordResearchService,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        research.BlogCategoryService,
+        "list_active_approved",
+        Mock(return_value=[WebsiteBlogCategory(id=1, website_id=1, name="Travel")]),
+    )
+    replies = Mock(side_effect=[[], [], *[[f"Trip {i}"] for i in range(30)]])
+    monkeypatch.setattr(planned_service, "_planned_keyword_batch", replies)
+    result = planned_service.generate_planned_keywords(1, count=30)
+    assert len(set(result.added)) == 30
+    assert replies.call_count == 32
 
 
 def test_planned_keywords_can_run_on_managed_worker(
@@ -180,7 +246,10 @@ def test_planned_keywords_can_run_on_managed_worker(
     repo.control.return_value.paused = False
     repo.website_exists.return_value = True
     repo.rule.return_value = AutomationRule(
-        id=2, kind="planned_keywords_generate", priority=4, max_attempts=3,
+        id=2,
+        kind="planned_keywords_generate",
+        priority=4,
+        max_attempts=3,
     )
     repo.prerequisite_jobs.return_value = []
     queued: dict[str, AutomationJob] = {}

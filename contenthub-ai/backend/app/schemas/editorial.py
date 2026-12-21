@@ -99,6 +99,8 @@ class WeeklyPlanGenerateRequest(BaseModel):
 
 
 class WeeklyPlanGenerateResponse(BaseModel):
+    weekly_plan_id: int | None = None
+    job_ids: list[int] = Field(default_factory=list)
     starts_at: datetime
     ends_at: datetime
     websites_processed: int = 0

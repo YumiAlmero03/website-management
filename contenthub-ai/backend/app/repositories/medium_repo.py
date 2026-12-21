@@ -301,6 +301,7 @@ class MediumRepository:
         lock: bool = False,
         exclude_key_prefix: str | None = None,
         exclude_reservation_id: int | None = None,
+        social_profile_id: int | None = None,
     ) -> list[tuple[str, str, datetime, int]]:
         # The reservation date consumes capacity until publication. A published
         # slot instead counts on the verified or administrator-reported publish date.
@@ -314,6 +315,11 @@ class MediumRepository:
             effective_at,
             MediumReservation.website_id,
         ).where(MediumReservation.medium_id == medium_id, effective_at >= start, effective_at < end)
+        if social_profile_id is not None:
+            stmt = stmt.where(
+                (MediumReservation.social_profile_id == social_profile_id)
+                | MediumReservation.social_profile_id.is_(None)
+            )
         if exclude_key_prefix:
             stmt = stmt.where(~MediumReservation.idempotency_key.startswith(exclude_key_prefix))
         if exclude_reservation_id is not None:

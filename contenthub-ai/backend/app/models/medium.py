@@ -92,12 +92,27 @@ class WebsiteMediumAssignment(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utc_now_naive)
 
 
+class WeeklyPlan(TimestampMixin, Base):
+    __tablename__ = "weekly_plans"
+    __table_args__ = (
+        UniqueConstraint("starts_at", "ends_at", "scope", name="uq_weekly_window_scope"),
+        MYSQL_TABLE_ARGS,
+    )
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    starts_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    ends_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    scope: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    editorial_job_id: Mapped[int | None] = mapped_column(BigInteger)
+
+
 class MediumReservation(TimestampMixin, Base):
     __tablename__ = "medium_publication_reservations"
     __table_args__ = (
         UniqueConstraint("medium_id", "idempotency_key", name="uq_medium_reservation_key"),
         Index("ix_medium_reservations_slots", "medium_id", "post_type", "scheduled_at"),
         Index("ix_medium_reservations_website", "website_id", "scheduled_at"),
+        Index("ix_reservation_profile_time", "social_profile_id", "scheduled_at"),
+        Index("ix_reservation_week", "weekly_plan_id", "generation_job_id"),
         MYSQL_TABLE_ARGS,
     )
 
@@ -113,6 +128,15 @@ class MediumReservation(TimestampMixin, Base):
         nullable=False,
     )
     post_type: Mapped[str] = mapped_column(String(24), nullable=False)
+    social_profile_id: Mapped[int | None] = mapped_column(BigInteger)
+    weekly_plan_id: Mapped[int | None] = mapped_column(ForeignKey("weekly_plans.id"))
+    generation_job_id: Mapped[int | None] = mapped_column(BigInteger)
+    generation_state: Mapped[str | None] = mapped_column(String(32))
+    generation_error: Mapped[str | None] = mapped_column(String(512))
+    social_post_id: Mapped[int | None] = mapped_column(BigInteger)
+    source_item_id: Mapped[int | None] = mapped_column(BigInteger)
+    caption_hash: Mapped[str | None] = mapped_column(String(64))
+    account_key: Mapped[str | None] = mapped_column(String(64))
     scheduled_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     status: Mapped[str] = mapped_column(String(24), nullable=False)
     idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)

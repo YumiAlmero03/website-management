@@ -224,11 +224,11 @@ def test_weekly_social_post_uses_its_own_planned_quota(monkeypatch):
         id=4, status="approved", website_id=2, dedupe_key="test", scheduled_for=_slot(15),
         target_url_with_utm=None, source_url=None, website_content_id=None,
     )
-    target = dict(post=post, profile=SimpleNamespace(medium_id=5), platform=Mock())
+    target = dict(post=post, profile=SimpleNamespace(id=9, medium_id=5), platform=Mock())
     assert service._preflight_medium_reason(**target, external=True) is None
     mediums.check_quota.assert_called_once_with(
         5, 2, "random_post", _slot(15),
-        exclude_key_prefix="social:4:", exclude_reservation_id=8,
+        exclude_key_prefix="social:4:", exclude_reservation_id=8, social_profile_id=9,
     )
     service._reserve_social_medium_slot(
         **target, scheduled_at=_slot(15), planned=True, key_suffix="sched:test",
@@ -237,6 +237,7 @@ def test_weekly_social_post_uses_its_own_planned_quota(monkeypatch):
         5, "weekly_social:test", commit=False,
     )
     mediums.reserve.assert_called_once()
+    assert mediums.reserve.call_args.kwargs["social_profile_id"] == 9
 
 
 def test_ordinary_blog_approval_and_manual_recording_check_the_pinned_match(monkeypatch):

@@ -284,6 +284,7 @@ def test_managed_social_publishing_rejects_wrong_site_and_changed_revision() -> 
         version_number=1,
     )
     service._gather_preflight_context.return_value = {
+        "weekly": False,
         "profile": Mock(),
         "platform": Mock(),
         "connection": Mock(),

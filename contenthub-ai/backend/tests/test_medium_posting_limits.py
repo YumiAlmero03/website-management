@@ -50,6 +50,7 @@ def test_simplified_posting_input_requires_an_unambiguous_pair(changes: dict) ->
 def _mocked_medium_service(medium: Medium | None = None) -> MediumService:
     service = MediumService(Mock(spec=Session))
     service.repo = Mock()
+    service.repo.existing_social_medium.return_value = None
     service.repo.platform.return_value = MediumPlatform(
         id=4, category="social", key="facebook", name="Facebook", is_active=True,
     )
@@ -215,8 +216,9 @@ def test_advisory_reservation_lookup_does_not_take_mysql_gap_lock() -> None:
     assert locking_query.get_execution_options()["populate_existing"] is True
 
 
-def test_planned_offset_accounts_for_matching_post_type_across_websites() -> None:
+def test_editorial_planned_offset_accounts_for_matching_post_type_across_websites() -> None:
     service = _mocked_medium_service(Medium(id=9, platform_id=4, is_active=True, is_archived=False))
+    service.repo.platform.return_value.category = "editorial"
     service.repo.reservation_by_key.return_value = None
     when = datetime(2026, 12, 3, 3)
     service.repo.reservations_for_window.return_value = [

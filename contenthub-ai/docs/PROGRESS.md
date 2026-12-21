@@ -7,11 +7,23 @@
 - **Phase 3 Formal QA Audit:** **PASS** — see [docs/PHASE_3_VERIFICATION.md](./PHASE_3_VERIFICATION.md) (verified live Gemini `gemini-3.5-flash-lite`, live LocalAI `:8081` reasoning-model keyword refinement fix + offline fallback, isolated MySQL `8.0.45` E2E cache/draft/Resource Guardian flow, `86` backend tests + `22` Vitest tests + authenticated headless Chrome walkthrough).
 
 ## Completed Tasks
+### Social weekly plans by website and account (2026-12-18)
+
+- **Editorial Planner** reserves gaps per website, medium, social account, type and Manila date. It sends small batches to the shared MySQL worker and restores progress on reload. The calendar supports retrying one unfinished post. Editorial preparation runs in the worker and Manual limits are unchanged.
+- Migration `20261218_0038` adds weekly plan records and links reservations to their generation jobs, evidence and drafts. Configured profiles can receive drafts. External publication requires a verified connection and the exact approved revision.
+- Python checks capacity, URLs, content IDs, dates and duplicate captions. LocalAI checks backlink relevance and helps refresh shared source records. Gemini can write several final captions in one request. `WEEKLY_SOCIAL_BATCH_SIZE` defaults to five and model limits can reduce the request size.
+- Backend suite passed 530 tests with 33 database-dependent skips. A separate MySQL 8.4 run passed all eight weekly planner tests with simulated model responses. The two-site test reserved 42 backlink and 28 random slots, a repeat added zero, and a third account added 35. Tests also covered existing approved work, shared page limits, partial retries, cached research, expired leases and publication safeguards. Frontend type checking, 93 tests, the Nuxt build, Ruff and Git whitespace checks passed.
+- The development Docker stack uses the new migration. A read-only capacity check for December 21–27 returned 35 slots for each of two configured Facebook pages. No live weekly generation or publication was requested during verification.
+
+To verify manually, open **Editorial Planner**, select an empty future week and **All websites**, then choose **Generate Weekly Plan**. Check the Social totals, reload the page and repeat generation. Existing slots should retain their IDs and content. Review one draft, and retry one waiting slot after its evidence becomes available. See [Medium management](MEDIUM_MANAGEMENT.md) and [Automation Engine](AUTOMATION_ENGINE.md).
+
 ### Docker CPU inference and keyword generation (2026-12-18)
 
 - LocalAI generation uses the saved provider timeout or the configured environment fallback. Streaming chat completions keep the connection alive while data arrives. The client checks completion, captures token usage, and rejects interrupted streams.
 - Structured schedule and listing selection sends common fields once and requests integer indices. Python maps selections to the original records and validates them.
 - With managed schedules enabled, **Generate 10 Keywords** queues a single job in the existing worker. The page follows that job. Batch size accounts for the number of categories and a transient model outage stops further category calls.
+- Planned keyword generation requests short lists of phrases from LocalAI. Python checks each normalized phrase against the website's current Keyword Bank, target keywords, planned keywords and this batch. It rechecks after each model call, rotates categories and requests replacements until the target is met. After 6–12 consecutive rounds without progress, it returns any new phrases with a warning. The provider receives no bank or rejection list for these requests.
+- Category discovery keeps rejected categories out of the prompt and still protects existing rows in Python. A response can now reference all 30 source candidates. Both previously rejected category responses passed validation. A read-only Docker test with Qwen3 4B produced 10 distinct keywords in 28.5 seconds, with no matches in the existing bank. A separate schedule extraction completed in 132.5 seconds.
 - Updated the [Docker guide](LOCALAI_DOCKER_SETUP.md) and [troubleshooting steps](LOCALAI_TROUBLESHOOTING.md). The installer preserves registered models, supports Qwen3 4B and Qwen2.5 3B, and checks JSON inference. Native aaPanel setup uses a loopback endpoint for a Docker-hosted model.
 
 ### Docker LocalAI Integration & Centralized Web Fetch (2026-12-16)

@@ -13,6 +13,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import ConflictError, NotFoundError, ValidationAppError
+from app.core.social_identity import normalize_social_platform_key as _normalize_social_platform_key
 from app.models.base import ensure_utc, utc_now_naive
 from app.models.medium import (
     Medium,
@@ -77,13 +78,6 @@ def _first_line_title(raw: str | None, fallback: str, max_len: int = 120) -> str
                 return cleaned
             return cleaned[: max_len - 1].rstrip() + "…"
     return fallback
-
-
-def _normalize_social_platform_key(key: str) -> str:
-    lowered = key.strip().lower()
-    return {"custom_social": "custom", "x": "twitter", "x_twitter": "twitter"}.get(
-        lowered, lowered
-    )
 
 
 def _utc_naive(dt: datetime) -> datetime:
@@ -716,6 +710,7 @@ class MediumService:
         *,
         exclude_key_prefix: str | None = None,
         exclude_reservation_id: int | None = None,
+        social_profile_id: int | None = None,
     ) -> None:
         if post_type not in POST_TYPES:
             raise ValidationAppError("Choose a backlink or random posting type.")
@@ -732,6 +727,7 @@ class MediumService:
             medium_id, win_start, win_end,
             exclude_key_prefix=exclude_key_prefix,
             exclude_reservation_id=exclude_reservation_id,
+            social_profile_id=social_profile_id if platform.category == "social" else None,
         )
         self._ensure_quota_available(
             medium=medium,
@@ -796,6 +792,8 @@ class MediumService:
         commit: bool = False,
         allow_existing: bool = True,
         planned_slot_offset: int | None = None,
+        social_profile_id: int | None = None,
+        social_post_id: int | None = None,
     ) -> MediumReservation:
         if post_type not in POST_TYPES:
             raise ValidationAppError("Choose a backlink or random posting type.")
@@ -837,7 +835,10 @@ class MediumService:
         day = instant.replace(tzinfo=UTC).astimezone(MANILA).date()
         bounds = _bounds(day)
         win_start, win_end = _reservation_window(bounds)
-        rows = self.repo.reservations_for_window(medium_id, win_start, win_end, lock=True)
+        rows = self.repo.reservations_for_window(
+            medium_id, win_start, win_end, lock=True,
+            social_profile_id=social_profile_id if platform.category == "social" else None,
+        )
         if planned_slot_offset is not None:
             day_start, day_end = bounds[:2]
             used_today = [
@@ -872,6 +873,8 @@ class MediumService:
             scheduled_at=instant,
             status="planned" if planned else "reserved",
             idempotency_key=idempotency_key,
+            social_profile_id=social_profile_id,
+            social_post_id=social_post_id,
         )
         self.db.add(row)
         self.db.flush()
@@ -932,8 +935,14 @@ class MediumService:
             )
         bounds = _bounds(due_day)
         win_start, win_end = _reservation_window(bounds)
-        rows = self.repo.reservations_for_window(medium_id, win_start, win_end, lock=True)
-        targets: list[tuple[Medium | WebsiteMediumAssignment, int | None]] = [(medium, None)]
+        social = platform.category == "social"
+        rows = self.repo.reservations_for_window(
+            medium_id, win_start, win_end, lock=True,
+            social_profile_id=row.social_profile_id if social else None,
+        )
+        targets: list[tuple[Medium | WebsiteMediumAssignment, int | None]] = [
+            (medium, website_id if social else None)
+        ]
         if allocation is not None:
             targets.append((allocation, website_id))
         for caps, site in targets:
@@ -1026,6 +1035,7 @@ class MediumService:
             win_end,
             lock=True,
             exclude_reservation_id=row.id,
+            social_profile_id=row.social_profile_id if platform.category == "social" else None,
         )
         self._ensure_quota_available(
             medium=medium,

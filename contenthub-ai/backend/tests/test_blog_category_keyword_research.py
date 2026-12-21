@@ -1229,16 +1229,10 @@ def test_generate_10_planned_keywords_uses_localai_categories_and_blocks_used_pa
         lambda _self, **_kw: None,
     )
 
-    def fake_inventory(_db: Any, _site: Any, **_kw: Any) -> WebsiteKeywordInventory:
-        inv = WebsiteKeywordInventory(website_id=1)
-        inv.register_blocked("existing page kw", "Existing game page focus keyphrase")
-        inv.register_blocked("existing target kw", "Website target keyword")
-        inv.register_blocked("existing bank kw", "Website keyword bank")
-        return inv
-
     monkeypatch.setattr(
-        "app.services.editorial.blog_keyword_research.build_website_keyword_inventory",
-        fake_inventory,
+        "app.services.editorial.blog_keyword_research."
+        "SQLAlchemyKeywordApprovalRepository.list_content_keyword_sources",
+        lambda _self, _site_id: [("existing page kw", [], [])],
     )
 
     casino_pool = [
@@ -1260,11 +1254,11 @@ def test_generate_10_planned_keywords_uses_localai_categories_and_blocks_used_pa
         _make_candidate(11, "cluster pays slot grid rules"),
     ]
 
-    def fake_research(**kwargs: Any) -> tuple[list[LocalAiKeywordCandidate], str | None]:
+    def fake_research(**kwargs: Any) -> list[str]:
         cat = kwargs["category"]
-        return (list(casino_pool) if cat.id == 10 else list(slots_pool), None)
+        return [item.primary_keyword for item in (casino_pool if cat.id == 10 else slots_pool)]
 
-    monkeypatch.setattr(svc, "research_for_category", fake_research)
+    monkeypatch.setattr(svc, "_planned_keyword_batch", fake_research)
     monkeypatch.setattr(svc, "_resolve_localai_config", lambda: ("http://localai", "", "m", 60))
 
     result = svc.generate_planned_keywords(1, count=10, user_id=1)

@@ -61,6 +61,7 @@ export interface WeeklyPlannerBounds {
 }
 
 export interface WeeklyPlannerCard {
+  slot?: WeeklySlot
   uid: string
   sourceKind: 'editorial_topic' | 'social_post' | 'manual_task'
   sourceId: number
@@ -73,6 +74,8 @@ export interface WeeklyPlannerCard {
   platformName: string
   platformKey: string | null
   accountName: string
+  accountIdentifier: string | null
+  accountUrl: string | null
   contentType: PlannerContentType
   contentTypeLabel: 'Backlink' | 'Random'
   targetWebsiteName: string | null
@@ -188,6 +191,42 @@ export function resolveTargetWebsiteName(
     return host
   }
   return fallbackWebsiteName
+}
+
+export function formatAccountIdentifier(
+  url: string | null | undefined,
+  externalAccountId?: string | null,
+  category?: MediumCategory,
+): string | null {
+  const rawUrl = (url || '').trim()
+  if (rawUrl) {
+    try {
+      const parsed = new URL(rawUrl.includes('://') ? rawUrl : `https://${rawUrl}`)
+      const host = parsed.hostname.replace(/^www\./, '')
+      const segments = parsed.pathname.split('/').map(s => s.trim()).filter(Boolean)
+      const isSocial = category === 'social'
+        || /(facebook|fb|instagram|x|twitter|tiktok|youtube|linkedin|threads|pinterest|reddit|telegram|t)\./i.test(host)
+      if (isSocial && segments.length > 0) {
+        const first = segments[0]!
+        if (!['profile.php', 'pages', 'p', 'share', 'watch'].includes(first.toLowerCase())) {
+          const handle = first.startsWith('@') ? first : `@${first}`
+          return handle
+        }
+        if (segments.length > 1 && first.toLowerCase() === 'pages') {
+          return `@${segments[1]}`
+        }
+        const idParam = parsed.searchParams.get('id')
+        if (idParam) return `ID: ${idParam}`
+      }
+      const pathPreview = segments.length > 0 ? `/${segments[0]}` : ''
+      return `${host}${pathPreview}`
+    }
+    catch {
+      return rawUrl
+    }
+  }
+  const ext = (externalAccountId || '').trim()
+  return ext ? `ID: ${ext}` : null
 }
 
 function resolveMediumForCard(
@@ -308,6 +347,8 @@ export function mapTopicToPlannerCard(
     platformName: medium?.platform_name ?? 'Website Blog',
     platformKey: medium?.platform_key ?? null,
     accountName: medium?.account_name ?? (isBacklink ? `${website.name} Editorial` : 'Random Editorial'),
+    accountIdentifier: formatAccountIdentifier(medium?.profile_url, null, category),
+    accountUrl: medium?.profile_url ?? null,
     contentType,
     contentTypeLabel: isBacklink ? 'Backlink' : 'Random',
     targetWebsiteName: isBacklink ? resolveTargetWebsiteName(topic.target_url, websites, website.name) : null,
@@ -354,13 +395,19 @@ export function mapSocialPostToPlannerCard(
     sourceId: post.id,
     articleId: null,
     websiteId: post.website_id,
-    websiteName: isBacklink ? siteName : 'Random',
+    websiteName: siteName,
     mediumId: matchedMedium?.id ?? post.medium_id ?? null,
     category: 'social',
     categoryLabel: 'Social',
     platformName: matchedMedium?.platform_name ?? platformName,
     platformKey: post.platform_key,
-    accountName: matchedMedium?.account_name ?? accountName,
+    accountName,
+    accountIdentifier: formatAccountIdentifier(
+      post.social_profile_url ?? matchedMedium?.profile_url,
+      post.social_external_account_id,
+      'social',
+    ),
+    accountUrl: post.social_profile_url ?? matchedMedium?.profile_url ?? null,
     contentType: isBacklink ? 'backlink' : 'random',
     contentTypeLabel: isBacklink ? 'Backlink' : 'Random',
     targetWebsiteName: isBacklink ? resolveTargetWebsiteName(targetUrl, websites, siteName) : null,
@@ -405,6 +452,8 @@ export function mapManualTaskToPlannerCard(
     platformName,
     platformKey: matchedMedium?.platform_key ?? null,
     accountName: matchedMedium?.account_name ?? task.account_name,
+    accountIdentifier: formatAccountIdentifier(matchedMedium?.profile_url, null, category),
+    accountUrl: matchedMedium?.profile_url ?? null,
     contentType: isBacklink ? 'backlink' : 'random',
     contentTypeLabel: isBacklink ? 'Backlink' : 'Random',
     targetWebsiteName: isBacklink ? resolveTargetWebsiteName(task.target_url, websites, siteName) : null,
@@ -454,12 +503,68 @@ export function groupCardsByDay(cards: WeeklyPlannerCard[], days: WeekDaySlot[])
   }
 }
 
-export function isCardRemovable(card: Pick<WeeklyPlannerCard, 'statusBucket'>): boolean {
-  return card.statusBucket !== 'published'
+export interface WeeklySlot {
+  id: number
+  weekly_plan_id: number
+  social_post_id: number | null
+  medium_id: number
+  website_id: number
+  account_name: string
+  account_url?: string | null
+  external_account_id?: string | null
+  scheduled_at: string
+  content_type: 'backlink_post' | 'random_post'
+  status: string
+  approval_status?: string | null
+  publishing_status?: string | null
+  error: string | null
+  job_id: number
 }
 
-export function isCardMovable(card: Pick<WeeklyPlannerCard, 'statusBucket' | 'rawStatus'>): boolean {
-  return card.statusBucket !== 'published' && card.rawStatus !== 'publishing'
+export function weeklyGenerationCounts(slots: WeeklySlot[]) {
+  const generated = slots.filter(s => s.social_post_id !== null).length
+  return {
+    planned: slots.length,
+    generated,
+    queued: slots.filter(s => s.status === 'queued').length,
+    failed: slots.filter(s => s.status === 'failed').length,
+    deferred: slots.filter(s => s.status === 'deferred').length,
+    remaining: slots.filter(s => !s.social_post_id && s.status !== 'cancelled').length,
+  }
+}
+
+export function slotCard(slot: WeeklySlot, websites: Website[], mediums: Medium[]): WeeklyPlannerCard {
+  const site = websites.find(x => x.id === slot.website_id)?.name ?? `Website #${slot.website_id}`
+  const medium = mediums.find(x => x.id === slot.medium_id)
+  const backlink = slot.content_type === 'backlink_post'
+  const publication = slot.social_post_id ? normalizeSocialStatus({
+    status: slot.approval_status ?? 'pending_review',
+    publishing_status: slot.publishing_status ?? 'unscheduled',
+  }) : null
+  return {
+    uid: `reservation-${slot.id}`, sourceKind: 'social_post', sourceId: slot.social_post_id ?? 0,
+    slot, websiteId: slot.website_id, mediumId: slot.medium_id, articleId: null,
+    websiteName: site, accountName: slot.account_name,
+    accountIdentifier: formatAccountIdentifier(slot.account_url ?? medium?.profile_url, slot.external_account_id, 'social'),
+    accountUrl: slot.account_url ?? medium?.profile_url ?? null,
+    category: 'social', categoryLabel: 'Social',
+    platformName: medium?.platform_name ?? 'Social', platformKey: medium?.platform_key ?? null,
+    contentType: backlink ? 'backlink' : 'random', contentTypeLabel: backlink ? 'Backlink' : 'Random',
+    targetWebsiteName: backlink ? site : null, targetUrl: null, backlinkTier: null,
+    title: slot.error || (slot.social_post_id ? 'Open post' : 'Waiting for draft'),
+    scheduledAtIso: slot.scheduled_at, dateKey: toManilaDateKey(slot.scheduled_at),
+    timeLabel: formatCardTimeManila(slot.scheduled_at), rawStatus: slot.status,
+    statusBucket: publication?.bucket ?? (['failed', 'cancelled'].includes(slot.status) ? 'failed' : 'pending_review'),
+    statusLabel: publication?.label ?? slot.status.replaceAll('_', ' '), approvable: false,
+  }
+}
+
+export function isCardRemovable(card: Pick<WeeklyPlannerCard, 'statusBucket' | 'slot'>): boolean {
+  return !card.slot && card.statusBucket !== 'published'
+}
+
+export function isCardMovable(card: Pick<WeeklyPlannerCard, 'statusBucket' | 'rawStatus' | 'slot'>): boolean {
+  return !card.slot && card.statusBucket !== 'published' && card.rawStatus !== 'publishing'
 }
 
 export function moveCardToDateInList(
@@ -489,6 +594,7 @@ export function summarizeCardCounts(cards: WeeklyPlannerCard[]): PlannerStatusCo
     failed: 0,
   }
   for (const card of cards) {
+    if (card.slot && !card.slot.social_post_id && card.statusBucket !== 'failed') continue
     counts[card.statusBucket] += 1
   }
   return counts

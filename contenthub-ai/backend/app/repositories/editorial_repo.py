@@ -144,6 +144,7 @@ class EditorialRepositoryProtocol(Protocol):
         since: datetime,
         *,
         publication_at: datetime | None = None,
+        social_profile_id: int | None = None,
     ) -> list[ContentSourceItem]: ...
     def get_source_item(self, item_id: int) -> ContentSourceItem | None: ...
     def destination_instructions(self, topic: EditorialTopic) -> dict[str, Any] | None: ...
@@ -726,6 +727,7 @@ class SQLAlchemyEditorialRepository:
         since: datetime,
         *,
         publication_at: datetime | None = None,
+        social_profile_id: int | None = None,
     ) -> list[ContentSourceItem]:
         used = (
             select(EditorialTopic.id)
@@ -740,6 +742,7 @@ class SQLAlchemyEditorialRepository:
             .join(SocialProfile, SocialPost.social_profile_id == SocialProfile.id)
             .where(
                 SocialProfile.medium_id == medium_id,
+                SocialProfile.id == social_profile_id if social_profile_id else True,
                 SocialPost.status != "archived",
                 SocialPost.match_reference["source_item_id"].as_integer() == ContentSourceItem.id,
             )

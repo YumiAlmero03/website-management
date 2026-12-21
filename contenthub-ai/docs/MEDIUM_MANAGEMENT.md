@@ -1,8 +1,9 @@
 # Medium management
 
-Open **Mediums** and choose **Editorial**, **Social**, or **Manual**. A medium
-represents one account. Create separate accounts for each WordPress site,
-Facebook page, or Telegraph identity. Use **Manage platforms** to add a
+Open **Mediums** and choose **Editorial**, **Social**, or **Manual**. Use
+one Social medium per platform and link the website profiles for each page
+or account. Keep separate accounts for each WordPress site or Telegraph
+identity. Use **Manage platforms** to add a
 platform option. An added platform is available for organization and manual
 work. An unattended integration requires a supported adapter and verification.
 
@@ -15,8 +16,8 @@ destinations show a **Manual** tag and use the posting task workflow.
 
 Set a count and choose **Daily**, **Weekly**, or **Monthly** for each post
 type. For example, set one backlink post daily and three random posts weekly.
-Zero disables the corresponding post type. Website allocations can further
-limit each website's share of the account.
+Zero disables the corresponding post type. Website allocations can impose
+additional limits. Editorial and Manual accounts keep their existing limits.
 
 When an older account has more than one limit for a post type, **Review
 required** shows the saved limits. Those limits continue to apply until you
@@ -24,10 +25,43 @@ choose a replacement. Editing the account's other fields keeps them in place.
 
 The planner spreads the weekly count from Monday through Sunday and the
 monthly count across the actual days of the month. Asia/Manila defines these
-boundaries. Planned and reserved slots hold capacity. Failed and cancelled
-work release capacity. Published counts
+boundaries. Planned and reserved slots hold capacity. A failed draft keeps
+its planned slot for retry. Cancelled publication reservations release
+capacity. Published counts
 use the recorded publication time. Manual email completion uses the slot and
 has a separate completed count when there is no public publication URL.
+
+## Social weekly planning
+
+**Generate Weekly Plan** applies each Social target to every eligible
+website and account pair. A website can have several accounts on one
+platform. Profiles must be linked, active and enabled for generation.
+Configured API profiles can receive drafts before connection verification.
+Manual publishing profiles can also receive drafts. Archived and disabled
+destinations are skipped.
+
+For example, three daily backlinks and two daily random posts produce 35
+slots per connection in a full week. Two connections produce 42 backlink
+and 28 random slots. Weekly and monthly targets use the full calendar
+period, so a week crossing a month boundary includes only its share of
+each month. Existing planned, queued, scheduled and published work reduces
+the available capacity.
+
+Repeated links to the same account on one website count once. The planner
+uses the provider target or account ID, then profile URL, then profile ID.
+Keep the provider identity consistent across websites. For a shared page,
+the planner interleaves the websites, applies the lowest active daily limit
+and longest minimum interval, and checks publication history before posting.
+
+In **Editorial Planner**, select a future week and **All websites**, then
+click **Generate Weekly Plan**. The seven columns show the site, platform,
+account, type, time and status. You can leave the page and return to see
+progress. Repeat the action after linking a new account to fill gaps.
+For **Awaiting Source Update**, refresh the assigned source or provide
+approved pages and keywords. Use **Retry post** for a single future slot.
+Review and approve each draft before scheduling. Only verified integrations
+can publish externally. Publication URLs and Backlink Bank updates follow
+the existing publishing workflow.
 
 ## Editorial destinations
 

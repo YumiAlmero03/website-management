@@ -1,3 +1,4 @@
+from datetime import datetime
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Body, Depends, Query, Request, Response, status
@@ -194,6 +195,30 @@ def generate_weekly_plan_unified(
         user_id=admin.user.id,
     )
     return WeeklyPlanGenerateResponse.model_validate(result)
+
+
+@router.get("/weekly-plans/progress")
+def weekly_progress(
+    starts_at: datetime, ends_at: datetime,
+    _admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    service: Annotated[EditorialService, Depends(get_editorial_service)],
+    website_id: int | None = None,
+) -> dict:
+    from app.services.editorial.weekly_planning import WeeklyPlanning
+
+    return WeeklyPlanning(service).progress(
+        service._to_utc_naive(starts_at), service._to_utc_naive(ends_at), website_id
+    )
+
+
+@router.post("/weekly-plans/slots/{slot_id}/retry", dependencies=[Depends(require_csrf)])
+def retry_weekly_slot(
+    slot_id: int, admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    service: Annotated[EditorialService, Depends(get_editorial_service)],
+) -> dict:
+    from app.services.editorial.weekly_planning import WeeklyPlanning
+
+    return WeeklyPlanning(service).retry(slot_id, admin.user.id)
 
 
 @router.post(

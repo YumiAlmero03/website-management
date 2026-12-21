@@ -35,7 +35,10 @@ from app.repositories.ai_repo import AiRepositoryProtocol
 from app.repositories.content_repo import ContentRepositoryProtocol
 from app.repositories.keyword_approval_repo import KeywordApprovalRepositoryProtocol
 from app.repositories.media_repo import MediaRepositoryProtocol
-from app.repositories.publishing_repo import PublishingRepositoryProtocol
+from app.repositories.publishing_repo import (
+    PublishingRepositoryProtocol,
+    SQLAlchemyPublishingRepository,
+)
 from app.repositories.social_post_repo import SocialPostRepositoryProtocol
 from app.repositories.social_profile_repo import SocialProfileRepositoryProtocol
 from app.repositories.website_repo import WebsiteRepositoryProtocol
@@ -236,6 +239,7 @@ class PublishingService:
                 self._social_post_type(post),
                 check_at,
                 exclude_key_prefix=f"social:{post.id}:",
+                social_profile_id=profile.id,
                 exclude_reservation_id=(
                     weekly.id if weekly and weekly.status in {"planned", "reserved"} else None
                 ),
@@ -278,6 +282,8 @@ class PublishingService:
             when_aware,
             f"{prefix}{key_suffix}",
             planned=planned,
+            social_profile_id=profile.id,
+            social_post_id=post.id,
             commit=True,
         )
         return reservation.id
@@ -627,7 +633,9 @@ class PublishingService:
         existing_pub = self.pub_repo.get_latest_published_for_post(post.id)
         active_job = self.pub_repo.get_active_job_for_post(post.id)
         now = utc_now_naive()
-        day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        from app.services.medium_scheduling import MANILA, calendar_period_window
+
+        day_start, _ = calendar_period_window(ensure_utc(now).astimezone(MANILA).date(), "daily")
         daily_count = (
             self.pub_repo.count_published_for_profile_since(profile.id, day_start)
             if profile
@@ -636,7 +644,24 @@ class PublishingService:
         latest_profile_pub = (
             self.pub_repo.get_latest_for_profile(profile.id) if profile else None
         )
+        shared_reason = None
+        weekly = isinstance(self.pub_repo, SQLAlchemyPublishingRepository) and (
+            self.pub_repo.weekly_draft(post.id)
+        )
+        verification = None
+        if weekly and (
+            not connection or connection.connection_status not in {"connected", "expiring_soon"}
+        ):
+            verification = "Verify this account before publishing a weekly draft via API."
+        if (profile and profile.medium_id
+                and isinstance(self.pub_repo, SQLAlchemyPublishingRepository)):
+            shared_reason = self.pub_repo.shared_account_reason(
+                profile, connection, post, day_start, now
+            )
         return {
+            "weekly": weekly,
+            "verification": verification,
+            "shared_reason": shared_reason,
             "website": website,
             "profile": profile,
             "platform": platform,
@@ -673,7 +698,9 @@ class PublishingService:
             active_job=ctx["active_job"],
             daily_published_count=ctx["daily_count"],
             latest_profile_publication=ctx["latest_profile_pub"],
-            medium_block_reason=self._preflight_medium_reason(
+            medium_block_reason=(
+                ctx["verification"] if profile and profile.publishing_method == "api" else None
+            ) or ctx["shared_reason"] or self._preflight_medium_reason(
                 post=post,
                 profile=profile,
                 platform=platform,
@@ -782,7 +809,8 @@ class PublishingService:
             active_job=ctx["active_job"],
             daily_published_count=ctx["daily_count"],
             latest_profile_publication=ctx["latest_profile_pub"],
-            medium_block_reason=self._preflight_medium_reason(
+            medium_block_reason=ctx["verification"] or ctx["shared_reason"]
+            or self._preflight_medium_reason(
                 post=post,
                 profile=profile,
                 platform=platform,
@@ -910,6 +938,8 @@ class PublishingService:
             existing_published_record=ctx["existing_pub"],
             active_job=check_active_job,
             medium_block_reason=(
+                ctx["verification"] if profile and profile.publishing_method == "api" else None
+            ) or (
                 self.profile_repo.medium_block_reason(
                     profile, external=profile.publishing_method == "api"
                 )
@@ -1392,7 +1422,8 @@ class PublishingService:
         profile: SocialProfile | None = ctx["profile"]
         platform: Platform | None = ctx["platform"]
         conn: SocialProfileConnection | None = ctx["connection"]
-        if automation_website_id is not None:
+        weekly_api = ctx["weekly"] and claimed.publishing_method == "api"
+        if automation_website_id is not None or weekly_api:
             revision = (
                 self.post_repo.get_revision_by_id(claimed.approved_revision_id)
                 if claimed.approved_revision_id else None
@@ -1401,7 +1432,13 @@ class PublishingService:
                 revision is None or revision.social_post_id != post.id
                 or revision.version_number != post.current_version
                 or claimed.approved_revision_id != post.approved_revision_id
-                or claimed.website_id != automation_website_id
+                or (automation_website_id is not None
+                    and claimed.website_id != automation_website_id)
+                or (weekly_api and (
+                    revision.caption != post.caption or revision.title != post.title
+                    or revision.assembled_content != assemble_publish_caption(post)
+                    or revision.assembled_content != post.assembled_content
+                ))
                 or claimed.website_id != post.website_id or not profile
                 or post.social_profile_id != profile.id or profile.platform_id != post.platform_id
                 or claimed.social_profile_id != profile.id or profile.website_id != post.website_id
@@ -1446,7 +1483,7 @@ class PublishingService:
             active_job=None,
             daily_published_count=ctx["daily_count"],
             latest_profile_publication=ctx["latest_profile_pub"],
-            medium_block_reason=(
+            medium_block_reason=ctx["shared_reason"] or (
                 self.profile_repo.medium_block_reason(
                     profile, external=claimed.publishing_method == "api"
                 )

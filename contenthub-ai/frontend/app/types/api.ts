@@ -1192,6 +1192,8 @@ export interface SocialPostItem {
   focus_keyphrase: string | null
   social_profile_id: number
   social_profile_name: string | null
+  social_profile_url?: string | null
+  social_external_account_id?: string | null
   medium_id?: number | null
   publishing_method: 'manual' | 'api' | string | null
   platform_id: number

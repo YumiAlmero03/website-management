@@ -184,6 +184,8 @@ class SocialPostService:
             focus_keyphrase=kw.focus_keyphrase if kw else None,
             social_profile_id=row.social_profile_id,
             social_profile_name=profile.profile_name if profile else None,
+            social_profile_url=profile.profile_url if profile else None,
+            social_external_account_id=profile.external_account_id if profile else None,
             medium_id=profile.medium_id if profile else None,
             publishing_method=profile.publishing_method if profile else None,
             platform_id=row.platform_id,

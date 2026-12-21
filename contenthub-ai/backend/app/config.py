@@ -166,6 +166,7 @@ class Settings(BaseSettings):
     automation_lease_seconds: int = Field(default=90, ge=30, le=900)
     automation_history_retention_days: int = Field(default=7, ge=7, le=3650)
     automation_max_ai_jobs: int = Field(default=1, ge=1, le=4)
+    weekly_social_batch_size: int = Field(default=5, ge=1, le=5)
     automation_max_playwright_jobs: int = Field(default=1, ge=1, le=4)
     automation_index_monitoring_days: int = Field(default=30, ge=1, le=365)
     automation_index_daily_limit: int = Field(default=200, ge=1, le=2000)

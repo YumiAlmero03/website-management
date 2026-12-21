@@ -183,11 +183,14 @@ class ExtractedCategoryCandidate:
             self.sample_urls.append(url[:300])
 
 
+_MAX_CATEGORY_CANDIDATES = 30
+
+
 class _LocalAiCategoryDecision(BaseModel):
     name: str = Field(min_length=2, max_length=150)
     description: str = Field(default="", max_length=500)
     relevant: bool = True
-    source_candidates: list[str] = Field(default_factory=list, max_length=10)
+    source_candidates: list[str] = Field(default_factory=list, max_length=_MAX_CATEGORY_CANDIDATES)
     reason: str = Field(default="", max_length=300)
 
 
@@ -554,7 +557,6 @@ class BlogCategoryService:
         candidates: list[ExtractedCategoryCandidate],
         *,
         existing_manual: list[str],
-        existing_rejected: list[str],
     ) -> tuple[list[_LocalAiCategoryDecision], bool]:
         if not candidates:
             return [], False
@@ -568,7 +570,6 @@ class BlogCategoryService:
             "brand_description": sanitize_untrusted_text(site.brand_description or "")[:600],
             "target_audience": sanitize_untrusted_text(site.target_audience or "")[:300],
             "existing_manual_categories": existing_manual[:20],
-            "rejected_categories_do_not_suggest": existing_rejected[:20],
             "candidate_categories": [
                 {
                     "name": sanitize_untrusted_text(c.name)[:100],
@@ -576,7 +577,7 @@ class BlogCategoryService:
                     "occurrences": c.occurrences,
                     "sample_urls": c.sample_urls[:3],
                 }
-                for c in candidates[:30]
+                for c in candidates[:_MAX_CATEGORY_CANDIDATES]
             ],
         }
         system_instruction = (
@@ -587,7 +588,6 @@ class BlogCategoryService:
             "Exclude legal/utility/navigation pages (About, Contact, Support, Privacy, Terms, "
             "Login, Register, promos-only pages, pagination, or individual article titles). "
             "Merge duplicates/synonyms into clean Title Case category names. "
-            "Do NOT return categories listed in rejected_categories_do_not_suggest. "
             'Return ONLY valid JSON: {"categories": [{"name": "...", "description": "...", '
             '"relevant": true, "source_candidates": ["..."], "reason": "..."}]}.'
         )
@@ -665,11 +665,6 @@ class BlogCategoryService:
         )
         existing_by_norm = {row.normalized_name: row for row in existing_rows}
         existing_manual = [row.name for row in existing_rows if row.source == "manual"]
-        existing_rejected = [
-            row.name
-            for row in existing_rows
-            if row.approval_status == "rejected" or not row.is_enabled
-        ]
 
         extracted = self.extract_candidates_python(website_id)
         extracted_by_norm = {c.normalized_name: c for c in extracted}
@@ -681,7 +676,6 @@ class BlogCategoryService:
                 site,
                 extracted,
                 existing_manual=existing_manual,
-                existing_rejected=existing_rejected,
             )
 
         to_persist: list[tuple[str, str | None, dict[str, Any]]] = []

@@ -10,6 +10,8 @@ import {
   mapSocialPostToPlannerCard,
   mapTopicToPlannerCard,
   moveCardToDateInList,
+  slotCard,
+  weeklyGenerationCounts,
   summarizeCardCounts,
   WEEKDAY_COLUMNS,
 } from '../app/utils/weeklyPlanner'
@@ -20,6 +22,24 @@ const websites: Pick<Website, 'id' | 'name' | 'domain'>[] = [
   { id: 1, name: 'Web 1', domain: 'web1.example.com' },
   { id: 2, name: 'Web 2', domain: 'web2.example.com' },
 ]
+
+it('restores generation counts and keeps site, account and approval distinct', () => {
+  const slots = ['queued', 'generating', 'pending_review', 'failed', 'deferred',
+    'awaiting_source_update', 'cancelled', 'completed'].map((status, id) => ({
+    id, status, weekly_plan_id: 1, medium_id: 10, website_id: 2, account_name: 'Page 2',
+    scheduled_at: '2027-01-04T01:00:00Z', content_type: 'backlink_post' as const,
+    social_post_id: [2, 7].includes(id) ? id : null, job_id: 1, error: null,
+  }))
+  expect(weeklyGenerationCounts(slots)).toEqual({
+    planned: 8, generated: 2, queued: 1, failed: 1, deferred: 1, remaining: 5,
+  })
+  const card = slotCard(slots[0]!, websites as Website[], [])
+  expect(card).toMatchObject({ accountName: 'Page 2', targetWebsiteName: 'Web 2', approvable: false })
+  expect(isCardMovable(card)).toBe(false)
+  const done = slotCard({ ...slots[7]!, approval_status: 'approved', publishing_status: 'published' },
+    websites as Website[], [])
+  expect(done.statusBucket).toBe('published')
+})
 
 const mediums: Medium[] = [
   {
@@ -235,7 +255,8 @@ describe('Weekly Planner utilities', () => {
 
     expect(randomSocial?.categoryLabel).toBe('Social')
     expect(randomSocial?.mediumId).toBe(12)
-    expect(randomSocial?.websiteName).toBe('Random')
+    expect(randomSocial?.websiteName).toBe('Web 1')
+    expect(randomSocial?.accountName).toBe('Web 1 FB Page')
     expect(randomSocial?.contentType).toBe('random')
     expect(randomSocial?.targetWebsiteName).toBeNull()
     expect(randomSocial?.statusBucket).toBe('scheduled')

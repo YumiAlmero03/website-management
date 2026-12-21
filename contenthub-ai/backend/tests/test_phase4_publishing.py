@@ -606,6 +606,8 @@ def test_publish_confirm_guard_idempotency_timeout_reconcile_and_backoff(
 
     def fb_dynamic_handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
+        if path.endswith("/page_101") and request.url.params.get("fields") == "access_token":
+            return httpx.Response(200, json={"access_token": "fake-page-token"})
         if path.endswith("/page_101"):
             return httpx.Response(
                 200, json={"id": "page_101", "name": "Bygame FB", "category": "Gaming"}

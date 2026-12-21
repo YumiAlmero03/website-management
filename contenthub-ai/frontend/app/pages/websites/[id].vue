@@ -692,9 +692,9 @@ async function generatePlannedKeywords(count = 10) {
       extraNotes.push(`Categories: ${res.categories_used.join(', ')}`)
     }
     if (res.rejected_count > 0) {
-      extraNotes.push(`${res.rejected_count} duplicate/used candidate(s) filtered out`)
+      extraNotes.push(`${res.rejected_count} duplicate or invalid suggestions skipped`)
     }
-    if (res.inventory_warning) {
+    if (res.inventory_warning && !res.message.includes(res.inventory_warning)) {
       extraNotes.push(res.inventory_warning)
     }
     const fullMessage = [res.message, ...extraNotes].filter(Boolean).join(' · ')
@@ -1692,7 +1692,7 @@ onUnmounted(() => {
                 </UBadge>
               </div>
               <p class="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                Future weekly blogs pick from Planned Keywords first (matched to your active Blog Categories). Keywords already used on any page, draft, or slot are blocked.
+                Weekly blogs use planned keywords first. Python skips phrases already in your Keyword Bank or planned list and asks LocalAI for replacements. If repeated attempts find nothing new, you’ll see how many were added.
               </p>
             </div>
             <div class="flex flex-wrap items-center gap-2">

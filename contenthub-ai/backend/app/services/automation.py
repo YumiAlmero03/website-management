@@ -163,6 +163,9 @@ def _active_key(
 ) -> str:
     mode = "dry" if dry_run else "live"
     params = parameters or {}
+    if kind == "weekly_plan" and params.get("weekly_plan_id"):
+        digest = hashlib.sha256(str(params["batch_key"]).encode()).hexdigest()
+        return f"week:{digest}"
     if kind in SOURCE_KINDS and params.get("source_id"):
         return f"source:{mode}:{params['source_id']}"
     if kind in MEDIUM_KINDS and params.get("medium_id"):
@@ -362,7 +365,8 @@ class AutomationService:
         if self.repo.active_job(key):
             return None
         parents = []
-        if website_id and not dry_run and (required := prerequisites(rule.kind)):
+        if (website_id and not dry_run and not (parameters or {}).get("weekly_plan_id")
+                and (required := prerequisites(rule.kind))):
             parents = self.repo.prerequisite_jobs(website_id, required)
         stamp = due.isoformat(timespec="seconds") if due else str(uuid4())
         slot = f"{rule.id}:{stamp}:{key}"
@@ -528,6 +532,15 @@ class AutomationService:
         self.repo.db.commit()
         return job
 
+    def weekly_batch(self, rule: AutomationRule, site_id: int | None,
+                     params: dict[str, Any], actor: str) -> AutomationJob:
+        """Enqueue in the caller's reservation transaction under the global control lock."""
+        job = self._enqueue(rule, site_id, utc_now_naive(), parameters=params,
+                            actor=actor, domain_action=True)
+        if job is None:
+            raise ConflictError("Weekly batch already running.")
+        return job
+
     def get_job(self, job_id: int, *, lock: bool = False) -> AutomationJob:
         job = self.repo.job(job_id, lock=lock)
         if not job:
@@ -558,7 +571,8 @@ class AutomationService:
         elif action == "retry" and job.status in {"failed", "blocked"}:
             if not job.dry_run and control.paused:
                 raise ConflictError("Resume automation before retrying a live job.")
-            if job.website_id and prerequisites(job.kind):
+            if (job.website_id and not (job.parameters or {}).get("weekly_plan_id")
+                    and prerequisites(job.kind)):
                 parents = self.repo.prerequisite_jobs(job.website_id, prerequisites(job.kind))
                 job.prerequisite_ids = [p.id for p in parents]
             key = _active_key(job.kind, job.website_id, job.dry_run, job.parameters)

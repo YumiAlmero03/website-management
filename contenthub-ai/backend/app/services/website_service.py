@@ -84,6 +84,28 @@ def _validate_logo_value(logo_url: str | None) -> str | None:
     return _validate_optional_http_url(cleaned, field_name="logo_url")
 
 
+def collect_keyword_bank(site: Website, repo: KeywordApprovalRepositoryProtocol) -> list[str]:
+    """Use the same source records for the displayed bank and planned keyword checks."""
+    keywords: dict[str, str] = {}
+
+    def add(raw: str | None) -> None:
+        phrase = " ".join(raw.split()) if raw else ""
+        if phrase:
+            keywords.setdefault(phrase.casefold(), phrase)
+
+    for keyword in site.keyword_bank or []:
+        add(keyword)
+    sources = repo.list_content_keyword_sources(site.id)
+    for focus, secondary, _ in sources:
+        add(focus)
+        for keyword in secondary or []:
+            add(keyword)
+    for _, _, extracted in sources:
+        for keyword in extracted or []:
+            add(keyword)
+    return [keywords[key] for key in sorted(keywords)]
+
+
 def _keyword_match_key(raw: str) -> str:
     collapsed = " ".join(str(raw).split()).strip()
     if not collapsed:
@@ -333,24 +355,7 @@ class WebsiteService:
         if site is None:
             raise NotFoundError(f"Website #{website_id} not found.")
 
-        keywords: dict[str, str] = {}
-
-        def add(raw: str | None) -> None:
-            phrase = " ".join(raw.split()) if raw else ""
-            if phrase:
-                keywords.setdefault(phrase.casefold(), phrase)
-
-        for keyword in site.keyword_bank or []:
-            add(keyword)
-        sources = self.keyword_approval_repo.list_content_keyword_sources(website_id)
-        for focus, secondary, _ in sources:
-            add(focus)
-            for keyword in secondary or []:
-                add(keyword)
-        for _, _, extracted in sources:
-            for keyword in extracted or []:
-                add(keyword)
-        return [keywords[key] for key in sorted(keywords)]
+        return collect_keyword_bank(site, self.keyword_approval_repo)
 
     def get_planned_keywords(self, website_id: int) -> PlannedKeywordsResponse:
         site = self.website_repo.get_by_id(website_id)

@@ -32,6 +32,9 @@ import {
   type PlannerEditorialTopic,
   type PlannerStatusBucket,
   type WeeklyPlannerCard,
+  type WeeklySlot,
+  weeklyGenerationCounts,
+  slotCard,
 } from '~/utils/weeklyPlanner'
 
 const CATEGORY_CARD_CLASSES: Record<MediumCategory, string> = {
@@ -94,6 +97,57 @@ const manualPublishedUrl = ref('')
 const manualCancelConfirm = ref(false)
 
 let loadVersion = 0
+interface Progress { items: WeeklySlot[], editorial_status: string | null }
+const progress = ref<Progress>({ items: [], editorial_status: null })
+const retrying = ref<number | null>(null)
+const activeJobStates = ['scheduled', 'pending', 'queued', 'generating', 'running', 'deferred']
+let timer: ReturnType<typeof setTimeout> | undefined
+let disposed = false
+
+function getProgress() {
+  return request<Progress>('/api/v1/editorial/weekly-plans/progress', {
+    query: {
+      starts_at: weekBounds.value.startUtcIso, ends_at: weekBounds.value.endUtcIso,
+      website_id: Number(websiteFilter.value) || undefined,
+    },
+  })
+}
+
+function followProgress(version: number) {
+  clearTimeout(timer)
+  if (disposed || (!progress.value.items.some(s => activeJobStates.includes(s.status))
+    && !activeJobStates.includes(progress.value.editorial_status ?? ''))) return
+  timer = setTimeout(async () => {
+    if (version !== loadVersion || disposed) return
+    try {
+      const next = await getProgress()
+      if (version !== loadVersion || disposed) return
+      if (next.editorial_status !== progress.value.editorial_status
+        || weeklyGenerationCounts(next.items).generated !== weeklyGenerationCounts(progress.value.items).generated) {
+        await loadWeekData(true)
+        return
+      }
+      progress.value = next
+    }
+    catch {
+      // Retain the previous snapshot across a temporary disconnection.
+    }
+    if (version === loadVersion) followProgress(version)
+  }, 7000)
+}
+
+async function retrySlot(id: number) {
+  if (retrying.value !== null) return
+  retrying.value = id
+  try {
+    await request(`/api/v1/editorial/weekly-plans/slots/${id}/retry`, { method: 'POST' })
+    await loadWeekData(true)
+  }
+  catch (error) {
+    toast.add({ title: extractErrorMessage(error, 'Could not retry this post.'), color: 'error' })
+  }
+  finally { retrying.value = null }
+}
 
 const weekBounds = computed(() => getWeekBounds(undefined, weekOffset.value))
 
@@ -103,7 +157,7 @@ const activeWebsites = computed(() =>
 
 const websiteOptions = computed(() => [
   { label: 'All websites', value: 'all' },
-  { label: 'Random (no website)', value: 'random' },
+  { label: 'All random posts', value: 'random' },
   ...activeWebsites.value.map(site => ({
     label: site.name,
     value: String(site.id),
@@ -122,13 +176,24 @@ const mediumOptions = computed(() => [
   })),
 ])
 
+const weeklySlots = computed(() => progress.value.items.filter(s =>
+  (mediumFilter.value === 'all' || String(s.medium_id) === mediumFilter.value)
+  && (websiteFilter.value !== 'random' || s.content_type === 'random_post')
+  && (contentTypeFilter.value === 'all' || s.content_type === `${contentTypeFilter.value}_post`),
+))
+const generation = computed(() => weeklyGenerationCounts(weeklySlots.value))
+const pendingCards = computed(() => {
+  const ids = new Set(allCards.value.filter(c => c.sourceKind === 'social_post').map(c => c.sourceId))
+  return weeklySlots.value.filter(s => !s.social_post_id || !ids.has(s.social_post_id))
+    .map(s => slotCard(s, websites.value, mediums.value))
+})
 const baseFilteredCards = computed(() =>
-  allCards.value.filter((card) => {
+  [...allCards.value, ...pendingCards.value].filter((card) => {
     if (websiteFilter.value === 'random') {
       if (card.contentType !== 'random') return false
     }
     else if (websiteFilter.value !== 'all') {
-      if (card.contentType === 'random' || String(card.websiteId) !== websiteFilter.value) return false
+      if (String(card.websiteId) !== websiteFilter.value) return false
     }
     if (mediumFilter.value !== 'all' && String(card.mediumId ?? '') !== mediumFilter.value) return false
     if (categoryFilter.value !== 'all' && card.category !== categoryFilter.value) return false
@@ -167,7 +232,7 @@ const approvableCards = computed(() =>
 
 const clearableWeekCards = computed(() =>
   baseFilteredCards.value.filter(card =>
-    isCardRemovable(card) && (card.dateKey === null || weekDateKeys.value.has(card.dateKey)),
+    (isCardRemovable(card) || (card.slot && !card.slot.social_post_id)) && (card.dateKey === null || weekDateKeys.value.has(card.dateKey)),
   ),
 )
 
@@ -194,7 +259,7 @@ async function fetchAllSocialPostsForWeek(
   let currentPage = 1
   let totalPages = 1
 
-  while (currentPage <= totalPages && currentPage <= 4) {
+  while (currentPage <= totalPages) {
     const res = await request<SocialPostListResponse>('/api/v1/social-posts', {
       query: {
         website_id: selectedWebsiteId,
@@ -212,9 +277,10 @@ async function fetchAllSocialPostsForWeek(
   return collected
 }
 
-async function loadWeekData() {
+async function loadWeekData(quiet: boolean | Event = false) {
   const version = ++loadVersion
-  loading.value = true
+  clearTimeout(timer)
+  loading.value = quiet !== true
   errorMessage.value = ''
 
   const bounds = weekBounds.value
@@ -241,7 +307,8 @@ async function loadWeekData() {
       site.status !== 'archived' && (selectedSiteId === undefined || site.id === selectedSiteId),
     )
 
-    const [socialPosts, manualTasksRes, perSiteEditorial] = await Promise.all([
+    const [current, socialPosts, manualTasksRes, perSiteEditorial] = await Promise.all([
+      getProgress(),
       fetchAllSocialPostsForWeek(bounds.startUtcIso, bounds.endUtcIso, selectedSiteId).catch(() => []),
       mediumApi.manualTasks({ website_id: selectedSiteId }).catch(() => ({ items: [] as ManualPostingTask[] })),
       Promise.all(
@@ -291,6 +358,8 @@ async function loadWeekData() {
     }
 
     allCards.value = builtCards
+    progress.value = current
+    followProgress(version)
   }
   catch (error) {
     if (version === loadVersion) {
@@ -323,6 +392,7 @@ async function generateWeeklyPlan() {
   generating.value = true
   try {
     const res = await request<{
+      job_ids: number[]
       editorial_backlink_created: number
       editorial_random_created: number
       social_backlink_created: number
@@ -346,12 +416,12 @@ async function generateWeeklyPlan() {
     const backlinkTotal = res.editorial_backlink_created + res.social_backlink_created + res.manual_backlink_created
     const randomTotal = res.editorial_random_created + res.social_random_created + res.manual_random_created
 
-    if (res.total_created > 0) {
+    if (res.job_ids.length > 0) {
       const skippedHint = res.skipped_reasons.length
         ? ` Note: ${res.skipped_reasons[0]}`
         : ''
       toast.add({
-        title: 'Weekly plan generated',
+        title: `Weekly plan queued · ${res.job_ids.length} jobs`,
         description: `Created ${res.total_created} item${res.total_created === 1 ? '' : 's'} (${backlinkTotal} backlink, ${randomTotal} random across ${res.websites_processed} active website${res.websites_processed === 1 ? '' : 's'}).${skippedHint}`,
         color: 'success',
       })
@@ -510,6 +580,10 @@ async function clearWeeklyPlan() {
 
 async function handleCardClick(card: WeeklyPlannerCard) {
   if (wasDraggingRecently || draggingCardUid.value) return
+  if (card.slot && !card.slot.social_post_id) {
+    await router.push('/automation')
+    return
+  }
   if (card.sourceKind === 'social_post') {
     uiStore.setWebsiteFilter(card.contentType === 'backlink' ? card.websiteId : null)
     await router.push({
@@ -830,6 +904,10 @@ watch([weekOffset, websiteFilter], () => {
 onMounted(() => {
   void loadWeekData()
 })
+onUnmounted(() => {
+  disposed = true
+  clearTimeout(timer)
+})
 </script>
 
 <template>
@@ -983,6 +1061,19 @@ onMounted(() => {
         </div>
       </div>
 
+      <div v-if="generation.planned && ['all', 'social'].includes(categoryFilter)" class="mt-3 border-t border-default pt-3 text-xs" aria-live="polite">
+        <div class="flex flex-wrap items-center gap-x-4 gap-y-1">
+          <strong>Social generation</strong>
+          <span v-for="(value, label) in generation" :key="label" class="capitalize">
+            {{ label }} <strong class="tabular-nums">{{ value }}</strong>
+          </span>
+          <NuxtLink to="/automation" class="ml-auto text-primary underline">View queue</NuxtLink>
+        </div>
+        <progress class="mt-2 h-1.5 w-full accent-emerald-600" :max="generation.planned" :value="generation.generated" aria-label="Generated social posts" />
+      </div>
+      <p v-if="progress.editorial_status" class="mt-2 text-xs text-muted">
+        Editorial preparation · {{ progress.editorial_status }}
+      </p>
       <!-- Weekly status counts -->
       <div class="mt-3 flex flex-wrap items-center gap-2 border-t border-default pt-3 text-xs">
         <span class="inline-flex items-center gap-1.5 rounded-full bg-amber-500/10 px-2.5 py-1 font-medium text-amber-700 dark:text-amber-300">
@@ -1102,12 +1193,30 @@ onMounted(() => {
               </button>
             </div>
 
-            <p class="mt-1.5 truncate text-xs font-semibold text-slate-900 dark:text-slate-100">
-              {{ card.accountName }}
+            <p
+              class="mt-1.5 truncate text-xs font-semibold text-slate-900 dark:text-slate-100"
+              :title="card.accountUrl ? `${card.accountName} (${card.accountUrl})` : card.accountName"
+            >
+              <span class="font-normal text-slate-500 dark:text-slate-400">Post to:</span> {{ card.accountName }}
+            </p>
+            <p
+              v-if="card.accountIdentifier"
+              class="truncate font-mono text-[11px] text-emerald-700 dark:text-emerald-400"
+              :title="card.accountUrl || card.accountIdentifier"
+            >
+              {{ card.accountIdentifier }}
             </p>
             <p class="truncate text-[11px] text-slate-600 dark:text-slate-400">
-              {{ card.platformName }}
+              {{ card.platformName }}<template v-if="card.category === 'social'"> · {{ card.websiteName }}</template>
             </p>
+            <p v-if="card.category === 'social'" class="mt-1 text-[11px] text-muted">
+              {{ card.slot && !card.slot.social_post_id ? 'Awaiting draft · Unapproved' : 'Generated · ' + (card.socialPost?.status ?? card.slot?.approval_status ?? 'pending review').replaceAll('_', ' ') }}
+            </p>
+            <UButton v-if="card.slot && ['failed', 'awaiting_source_update', 'cancelled'].includes(card.slot.status)"
+              class="mt-1" size="xs" variant="outline" :loading="retrying === card.slot.id"
+              @click.stop="retrySlot(card.slot.id)">
+              Retry post
+            </UButton>
 
             <p class="mt-1.5 text-xs font-medium text-slate-800 dark:text-slate-200">
               <template v-if="card.contentType === 'backlink'">
@@ -1189,7 +1298,15 @@ onMounted(() => {
               <Trash2 class="h-3.5 w-3.5" />
             </button>
           </div>
-          <p class="mt-1.5 truncate text-xs font-semibold">{{ card.accountName }} · {{ card.platformName }}</p>
+          <p
+            class="mt-1.5 truncate text-xs font-semibold"
+            :title="card.accountUrl ? `${card.accountName} (${card.accountUrl})` : card.accountName"
+          >
+            <span class="font-normal text-muted">Post to:</span> {{ card.accountName }} · {{ card.platformName }}
+          </p>
+          <p v-if="card.accountIdentifier" class="truncate font-mono text-[11px] text-emerald-700 dark:text-emerald-400">
+            {{ card.accountIdentifier }}
+          </p>
           <p class="mt-1 text-xs font-medium">
             <template v-if="card.contentType === 'backlink'">Backlink — {{ card.targetWebsiteName || card.websiteName }}</template>
             <template v-else>Random</template>

@@ -326,10 +326,10 @@ def test_content_source_blog_category_keyword_research_and_editorial_log(
     )
 
     # 2. Blog category classification
-    cat_raw = (
-        '{"categories":[{"name":"Slots","description":"Slot games","relevant":true,'
-        '"source_candidates":["Slots"],"reason":"Core"}]}'
-    )
+    cat_raw = json.dumps({"categories": [{
+        "name": "Slots", "description": "Slot games", "relevant": True,
+        "source_candidates": [f"Slots {i}" for i in range(30)], "reason": "Core",
+    }]})
     monkeypatch.setattr(
         LocalAiProvider,
         "evaluate_blog_context",
@@ -361,7 +361,6 @@ def test_content_source_blog_category_keyword_research_and_editorial_log(
         site,  # type: ignore[arg-type]
         [ExtractedCategoryCandidate(name="Slots", normalized_name="slots")],
         existing_manual=[],
-        existing_rejected=[],
     )
     assert used and len(cats) == 1
     assert any(

@@ -78,6 +78,43 @@ the following week on other days. Manual preparation in Blog Generation keeps
 its selected Monday. A manual source refresh still requires a valid assignment.
 Neither domain action rewrites a schedule.
 
+## Weekly planner jobs
+
+With managed automation running, **Generate Weekly Plan** takes the queue
+control lock and reserves missing Social slots in the same MySQL transaction
+as the jobs. The response includes the plan ID, new job IDs and reservation
+counts. The HTTP request makes no provider calls. Editorial preparation runs
+in the worker with its existing limits. Manual destinations remain separate.
+
+Each Social reservation has a unique key derived from the medium, website,
+profile, post type, Manila date and slot number. The worker receives those
+reservation IDs as planned post IDs. Backlink jobs enter the central queue
+before random jobs, grouped by website, medium and account. The existing
+job tracks attempts, progress, lease, errors and outcome. A repeated request
+sees the existing reservations, including slots waiting for a retry.
+
+Set `WEEKLY_SOCIAL_BATCH_SIZE` to 1–5 (default 5). Keep
+`AUTOMATION_MAX_AI_JOBS=1` and `AUTOMATION_MAX_PLAYWRIGHT_JOBS=1` for the
+conservative defaults. The writer can split a job further using model
+context, output limits, platform length and measured token usage. The
+worker checks the live claim and commits each validated draft and first
+revision separately. A retry skips saved and edited posts. Provider
+timeouts, retry limits, quota checks and Resource Guardian still apply.
+
+Python selects approved, unused links from the assigned site. LocalAI
+checks relevance. Random posts reuse validated Content Source records
+within the refresh interval. Sports fixtures must start on a later Manila
+date than publication. Insufficient evidence leaves the slot awaiting an
+update. A connected eligible Gemini provider writes structured captions
+only. LocalAI can write when no eligible Gemini provider is available.
+Python validates planned IDs, duplicates and caption limits. Full articles
+retain their separate single-request workflow.
+
+The planner uses admin-only routes under `/api/v1/editorial/weekly-plans`.
+POST the planning window, GET `/progress` with `starts_at`, `ends_at` and
+optional `website_id`, or POST `/slots/{slot_id}/retry`. Both POST operations
+require CSRF protection. A completed job never approves or publishes a draft.
+
 ## Workers and publishing
 
 The existing Supervisor command runs one ordinary consumer and one dedicated
@@ -104,12 +141,15 @@ only dispatches due, enabled maintenance. Use the existing
 
 ## Upgrade and API
 
-Apply Alembic revision `20261216_0037` after `20261216_0036` with the matching
+Apply Alembic through `20261218_0038` with the matching
 worker, scheduler, API and frontend. Stop old dispatchers and workers during
 the switch. No reset or rule deletion is required. The queue view uses MySQL
 8 or later for window functions.
 
-The migration retains original website rules, their job references, events,
+Revision `20261218_0038` adds weekly plans and generation fields to existing
+reservations and links recognized older Social keys to posts and profiles.
+
+Revision `20261216_0037` retains original website rules, their job references, events,
 settings and pending work. Only global rules participate in new dispatches.
 Matching schedules use the earliest enabled next run. If any matching rule
 is enabled, the shared schedule is enabled. The first enabled rule supplies

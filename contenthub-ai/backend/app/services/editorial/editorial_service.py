@@ -63,7 +63,6 @@ from app.services.ai.banned_word_policy import (
     banned_word_messages,
     banned_words_for_repository,
     check_article,
-    check_social_caption,
 )
 from app.services.ai.exceptions import AiProviderNotConfiguredError
 from app.services.ai.localai import (
@@ -83,7 +82,6 @@ from app.services.editorial.random_post_copy import (
     build_medium_brand_keyphrase_and_title,
     build_random_localai_prompts,
     interleave_source_items,
-    natural_backlink_social_fallback,
     natural_item_fallback,
     resolve_brand_label,
     resolve_medium_brand_keyphrase,
@@ -2319,53 +2317,6 @@ class EditorialService:
         )
         return {"plan": plan, "topics": topics}
 
-    def _resolve_social_profile_for_medium(
-        self, site: Any, medium: MediumResponse
-    ) -> tuple[Any, int] | None:
-        profile_repo = self._social_profile_repository()
-        db = self._session()
-        if profile_repo is None:
-            return None
-        target_key = self._normalize_platform_key(medium.platform_key)
-        all_profiles = profile_repo.list_all(website_id=site.id)
-        for profile in all_profiles:
-            if profile.medium_id == medium.id:
-                if profile.is_active and profile.generation_enabled:
-                    return profile, profile.platform_id
-                return None
-        if db is None:
-            return None
-        plat = None
-        lookups = (
-            medium.platform_key,
-            target_key,
-            "x" if target_key == "twitter" else None,
-            "custom_social",
-        )
-        for lookup in lookups:
-            if lookup:
-                plat = profile_repo.get_platform_by_key(lookup)
-                if plat is not None:
-                    break
-        if plat is None:
-            return None
-        profile = SocialProfile(
-            website_id=site.id,
-            platform_id=plat.id,
-            medium_id=medium.id,
-            profile_name=medium.account_name,
-            profile_url=medium.profile_url,
-            publishing_method="manual",
-            credential_status="not_configured",
-            is_active=True,
-            generation_enabled=True,
-            publishing_enabled=True,
-            display_timezone="Asia/Manila",
-        )
-        db.add(profile)
-        db.flush()
-        return profile, plat.id
-
     def _plan_weekly_editorial_medium(
         self,
         *,
@@ -2556,290 +2507,6 @@ class EditorialService:
                     f"{medium.account_name} random editorial skipped (no active content sources)."
                 )
         return created_total
-
-    def _plan_weekly_social_medium(
-        self,
-        *,
-        medium: MediumResponse,
-        post_type: str,
-        sites: list[Any],
-        slots: list[tuple[datetime, int]],
-        start: datetime,
-        end: datetime,
-        begin: datetime,
-        week_tag: str,
-        settings_map: dict[int, dict[str, Any]],
-        approved_map: dict[int, list[tuple[Any, Any, Any]]],
-        skipped_reasons: list[str],
-        occupied: set[datetime] | None = None,
-        used_by_site_platform: dict[int, dict[str, tuple[set[int], set[str]]]] | None = None,
-        used_source_item_ids: set[int] | None = None,
-    ) -> int:
-        mediums = self._mediums()
-        social_post_repo = self._social_post_repository()
-        db = self._session()
-        if social_post_repo is None or db is None:
-            return 0
-        resolved_targets: list[tuple[Any, Any, int]] = []
-        for site in sites:
-            resolved = self._resolve_social_profile_for_medium(site, medium)
-            if resolved is not None:
-                profile, platform_id = resolved
-                resolved_targets.append((site, profile, platform_id))
-        if not resolved_targets:
-            return 0
-
-        existing = self.planned_medium_times(medium.id, post_type, start, end)
-        if occupied is None:
-            occupied = self.planner_occupied_times(start, end)
-        occupied.update(existing)
-        needed = len(slots)
-        used_by_site_platform = used_by_site_platform if used_by_site_platform is not None else {}
-        plat_key = self._normalize_platform_key(getattr(medium, "platform_key", None))
-
-        cross_medium_used_ids = used_source_item_ids if used_source_item_ids is not None else set()
-        medium_used_item_ids: set[int] = set()
-        random_queues: dict[int, list[dict[str, Any]]] = {}
-        if post_type == "random_post":
-            resolved_targets.sort(
-                key=lambda item: (
-                    getattr(item[1], "publishing_method", "manual") != "api",
-                    getattr(item[1], "credential_status", "not_configured") != "connected",
-                    item[1].id,
-                )
-            )
-
-        unused_backlink_by_site: dict[int, list[tuple[Any, Any, Any]]] = {}
-        backlink_ai_by_site: dict[int, dict[int, LocalAiTopicSuggestion]] = {}
-        if post_type == "backlink_post":
-            for site, _, _ in resolved_targets:
-                used_map = used_by_site_platform.setdefault(
-                    site.id, self._used_backlink_targets_by_platform(site.id)
-                )
-                filtered = [
-                    (content, mapping, approval)
-                    for content, mapping, approval in (approved_map.get(site.id) or [])
-                    if not self._is_target_used_on_platform(
-                        used_map,
-                        plat_key,
-                        content.id,
-                        content.url,
-                        getattr(content, "canonical_url", None),
-                    )
-                ]
-                unused_backlink_by_site[site.id] = filtered
-                if filtered:
-                    backlink_ai_by_site[site.id] = self._localai_backlink_copies(
-                        site, medium, filtered
-                    )
-
-        created = 0
-        backlink_cursor: dict[int, int] = {}
-        now_naive = utc_now_naive()
-        active_bans = banned_words_for_repository(self.editorial_repo)
-        for slot_index, (day_local, offset) in enumerate(slots):
-            day_iso = day_local.date().isoformat()
-            for step in range(len(resolved_targets)):
-                target_idx = (
-                    (slot_index + step) % len(resolved_targets)
-                    if post_type == "backlink_post"
-                    else step
-                )
-                site, profile, platform_id = resolved_targets[target_idx]
-                selected_source_item_id: int | None = None
-                scheduled = self._slot_utc_for_day(
-                    day_local, settings_map[site.id], offset, begin, end, occupied
-                )
-                if scheduled is None:
-                    continue
-                reference = None
-                awaiting = False
-                if post_type == "backlink_post":
-                    approved_list = unused_backlink_by_site.get(site.id) or []
-                    used_map = used_by_site_platform.setdefault(site.id, {})
-                    idx = backlink_cursor.get(site.id, 0)
-                    while idx < len(approved_list) and self._is_target_used_on_platform(
-                        used_map,
-                        plat_key,
-                        approved_list[idx][0].id,
-                        approved_list[idx][0].url,
-                        getattr(approved_list[idx][0], "canonical_url", None),
-                    ):
-                        idx += 1
-                    backlink_cursor[site.id] = idx
-                    if idx >= len(approved_list):
-                        continue
-                    slot_target_idx = idx
-                    content, mapping, _approval = approved_list[slot_target_idx]
-                    ai_copy = backlink_ai_by_site.get(site.id, {}).get(slot_target_idx)
-                    fb_title, fb_caption = natural_backlink_social_fallback(
-                        site, content, mapping, medium, index=slot_index
-                    )
-                    title = (
-                        (ai_copy.title if ai_copy and ai_copy.title else None)
-                        or fb_title
-                    )[:300]
-                    caption = (
-                        ai_copy.caption
-                        if ai_copy and ai_copy.caption
-                        else fb_caption
-                    )
-                    hashtags = [re.sub(r"[^a-zA-Z0-9]", "", mapping.focus_keyphrase)[:32]]
-                    hashtags = [f"#{tag}" for tag in hashtags if tag]
-                    content_id = content.id
-                    source_url = content.url
-                    target_utm = content.url
-                    gen_model = "localai" if ai_copy else "planner_context"
-                else:
-                    queue = self._random_slot_queue(
-                        site, medium, scheduled, week_tag=week_tag,
-                        seed_offset=len(existing), count=needed, queues=random_queues,
-                        used_ids=medium_used_item_ids, previous_ids=cross_medium_used_ids,
-                    )
-                    if not queue:
-                        continue
-                    cand = queue[0]
-                    reference = self._candidate_reference(cand)
-                    awaiting = cand.get("status") == "awaiting_source_update"
-                    selected_source_item_id = cand.get("source_item_id")
-                    title = cand["title"][:300]
-                    caption = cand.get("caption") or title
-                    raw_cand_tags = list(cand.get("hashtags") or [])
-                    if raw_cand_tags:
-                        hashtags = [
-                            f"#{re.sub(r'[^a-zA-Z0-9_]', '', str(tag).lstrip('#'))[:28]}"
-                            for tag in raw_cand_tags[:5]
-                            if re.sub(r"[^a-zA-Z0-9_]", "", str(tag).lstrip("#"))
-                        ]
-                    else:
-                        keyword_tags = [
-                            *(cand.get("secondary_keywords_json") or []),
-                            *([cand["focus_keyphrase"]] if cand.get("focus_keyphrase") else []),
-                        ]
-                        hashtags = [
-                            f"#{re.sub(r'[^a-zA-Z0-9]', '', str(tag))[:28]}"
-                            for tag in keyword_tags[:3]
-                            if re.sub(r"[^a-zA-Z0-9]", "", str(tag))
-                        ]
-                    content_id = None
-                    source_url = None
-                    target_utm = None
-                    gen_model = (cand.get("brief_json") or {}).get("generation_source", "planner")
-
-                dedupe_raw = (
-                    f"weekly:{medium.id}:{profile.id}:{site.id}:{post_type}:{day_iso}:{offset}"
-                )
-                dedupe_key = hashlib.sha256(dedupe_raw.encode("utf-8")).hexdigest()[:64]
-                if social_post_repo.get_by_dedupe_key(dedupe_key) is not None:
-                    continue
-
-                idemp_key = f"weekly_social:{dedupe_key[:96]}"
-                try:
-                    with db.begin_nested():
-                        mediums.reserve(
-                            medium.id,
-                            site.id,
-                            post_type,
-                            scheduled,
-                            idemp_key,
-                            planned=True,
-                            commit=False,
-                            allow_existing=False,
-                            planned_slot_offset=offset,
-                        )
-                        assembled = caption
-                        if source_url:
-                            assembled = f"{caption}\n\n{source_url}"
-                        extra_tags = [t for t in hashtags if t.casefold() not in caption.casefold()]
-                        if extra_tags:
-                            assembled = f"{assembled}\n\n{' '.join(extra_tags)}"
-                        violations = check_social_caption(active_bans, title, caption)
-                        post = SocialPost(
-                            website_id=site.id,
-                            website_content_id=content_id,
-                            social_profile_id=profile.id,
-                            platform_id=platform_id,
-                            title=title,
-                            caption=caption,
-                            assembled_content=assembled,
-                            hashtags_json=hashtags,
-                            source_url=source_url,
-                            target_url_with_utm=target_utm,
-                            language=getattr(site, "primary_language", "en") or "en",
-                            character_count=len(assembled),
-                            validation_warnings_json=[],
-                            status=(
-                                "awaiting_source_update" if awaiting
-                                else "needs_review" if violations else "pending_review"
-                            ),
-                            match_reference=reference,
-                            banned_word_violations_json=violations,
-                            publishing_status="unscheduled",
-                            scheduled_for=scheduled,
-                            display_timezone="Asia/Manila",
-                            generation_model=str(gen_model)[:120],
-                            generated_at=now_naive,
-                            dedupe_key=dedupe_key,
-                            current_version=1,
-                            created_at=now_naive,
-                            updated_at=now_naive,
-                        )
-                        db.add(post)
-                        db.flush()
-                        db.add(
-                            SocialPostRevision(
-                                social_post_id=post.id,
-                                version_number=1,
-                                title=post.title,
-                                caption=post.caption,
-                                assembled_content=post.assembled_content,
-                                hashtags_json=list(post.hashtags_json or []),
-                                generation_model=post.generation_model,
-                                change_type="initial_generated",
-                                created_at=now_naive,
-                            )
-                        )
-                    db.commit()
-                except ConflictError as exc:
-                    if exc.code not in _FULL_SLOT_CODES:
-                        raise
-                    continue
-
-                if post_type == "backlink_post":
-                    backlink_cursor[site.id] = idx + 1
-                    self._mark_target_used(
-                        used_by_site_platform.setdefault(site.id, {}),
-                        plat_key,
-                        content_id,
-                        source_url,
-                        getattr(content, "canonical_url", None),
-                    )
-                else:
-                    queue.pop(0)
-                    if selected_source_item_id is not None:
-                        medium_used_item_ids.add(selected_source_item_id)
-                        cross_medium_used_ids.add(selected_source_item_id)
-                created += 1
-                occupied.add(scheduled)
-                break
-
-        if not created:
-            if (
-                post_type == "backlink_post"
-                and not any(unused_backlink_by_site.get(site.id) for site, _, _ in resolved_targets)
-            ):
-                skipped_reasons.append(
-                    f"{medium.account_name} backlink social skipped "
-                    "(no unused approved pages for platform)."
-                )
-            elif post_type == "random_post" and not any(
-                self.editorial_repo.medium_sources(site.id, medium.id)
-                for site, _, _ in resolved_targets
-            ):
-                skipped_reasons.append(
-                    f"{medium.account_name} random social skipped (no active content sources)."
-                )
-        return created
 
     def _plan_weekly_manual_medium(
         self,
@@ -3077,6 +2744,16 @@ class EditorialService:
                     db.rollback()
 
     def generate_weekly_plan(
+        self, *, starts_at: datetime, ends_at: datetime,
+        website_id: int | None = None, user_id: int | None = None,
+    ) -> dict[str, Any]:
+        from app.services.editorial.weekly_planning import WeeklyPlanning
+
+        return WeeklyPlanning(self).prepare(
+            self._to_utc_naive(starts_at), self._to_utc_naive(ends_at), website_id, user_id
+        )
+
+    def generate_weekly_editorial(
         self,
         *,
         starts_at: datetime,
@@ -3084,7 +2761,7 @@ class EditorialService:
         website_id: int | None = None,
         user_id: int | None = None,
     ) -> dict[str, Any]:
-        """Generate Backlink + Random weekly schedule items across active websites and mediums."""
+        """Execute the existing editorial allocation in the background worker."""
         start = self._to_utc_naive(starts_at)
         end = self._to_utc_naive(ends_at)
         if end <= utc_now_naive() or end - start > timedelta(days=93):
@@ -3095,7 +2772,7 @@ class EditorialService:
                 raise ValidationAppError("Activate this website before generating a weekly plan.")
             sites = [site]
         else:
-            sites, _total = self.website_repo.list_paginated(page=1, page_size=100, status="active")
+            sites = [self._website(i) for i in self._mediums().repo.active_website_ids()]
         if not sites:
             raise ValidationAppError("No active websites are available for weekly planning.")
 
@@ -3103,7 +2780,7 @@ class EditorialService:
         active_mediums = [
             item
             for item in mediums.list_mediums()
-            if item.is_active
+            if item.category == "editorial" and item.is_active
             and not item.is_archived
             and (plat := mediums.repo.platform(item.platform_id)) is not None
             and plat.is_active
@@ -3169,23 +2846,6 @@ class EditorialService:
                             settings_map=settings_map,
                             approved_map=approved_map,
                             user_id=user_id,
-                            skipped_reasons=skipped_reasons,
-                            occupied=occupied,
-                            used_by_site_platform=used_by_site_platform,
-                            used_source_item_ids=shared_used_source_items,
-                        )
-                    elif medium.category == "social":
-                        n = self._plan_weekly_social_medium(
-                            medium=medium,
-                            post_type=post_type,
-                            sites=sites,
-                            slots=slots,
-                            start=start,
-                            end=end,
-                            begin=begin,
-                            week_tag=week_tag,
-                            settings_map=settings_map,
-                            approved_map=approved_map,
                             skipped_reasons=skipped_reasons,
                             occupied=occupied,
                             used_by_site_platform=used_by_site_platform,
@@ -3325,6 +2985,11 @@ class EditorialService:
 
         removed = 0
         skipped = 0
+        from app.repositories.weekly_repo import WeeklyRepository
+
+        removed += WeeklyRepository(db).release_unwritten(
+            start, end, website_id, medium_id, post_type_filter
+        )
         manual_res_ids = select(MediumManualTask.reservation_id)
         for post in posts:
             active_processing = db.scalar(

@@ -422,6 +422,9 @@ class HandlerRegistry:
 
     def job_readiness(self, job: AutomationJob) -> dict[str, Any]:
         params = job.parameters or {}
+        if job.kind == "weekly_plan" and params.get("weekly_plan_id"):
+            # The batch handler verifies the live connections, even for a global scope.
+            return {"ready": True, "reason": None}
         if job.kind in SOURCE_KINDS and job.website_id is None:
             service = ContentSourceService(self.db, self.settings)
             if not service.repo.assigned(params["source_id"], params["owner_id"]):
@@ -445,6 +448,10 @@ class HandlerRegistry:
 
     def execute_job(self, job: AutomationJob) -> dict[str, Any]:
         params = job.parameters or {}
+        if job.kind == "weekly_plan" and params.get("weekly_plan_id"):
+            from app.services.editorial.weekly_social import run_weekly_batch
+
+            return run_weekly_batch(self, job)
         if job.kind == "daily_report":
             return self._report()
         if job.kind == "resource_guardian":

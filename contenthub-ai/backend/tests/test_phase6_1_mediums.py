@@ -181,6 +181,7 @@ def test_native_custom_alias_uses_canonical_platform_in_caller_transaction() -> 
     db = Mock(spec=Session)
     db.scalar.return_value = MediumPlatform(id=3, is_active=True)
     repo = MediumRepository(db)
+    repo.existing_social_medium = Mock(return_value=None)
     db.flush.side_effect = lambda: setattr(db.add.call_args.args[0], "id", 17)
     medium = repo.create_for_legacy_profile(
         category="social",

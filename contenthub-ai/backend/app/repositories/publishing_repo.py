@@ -6,7 +6,9 @@ from typing import Any, Protocol
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
+from app.core.social_identity import account_key, provider_limits
 from app.models.base import utc_now_naive
+from app.models.medium import MediumReservation
 from app.models.publishing import (
     OAuthStateSession,
     PublicationRecord,
@@ -16,6 +18,8 @@ from app.models.publishing import (
     SocialPostMedia,
     SocialProfileConnection,
 )
+from app.models.social_post import SocialPost
+from app.models.social_profile import SocialProfile
 
 
 class PublishingRepositoryProtocol(Protocol):
@@ -143,6 +147,48 @@ class PublishingRepositoryProtocol(Protocol):
 
 
 class SQLAlchemyPublishingRepository:
+    def weekly_draft(self, post_id: int) -> bool:
+        return self.db.scalar(select(MediumReservation.id).where(
+            MediumReservation.social_post_id == post_id,
+            MediumReservation.weekly_plan_id.is_not(None),
+        ).limit(1)) is not None
+
+    def shared_account_reason(
+        self, profile: SocialProfile, connection: SocialProfileConnection | None,
+        post: SocialPost, day_start: datetime, now: datetime,
+    ) -> str | None:
+        """Enforce the tightest active account limit across linked website profiles."""
+        platform = str(profile.platform_id)
+        identity = account_key(platform, profile, connection)
+        links = self.db.execute(
+            select(SocialProfile, SocialProfileConnection)
+            .outerjoin(SocialProfileConnection,
+                       SocialProfileConnection.social_profile_id == SocialProfile.id)
+            .where(SocialProfile.platform_id == profile.platform_id)
+        )
+        peers = [p for p, c in links if account_key(platform, p, c) == identity]
+        daily, interval = provider_limits([p for p in peers if p.is_active])
+        published = (
+            PublicationRecord.social_profile_id.in_([p.id for p in peers]),
+            PublicationRecord.outcome.in_(("published", "manually_published")),
+        )
+        duplicate = self.db.scalar(select(PublicationRecord.id).where(
+            *published, PublicationRecord.caption_snapshot == post.assembled_content,
+            PublicationRecord.social_post_id != post.id,
+        ).limit(1))
+        if duplicate:
+            return "This content was already published on the connected account."
+        if len(peers) > 1:
+            count, latest = self.db.execute(select(
+                func.count(func.nullif(PublicationRecord.published_at >= day_start, False)),
+                func.max(PublicationRecord.published_at),
+            ).where(*published)).one()
+            if daily is not None and count >= daily:
+                return "The connected account has reached its daily publishing limit."
+            if interval and latest and latest + timedelta(minutes=interval) > now:
+                return "The connected account's minimum publishing interval has not elapsed."
+        return None
+
     def __init__(self, db: Session) -> None:
         self.db = db
 
