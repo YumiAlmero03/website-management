@@ -6,6 +6,7 @@ import {
   getJobStatusMeta,
   getQuotaStatusMeta,
   isContentEligibleForManualGeneration,
+  socialPreviewName,
 } from '../app/utils/ai'
 import { SIDEBAR_MODULES } from '../app/utils/navigation'
 
@@ -67,6 +68,12 @@ describe('Phase 3 navigation & AI helpers', () => {
     const text = `Check this guide!\n\n${longUrl}`
     expect(estimateAssembledLength(text, 'twitter')).toBe('Check this guide!\n\n'.length + 23)
     expect(estimateAssembledLength(text, 'facebook')).toBe(text.length)
+  })
+
+  it('keeps email-based account labels out of the preview name and handle', () => {
+    expect(socialPreviewName('owner+page@example.org', 'Sports Desk')).toBe('Sports Desk')
+    expect(socialPreviewName('Editor <user@example.org>', null)).toBe('Brand Account')
+    expect(socialPreviewName('@SportsDesk', 'Website')).toBe('@SportsDesk')
   })
 
   it('assembles social draft text cleanly without duplicating CTA or hashtags', () => {

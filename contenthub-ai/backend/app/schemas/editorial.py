@@ -3,7 +3,15 @@ from __future__ import annotations
 from datetime import UTC, date, datetime
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl, field_validator, model_validator
+from pydantic import (
+    AliasPath,
+    BaseModel,
+    ConfigDict,
+    Field,
+    HttpUrl,
+    field_validator,
+    model_validator,
+)
 
 from app.models.base import ensure_utc
 from app.schemas.ai import BannedWordViolationResponse, BlogEndingSection
@@ -313,6 +321,31 @@ class EditorialTopicListResponse(BaseModel):
     meta: PaginationMeta
 
 
+class BlogTopicSummary(BaseModel):
+    id: int
+    website_id: int
+    website_name: str
+    medium_id: int | None
+    title: str
+    status: str
+    target_publish_at: datetime | None
+    article_id: int | None
+    article_title: str | None
+    article_status: str | None
+    focus_keyphrase: str
+    weekly_blog: bool
+
+    @field_validator("target_publish_at")
+    @classmethod
+    def utc_timestamp(cls, value: datetime | None) -> datetime | None:
+        return ensure_utc(value)
+
+
+class BlogTopicListResponse(BaseModel):
+    items: list[BlogTopicSummary]
+    meta: PaginationMeta
+
+
 class ArticleSaveRequest(BaseModel):
     title: str = Field(min_length=1, max_length=500)
     slug: str = Field(default="", max_length=255)
@@ -335,6 +368,9 @@ class ArticleResponse(BaseModel):
     id: int
     website_id: int
     topic_id: int
+    topic_target_publish_at: datetime | None = Field(
+        default=None, validation_alias=AliasPath("topic", "target_publish_at")
+    )
     medium_id: int | None = None
     article_scope: ArticleScope = "website"
     article_type: str = "article"
@@ -357,6 +393,11 @@ class ArticleResponse(BaseModel):
     generation_missing_information: list[str] = Field(default_factory=list)
     generation_ending_section: BlogEndingSection = "conclusion"
     banned_word_violations: list[BannedWordViolationResponse] = Field(default_factory=list)
+
+    @field_validator("topic_target_publish_at")
+    @classmethod
+    def utc_topic_time(cls, value: datetime | None) -> datetime | None:
+        return ensure_utc(value)
 
     @model_validator(mode="after")
     def _sync_article_scope(self) -> ArticleResponse:

@@ -1871,6 +1871,7 @@ onMounted(async () => {
                   Clear Media
                 </UButton>
                 <UButton
+                  v-if="editTarget && !editTarget.website_content_id && !editTarget.backlink_target_url"
                   type="button"
                   color="primary"
                   variant="outline"

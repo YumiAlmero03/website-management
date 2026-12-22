@@ -54,6 +54,7 @@ const notes = ref('')
 const aiInstructions = ref('')
 const articleMinWords = ref('')
 const articleMaxWords = ref('')
+const featuredImageEnabled = ref(true)
 const enabled = ref(true)
 const invalid = ref('')
 
@@ -119,6 +120,7 @@ watch(() => [open.value, props.medium] as const, ([visible, medium]) => {
   aiInstructions.value = medium?.ai_instructions ?? ''
   articleMinWords.value = String(medium?.article_min_words ?? '')
   articleMaxWords.value = String(medium?.article_max_words ?? '')
+  featuredImageEnabled.value = medium?.featured_image_enabled ?? true
   enabled.value = medium?.is_active ?? true
   limits.backlink_post = readAccountPostingLimit(medium, 'backlink_post')
   limits.random_post = readAccountPostingLimit(medium, 'random_post')
@@ -255,6 +257,7 @@ function submit() {
       notes: notes.value.trim(),
       ai_instructions: aiInstructions.value.trim() || null,
       ...(articleLengthChanged ? { article_min_words: minimum, article_max_words: maximum } : {}),
+      ...(category.value === 'editorial' ? { featured_image_enabled: featuredImageEnabled.value } : {}),
       is_active: enabled.value,
       assigned_website_ids: [],
       ...buildAccountPostingLimitPayload(limits, props.medium),
@@ -382,6 +385,13 @@ function submit() {
             </label>
           </div>
           <p class="text-xs text-muted">Leave both blank to use the article’s default length.</p>
+          <label class="flex items-center justify-between gap-3 border-t border-default pt-2.5 text-xs">
+            <span>
+              <span class="block font-medium">Featured image</span>
+              <span class="text-muted">Include an AI-generated featured image during article generation.</span>
+            </span>
+            <USwitch v-model="featuredImageEnabled" />
+          </label>
         </fieldset>
 
         <WordPressComSettings

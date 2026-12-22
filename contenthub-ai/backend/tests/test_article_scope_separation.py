@@ -3,10 +3,13 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from sqlalchemy.dialects import mysql
+from sqlalchemy.orm import Session
 
 from app.core.dependencies import (
     get_article_publishing_service,
@@ -14,6 +17,7 @@ from app.core.dependencies import (
     require_admin,
 )
 from app.core.exceptions import ConflictError
+from app.repositories.editorial_repo import SQLAlchemyEditorialRepository
 from app.routers import editorial as editorial_router
 from app.services.editorial.article_publishing_service import ArticlePublishingService
 from app.services.editorial.editorial_service import EditorialService
@@ -302,10 +306,71 @@ def test_endpoints_separate_website_blogs_from_medium_blogs() -> None:
     assert [item["id"] for item in med_topics["items"]] == [20, 21]
     assert all(item["article_scope"] == "medium" for item in med_topics["items"])
 
+    # Opening an article by URL must work even if the topic is on another page.
+    editorial_service.get_article(1, 200).topic.target_publish_at = _now().replace(tzinfo=None)
+    article = client.get("/api/v1/editorial/websites/1/articles/200").json()
+    assert article["topic_target_publish_at"] == "2026-12-15T10:00:00Z"
+
     med_profiles = client.get(
         "/api/v1/editorial/websites/1/publishing-profiles?scope=medium"
     ).json()
     assert [p["id"] for p in med_profiles] == [2, 3]
+
+
+def test_blog_topic_queue_is_admin_only_and_uses_scoped_summary_queries(
+    app: FastAPI, auth_client: tuple[TestClient, str],
+) -> None:
+    service, _ = _build_services()
+    db = Mock(spec=Session)
+    service.editorial_repo = SQLAlchemyEditorialRepository(db)
+    app.dependency_overrides[get_editorial_service] = lambda: service
+    path = "/api/v1/editorial/blog-topics"
+    assert TestClient(app).get(path, params={"scope": "website"}).status_code == 401
+    client, _ = auth_client
+    assert client.get(path, params={"scope": "other"}).status_code == 422
+
+    db.scalar.return_value = 102
+    db.execute.return_value.mappings.return_value = [
+        {
+            "id": site_id, "website_id": site_id, "website_name": f"Site {site_id}",
+            "medium_id": None, "title": "Example", "status": status,
+            "target_publish_at": datetime(2026, 12, 24, 10),
+            "article_id": article_id, "article_title": None,
+            "article_status": "needs_review" if article_id else None,
+            "focus_keyphrase": "Example", "weekly_blog": False,
+        }
+        for site_id, status, article_id in [(1, "planned", None), (2, "approved", 12)]
+    ]
+    response = client.get(path, params={"scope": "website", "page": 2, "page_size": 100})
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert [row["website_id"] for row in data["items"]] == [1, 2]
+    assert data["items"][0]["target_publish_at"].endswith("Z")
+    assert data["meta"] == {"page": 2, "page_size": 100, "total_pages": 2, "total_items": 102}
+
+    def last_query() -> str:
+        return str(db.execute.call_args.args[0].compile(
+            dialect=mysql.dialect(), compile_kwargs={"literal_binds": True},
+        ))
+
+    sql = last_query()
+    assert "editorial_topics.medium_id IS NULL" in sql
+    assert "LEFT OUTER JOIN editorial_articles" in sql
+    assert "editorial_topics.status = 'approved'" in sql
+    assert "editorial_articles.id IS NULL OR editorial_articles.status IN" in sql
+    assert "'planned'" in sql and "'pending_review'" in sql and "'needs_review'" in sql
+    assert "'published'" not in sql and "'archived'" not in sql
+    assert "body_html" not in sql and "body_markdown" not in sql
+    assert "LIMIT 100, 100" in sql
+
+    db.execute.return_value.mappings.return_value = []
+    db.scalar.return_value = 0
+    assert client.get(path, params={"scope": "medium", "medium_id": 8}).status_code == 200
+    assert "editorial_topics.medium_id IS NOT NULL" in last_query()
+    assert "editorial_topics.medium_id = 8" in last_query()
+    assert client.get(path, params={"scope": "medium", "view": "articles"}).status_code == 200
+    assert "editorial_articles.id IS NOT NULL" in last_query()
+    assert "editorial_articles.status IN" not in last_query()
 
 
 def test_keyword_usage_respects_website_vs_medium_scope() -> None:

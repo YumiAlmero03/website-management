@@ -137,6 +137,14 @@ export function estimateAssembledLength(
   return text.length
 }
 
+export function socialPreviewName(profile?: string | null, website?: string | null): string {
+  for (const value of [profile, website]) {
+    const label = value?.trim()
+    if (label && !/\S(?:@|＠|%40)\S/.test(label)) return label
+  }
+  return 'Brand Account'
+}
+
 export function buildAssembledSocialDraft(params: {
   caption: string
   ctaText: string | null

@@ -29,6 +29,7 @@ from app.schemas.editorial import (
     ArticleSourceResponse,
     BlogLinkSelectionRequest,
     BlogLinkSelectionResponse,
+    BlogTopicListResponse,
     EditorialArticleImageRequest,
     EditorialArticleImageResponse,
     EditorialPlanGenerateRequest,
@@ -288,6 +289,21 @@ def generate_editorial_plan(
         post_type=data.post_type,
     )
     return EditorialPlanResponse.model_validate(result["plan"])
+
+
+@router.get("/blog-topics", response_model=BlogTopicListResponse)
+def list_blog_topics(
+    scope: Literal["website", "medium"],
+    _admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    service: Annotated[EditorialService, Depends(get_editorial_service)],
+    view: Literal["pending", "articles"] = "pending",
+    medium_id: int | None = Query(default=None, ge=1),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=100),
+) -> BlogTopicListResponse:
+    return BlogTopicListResponse(**service.list_blog_topics(
+        scope=scope, view=view, medium_id=medium_id, page=page, page_size=page_size,
+    ))
 
 
 @router.get("/websites/{website_id}/topics", response_model=EditorialTopicListResponse)

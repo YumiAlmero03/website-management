@@ -71,7 +71,17 @@ use current approved Content Library targets. Random topics use source
 items. Approve a topic before creating the article workspace. The article
 editor preserves the usual review and approval workflow.
 
-In **Articles → Publishing Profiles**, connect the account to WordPress,
+**Clear Plan** keeps approved editorial topics, their articles and reserved
+slots, even when a draft needs review. Published items also stay in place.
+
+**Website Blogs** and **Medium Blogs** open on **Pending topics** across
+all websites. The list includes topics awaiting approval, approved topics
+that need a draft and articles awaiting review. Each row names its website.
+Opening a draft uses that site's publishing profiles and keywords without
+changing the global website selector. Choose **All articles** to find
+scheduled and published work.
+
+In **Medium Blogs → Medium Publishing Profiles**, connect the account to WordPress,
 Blogger, or Telegraph. WordPress accepts the website or API base URL, an
 Application Password, and optional author and taxonomy IDs. Blogger accepts
 OAuth credentials, a blog selected from the authorized account, and labels.

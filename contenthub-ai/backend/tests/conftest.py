@@ -1314,6 +1314,19 @@ def public_dns_resolver(hostname: str, _port: int) -> list[str]:
     return ["93.184.216.34"]
 
 
+@pytest.fixture(autouse=True)
+def offline_social_trends(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Draft generation in tests must never hit a live trend service."""
+    monkeypatch.setattr("app.services.social_trends._cache", {})
+    monkeypatch.setattr(
+        "app.services.social_trends.SafeHttpFetcher",
+        lambda **kwargs: SafeHttpFetcher(
+            **kwargs, resolver=public_dns_resolver,
+            transport=httpx.MockTransport(lambda _: httpx.Response(503)),
+        ),
+    )
+
+
 @pytest.fixture()
 def app(
     test_settings: Settings,

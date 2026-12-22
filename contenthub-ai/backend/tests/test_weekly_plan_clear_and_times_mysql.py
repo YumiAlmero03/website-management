@@ -42,6 +42,37 @@ from app.services.seo.analysis import normalize_keyword
 from tests.test_mysql_live import _get_isolated_test_url
 
 
+def test_clear_rechecks_approval_after_selecting_candidates() -> None:
+    db = Mock(spec=Session)
+    db.scalars.return_value = [42]
+    db.execute.return_value.tuples.return_value.all.return_value = [(1, 7), (2, 8), (1, 9)]
+    db.scalar.return_value = 7  # The plan still contains the protected topic.
+    approved = EditorialTopic(
+        id=7, website_id=1, status="approved", medium_id=3, reservation_id=10, plan_id=42
+    )
+    pending = EditorialTopic(id=8, website_id=2, status="planned")
+    published = EditorialTopic(id=9, website_id=1, status="published")
+    repo = Mock(spec=SQLAlchemyEditorialRepository)
+    repo.get_topic.side_effect = [approved, pending, published]
+    repo.get_article_for_topic.return_value = None
+    mediums = Mock(db=db)
+    service = EditorialService(
+        settings=Mock(), website_repo=Mock(), content_repo=Mock(), keyword_repo=Mock(),
+        editorial_repo=repo, fetcher=Mock(), medium_service=mediums,
+    )
+    start = datetime(2026, 12, 21, tzinfo=UTC)
+    result = service.clear_weekly_plan(
+        starts_at=start, ends_at=start + timedelta(days=7), category="editorial",
+    )
+    repo.get_topic.assert_any_call(1, 7, for_update=True)
+    repo.get_article_for_topic.assert_called_once_with(2, 8)
+    repo.delete_topic.assert_called_once_with(pending, article=None)
+    mediums.release_reservation.assert_not_called()
+    assert approved.reservation_id == 10
+    assert result["total_cleared"] == result["editorial_deleted"] == 1
+    assert result["skipped_published"] == 1
+
+
 def test_clear_weekly_plan_endpoint_requires_csrf_and_forwards_filters(
     app: FastAPI,
     auth_client: tuple[TestClient, str],
@@ -410,6 +441,15 @@ def test_weekly_plan_assigns_distinct_times_clears_unpublished_and_regenerates(
             # Mark 1 editorial topic & 1 social post as published; attach schedule + job to another
             published_topic = ed_topics[0]
             published_topic.status = "published"
+            approved_topic = ed_topics[1]
+            approved_topic.status = "approved"
+            approved_slot = approved_topic.reservation_id
+            approved_plan = approved_topic.plan_id
+            draft = EditorialArticle(
+                website_id=site.id, topic_id=approved_topic.id, title="Keep this draft",
+                status="needs_review",
+            )
+            db.add(draft)
             published_post = soc_posts[0]
             published_post.publishing_status = "published"
             unpublished_post = soc_posts[1]
@@ -437,7 +477,7 @@ def test_weekly_plan_assigns_distinct_times_clears_unpublished_and_regenerates(
             cleared = service.clear_weekly_plan(
                 starts_at=start_aware, ends_at=end_aware, website_id=site.id
             )
-            assert cleared["editorial_deleted"] == len(ed_topics) - 1
+            assert cleared["editorial_deleted"] == len(ed_topics) - 2
             assert cleared["social_removed"] == len(soc_posts) - 1
             assert cleared["manual_removed"] == len(man_rows)
             assert cleared["skipped_published"] == 2
@@ -447,6 +487,12 @@ def test_weekly_plan_assigns_distinct_times_clears_unpublished_and_regenerates(
 
             db.expire_all()
             assert db.get(EditorialTopic, published_topic.id) is not None
+            assert approved_topic.status == "approved"
+            assert approved_topic.reservation_id == approved_slot
+            assert db.get(MediumReservation, approved_slot) is not None
+            assert db.get(EditorialPlan, approved_plan) is not None
+            assert draft.topic_id == approved_topic.id
+            assert draft.status == "needs_review"
             assert db.get(SocialPost, published_post.id) is not None
             archived_post = db.get(SocialPost, unpublished_post.id)
             assert archived_post is not None

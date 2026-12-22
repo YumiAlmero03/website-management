@@ -109,6 +109,11 @@ logger = get_logger("editorial.service")
 
 MAX_EDITORIAL_BACKLINKS_PER_WEBSITE_MEDIUM = 3
 
+PENDING_BLOG_STATUSES = (
+    "idea", "planned", "in_progress", "draft", "pending_review",
+    "needs_review", "awaiting_source_update", "needs_update",
+)
+
 EDITORIAL_DEFAULT_SETTINGS: dict[str, Any] = {
     "primary_language": "en",
     "secondary_languages": [],
@@ -2904,7 +2909,9 @@ class EditorialService:
             plan_stmt = plan_stmt.where(EditorialPlan.post_type == post_type_filter)
         plan_ids = list(db.scalars(plan_stmt))
 
-        topic_stmt = select(EditorialTopic).where(EditorialTopic.status != "archived")
+        topic_stmt = select(EditorialTopic.website_id, EditorialTopic.id).where(
+            EditorialTopic.status.not_in(("archived", "approved"))
+        )
         window_match = (
             EditorialTopic.target_publish_at.is_not(None)
             & (EditorialTopic.target_publish_at >= start)
@@ -2918,11 +2925,15 @@ class EditorialService:
             topic_stmt = topic_stmt.where(EditorialTopic.website_id == website_id)
         if medium_id is not None:
             topic_stmt = topic_stmt.where(EditorialTopic.medium_id == medium_id)
-        topics = list(db.scalars(topic_stmt))
+        candidates = db.execute(topic_stmt).tuples().all()
 
         deleted = 0
         skipped = 0
-        for topic in topics:
+        for site_id, topic_id in candidates:
+            # Each deletion commits separately. Recheck approval under the row lock.
+            topic = self.editorial_repo.get_topic(site_id, topic_id, for_update=True)
+            if topic is None or topic.status in {"archived", "approved"}:
+                continue
             effective_post_type = topic.post_type or (
                 "backlink_post"
                 if (topic.target_url or topic.target_content_id)
@@ -2934,7 +2945,7 @@ class EditorialService:
                 skipped += 1
                 continue
             try:
-                self.delete_topic(topic.website_id, topic.id)
+                self._delete_locked_topic(topic)
                 deleted += 1
             except ConflictError:
                 skipped += 1
@@ -3143,7 +3154,7 @@ class EditorialService:
         content_type: str | None = None,
         user_id: int | None = None,
     ) -> dict[str, Any]:
-        """Clear unpublished items from the selected weekly plan window and release slots."""
+        """Clear eligible items for the week, preserving approved topics and published work."""
         start = self._to_utc_naive(starts_at)
         end = self._to_utc_naive(ends_at)
         if end <= start:
@@ -3836,6 +3847,30 @@ class EditorialService:
             if getattr(topic, "id", None) is not None
         }
 
+    def list_blog_topics(
+        self,
+        *,
+        scope: str,
+        view: str,
+        medium_id: int | None,
+        page: int,
+        page_size: int,
+    ) -> dict[str, Any]:
+        items, total = self.editorial_repo.list_blog_topics(
+            scope=scope,
+            medium_id=medium_id,
+            pending_statuses=PENDING_BLOG_STATUSES if view == "pending" else None,
+            page=page,
+            page_size=page_size,
+        )
+        return {
+            "items": items,
+            "meta": PaginationMeta(
+                page=page, page_size=page_size, total_items=total,
+                total_pages=(total + page_size - 1) // page_size,
+            ),
+        }
+
     def list_topics(
         self,
         website_id: int,
@@ -4181,13 +4216,16 @@ class EditorialService:
         topic = self.editorial_repo.get_topic(website_id, topic_id, for_update=True)
         if topic is None:
             raise NotFoundError(f"Editorial topic #{topic_id} not found.")
+        self._delete_locked_topic(topic)
+
+    def _delete_locked_topic(self, topic: EditorialTopic) -> None:
         if is_website_blog_topic(topic):
             raise ConflictError("Cancel the website blog from its article workspace.")
         if topic.status == "published":
             raise ConflictError(
                 "Published editorial topics cannot be deleted; archive them instead."
             )
-        article = self.editorial_repo.get_article_for_topic(website_id, topic_id)
+        article = self.editorial_repo.get_article_for_topic(topic.website_id, topic.id)
         if article is not None:
             if article.status == "published":
                 raise ConflictError(

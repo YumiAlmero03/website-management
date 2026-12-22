@@ -25,6 +25,7 @@ from app.services.ai.context_builder import format_knowledge_summary, prepare_ar
 from app.services.ai.defaults import ALLOWED_PROMPT_VARIABLES, PROMPT_TASK_TYPES
 from app.services.ai.prompt_builder import render_sandboxed_prompt, validate_template_source
 from app.services.ai.token_tracker import estimate_tokens_from_text
+from app.services.social_hashtags import social_prompt
 
 
 class PromptManagerService:
@@ -377,6 +378,8 @@ class PromptManagerService:
             user_prompt_template=usr_src,
             variables=variables,
         )
+        if template.response_schema_name == "MultiProfileSocialBatchOutput":
+            sys_rendered, usr_rendered = social_prompt(sys_rendered, usr_rendered)
         return PromptPreviewResponse(
             template_id=template.id,
             scope_used=template.scope_key,

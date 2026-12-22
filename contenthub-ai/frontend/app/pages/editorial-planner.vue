@@ -18,6 +18,7 @@ import { articleRouteForScope } from '~/utils/articleScope'
 import { publicHttpLink } from '~/utils/mediums'
 import {
   groupCardsByDay,
+  isCardClearable,
   isCardMovable,
   isCardRemovable,
   mapManualTaskToPlannerCard,
@@ -232,7 +233,7 @@ const approvableCards = computed(() =>
 
 const clearableWeekCards = computed(() =>
   baseFilteredCards.value.filter(card =>
-    (isCardRemovable(card) || (card.slot && !card.slot.social_post_id)) && (card.dateKey === null || weekDateKeys.value.has(card.dateKey)),
+    isCardClearable(card) && (card.dateKey === null || weekDateKeys.value.has(card.dateKey)),
   ),
 )
 
@@ -247,7 +248,7 @@ const clearConfirmDescription = computed(() => {
   const scopeNote = hasClearScopeFilter.value
     ? 'matching your active website, medium, category, or content type filters '
     : ''
-  return `Remove all unpublished editorial, social, and manual items ${scopeNote}for ${weekBounds.value.dateRangeLabel}? Published items are preserved, and active scheduled jobs for unpublished posts will be cancelled.`
+  return `Clear the weekly plan ${scopeNote}for ${weekBounds.value.dateRangeLabel}? Approved topics, their articles and published items will stay. Other unpublished editorial, social and manual items will be removed and their scheduled jobs cancelled.`
 })
 
 async function fetchAllSocialPostsForWeek(

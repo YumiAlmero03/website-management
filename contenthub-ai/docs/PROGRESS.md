@@ -3,10 +3,24 @@
 ## Current Phase
 - **Active Phase:** Phase 6.1 — Medium Management, Content Sources, Docker LocalAI & Centralized Web Fetch
 - **Status:** Docker LocalAI integration and centralized Web Fetch implemented and locally verified; production aaPanel deployment remains pending administrator setup.
-- **Last Updated:** 2026-12-18
+- **Last Updated:** 2026-12-22
 - **Phase 3 Formal QA Audit:** **PASS** — see [docs/PHASE_3_VERIFICATION.md](./PHASE_3_VERIFICATION.md) (verified live Gemini `gemini-3.5-flash-lite`, live LocalAI `:8081` reasoning-model keyword refinement fix + offline fallback, isolated MySQL `8.0.45` E2E cache/draft/Resource Guardian flow, `86` backend tests + `22` Vitest tests + authenticated headless Chrome walkthrough).
 
 ## Completed Tasks
+### Social Media hashtags and account privacy (2026-12-22)
+
+- New and regenerated drafts filter email hashtags from generated fields and configured defaults. The filter also recognizes compact tags derived from known account addresses. Social previews use the website name or a neutral label when the profile name contains an address. Existing drafts and publication history stay unchanged.
+- The generation workers read the public [Mastodon trending tags](https://docs.joinmastodon.org/methods/trends/) and [Google Trends regional searches](https://support.google.com/trends/answer/3076011?hl=en-SG) through the existing safe HTTP client. They cache public results for 15 minutes and match terms locally against each post. Only a country code goes to Google, defaulting to PH when no target country is set. Search trends do not establish popularity on a specific social platform.
+- A draft can include up to two matching trends alongside permitted model or default tags. Missing feeds leave those other tags available. Tag selection respects website restrictions, profile preferences and character limits. Weekly captions now accept optional tags per post, and random drafts use the writer's existing editorial service when checking image settings.
+- A live read returned 20 public tags and 10 PH search terms. A local browser check verified authentication and the preview with an email-based profile. Ruff, Nuxt type checking, the production build, 99 frontend tests and 565 backend tests passed. The 33 MySQL tests skipped without an isolated test URL. Offline Alembic still stops at the existing database query in migration 0003. This change requires no schema update.
+
+### Pending blog topics and approved weekly plans (2026-12-22)
+
+- **Website Blogs** and **Medium Blogs** list pending topics across websites, with a separate **All articles** view. The admin API loads one summary per topic, filters by destination before pagination and fetches the full draft only when opened. The editor uses the article's website for profiles, keywords and changes.
+- **Clear Plan** excludes approved topics and rechecks approval under a row lock before removing anything linked to the topic. Individual removal and the social and manual workflows are unchanged.
+- Ruff, Nuxt type checking, the production build and 98 frontend tests passed. Local FastAPI and Nuxt checks verified health and access control. A browser run with fixtures reached topic 101, opened drafts from a different website, created an article under its owner and confirmed that Clear Plan stays disabled for an approved topic with a draft needing review.
+- The backend suite passed 557 tests and skipped 33 MySQL tests. No isolated test URL was configured and the local test schema denied access. Offline Alembic generation stopped at the existing database query in migration 0003. These blog changes require no schema migration.
+
 ### Social weekly plans by website and account (2026-12-18)
 
 - **Editorial Planner** reserves gaps per website, medium, social account, type and Manila date. It sends small batches to the shared MySQL worker and restores progress on reload. The calendar supports retrying one unfinished post. Editorial preparation runs in the worker and Manual limits are unchanged.

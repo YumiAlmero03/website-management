@@ -35,6 +35,7 @@ import {
   Unlink,
 } from 'lucide-vue-next'
 import { EditorContent, useEditor } from '@tiptap/vue-3'
+import { useBlogTopics, type BlogTopic } from '~/composables/useBlogTopics'
 import {
   analyzeArticleStructure,
   articleEditorExtensions,
@@ -87,22 +88,13 @@ const endingSections: { label: string; value: EndingSection }[] = [
   { label: 'Final Thoughts', value: 'final_thoughts' },
 ]
 
-interface Topic {
-  id: number
-  title: string
-  focus_keyphrase: string
-  status: string
-  medium_id?: number | null
-  article_scope?: ArticleScope
-  target_publish_at?: string | null
-}
-
 interface Article {
   id: number
   website_id: number
   featured_media_id: number | null
   featured_image_url?: string | null
   topic_id: number
+  topic_target_publish_at?: string | null
   medium_id?: number | null
   article_scope?: ArticleScope
   article_type?: string
@@ -210,12 +202,16 @@ const uiStore = useUiStore()
 const toast = useToast()
 const mediumApi = useMediumsApi()
 const wordpressComApi = useWordPressComApi()
-const editorialMediums = ref<Medium[]>([])
+const allEditorialMediums = ref<Medium[]>([])
 const activeMediumFilter = ref<number>(0)
-const mediumById = computed(() => new Map(editorialMediums.value.map(item => [item.id, item])))
+const {
+  topics, topicView, topicPage, topicPageSize, topicTotal, topicsLoading, topicsError,
+  loadTopics, syncTopicArticle, articleIdForTopic,
+} = useBlogTopics(props.scope, activeMediumFilter)
+const mediumById = computed(() => new Map(allEditorialMediums.value.map(item => [item.id, item])))
 const mediumFilterItems = computed(() => [
   { label: 'All editorial mediums', value: 0 },
-  ...editorialMediums.value.map(item => ({
+  ...allEditorialMediums.value.map(item => ({
     label: `${item.account_name} · ${item.platform_name}`,
     value: item.id,
   })),
@@ -237,13 +233,16 @@ const bloggerBlog = ref('')
 const cmsActionBusy = ref(false)
 const telegraphConfirm = ref(false)
 const telegraphTarget = ref<ArticlePublishingProfile | null>(null)
+// Only site-specific tools use the global selector. An open article owns its site context.
 const websiteId = computed(() => {
   const routeSite = Number(route.query.website_id)
-  return uiStore.selectedWebsiteId ?? (Number.isSafeInteger(routeSite) && routeSite > 0 ? routeSite : null)
+  const site = Number.isSafeInteger(routeSite) && routeSite > 0 ? routeSite : null
+  if (site && (route.query.id || route.query.medium_id || route.query.publishing_profiles)) return site
+  return uiStore.selectedWebsiteId ?? site
 })
-const topics = ref<Topic[]>([])
-const articles = ref<Article[]>([])
-const selectedTopicId = ref<number | undefined>()
+const editorialMediums = computed(() => allEditorialMediums.value.filter(medium =>
+  websiteId.value && medium.assigned_website_ids.includes(websiteId.value),
+))
 const selectedArticle = ref<Article | null>(null)
 const validation = ref<ValidationResult | null>(null)
 const validatedSnapshot = ref('')
@@ -401,6 +400,8 @@ const linkSearchQuery = ref('')
 const imageModalOpen = ref(false)
 const imageUrlInput = ref('')
 const imageAltInput = ref('')
+const imageLinkInput = ref('')
+const editingSelectedImage = ref(false)
 const publishedUrl = ref('')
 const sourceUrl = ref('')
 const sourceNotes = ref('')
@@ -434,13 +435,7 @@ const cmsPlatformChoices = computed(() => {
     ? cmsOptions.filter(option => option.value === profileMedium.value?.platform_key)
     : []
 })
-const selectedArticleMediumId = computed(() => {
-  const art = selectedArticle.value
-  if (!art) return null
-  if (art.medium_id != null) return art.medium_id
-  const linked = topics.value.find(item => item.id === art.topic_id)
-  return linked?.medium_id ?? null
-})
+const selectedArticleMediumId = computed(() => selectedArticle.value?.medium_id ?? null)
 const availablePublishProfiles = computed(() =>
   filterPublishingProfilesForArticle(
     publishingProfiles.value,
@@ -592,7 +587,9 @@ const selectedWebsiteDomain = computed(() =>
   uiStore.websitesCatalog.find(site => site.id === websiteId.value)?.domain ?? null,
 )
 const selectedWebsiteName = computed(() =>
-  uiStore.websitesCatalog.find(site => site.id === websiteId.value)?.name ?? 'your website',
+  uiStore.websitesCatalog.find(site => site.id === websiteId.value)?.name
+  ?? topics.value.find(item => item.website_id === websiteId.value)?.website_name
+  ?? `Website #${websiteId.value}`,
 )
 const articleStructure = computed(() =>
   analyzeArticleStructure(selectedArticle.value?.body_html || '', selectedWebsiteDomain.value),
@@ -707,43 +704,26 @@ function warnBeforeUnload(event: BeforeUnloadEvent) {
 
 onBeforeRouteLeave(() => confirmArticleChange())
 
-async function load() {
+async function loadEditor() {
   const version = ++loadVersion
   const siteId = websiteId.value
+  errorMessage.value = ''
   if (!siteId) {
-    topics.value = []
-    articles.value = []
+    loading.value = false
     publishingProfiles.value = []
     clearArticle()
     return
   }
   loading.value = true
-  errorMessage.value = ''
   try {
-    const root = `/api/v1/editorial/websites/${siteId}`
-    const mediumFilterParam = isMediumScope.value && activeMediumFilter.value > 0
-      ? `&medium_id=${activeMediumFilter.value}`
-      : ''
-    const [topicResult, articleResult, profiles] = await Promise.all([
-      request<{ items: Topic[] }>(`${root}/topics?status=approved&scope=${props.scope}${mediumFilterParam}&page_size=100`),
-      request<{ items: Article[] }>(`${root}/articles?scope=${props.scope}${mediumFilterParam}&page_size=100`),
-      request<ArticlePublishingProfile[]>(`${root}/publishing-profiles?scope=${props.scope}`),
-    ])
+    const profiles = await request<ArticlePublishingProfile[]>(
+      `/api/v1/editorial/websites/${siteId}/publishing-profiles?scope=${props.scope}`,
+    )
     if (version !== loadVersion) return
-    topics.value = topicResult.items
-    articles.value = articleResult.items
     publishingProfiles.value = profiles
     const scopedEnabled = availablePublishProfiles.value
     if (!scopedEnabled.some(profile => profile.id === publishProfileId.value)) {
       publishProfileId.value = scopedEnabled[0]?.id
-    }
-    if (
-      selectedArticle.value
-      && isMediumScope.value
-      && activeMediumFilter.value > 0
-      && !articleResult.items.some(item => item.id === selectedArticle.value?.id)
-    ) {
-      if (!draftDirty.value) clearArticle()
     }
     const articleId = selectedArticle.value?.id || Number(route.query.id)
     const routeSite = Number(route.query.website_id)
@@ -760,36 +740,22 @@ async function load() {
   }
 }
 
-async function createArticle() {
-  if (!websiteId.value || !selectedTopicId.value || !confirmArticleChange()) return
+async function openTopic(topic: BlogTopic) {
+  if (saving.value || articleLoading.value || topic.article_id === selectedArticle.value?.id
+    || !confirmArticleChange()) return
+  clearAutosave()
   saving.value = true
   try {
-    const created = await request<Article>(
-      `/api/v1/editorial/websites/${websiteId.value}/topics/${selectedTopicId.value}/article`,
-      { method: 'POST' },
-    )
-    if (!articles.value.some(article => article.id === created.id)) {
-      articles.value.unshift(created)
+    const id = await articleIdForTopic(topic)
+    if (!id) return
+    if (topic.website_id === websiteId.value) {
+      await selectArticle(id)
     }
-    await selectArticle(created.id)
-  }
-  catch (error) {
-    toast.add({
-      title: 'Article workspace not created',
-      description: extractErrorMessage(error, 'Could not create an article workspace.'),
-      color: 'error',
-    })
-  }
-  finally {
-    saving.value = false
-  }
-}
-
-async function openArticle(articleId: number) {
-  if (articleId === selectedArticle.value?.id || !confirmArticleChange()) return
-  clearAutosave()
-  try {
-    await selectArticle(articleId)
+    else {
+      clearArticle()
+      // The site watcher loads the owner's profiles before opening the article.
+      await router.replace({ query: { website_id: String(topic.website_id), id: String(id) } })
+    }
   }
   catch (error) {
     toast.add({
@@ -797,6 +763,9 @@ async function openArticle(articleId: number) {
       description: extractErrorMessage(error, 'The article could not be loaded.'),
       color: 'error',
     })
+  }
+  finally {
+    saving.value = false
   }
 }
 
@@ -829,7 +798,7 @@ async function selectArticle(articleId: number) {
   generationJob.value = null
   publicationJob.value = null
   setArticle(article)
-  articles.value = articles.value.map(item => item.id === article.id ? article : item)
+  syncTopicArticle(article)
   if (route.query.id !== String(article.id) || route.query.website_id !== String(siteId)) {
     void router.replace({ query: { ...route.query, id: String(article.id), website_id: String(siteId) } })
   }
@@ -853,19 +822,15 @@ async function selectArticle(articleId: number) {
   if (loadedPublications.status === 'fulfilled') publications.value = loadedPublications.value
   if (loadedSources.status === 'fulfilled') sources.value = loadedSources.value
   if (loadedLinks.status === 'fulfilled') links.value = loadedLinks.value
-  const linkedTopic = article.topic_id
-    ? topics.value.find(item => item.id === article.topic_id)
-    : undefined
-  const targetMediumId = article.medium_id ?? linkedTopic?.medium_id ?? null
   const matchingProfiles = filterPublishingProfilesForArticle(
     publishingProfiles.value,
     props.scope,
-    targetMediumId,
+    article.medium_id,
   )
   const matchingProfile = matchingProfiles[0]
   publishProfileId.value = matchingProfile?.id
-  if (matchingProfile && matchingProfile.platform === 'wordpress_com' && linkedTopic?.target_publish_at) {
-    const manilaInput = utcToManilaDateTimeInput(linkedTopic.target_publish_at)
+  if (matchingProfile?.platform === 'wordpress_com' && article.topic_target_publish_at) {
+    const manilaInput = utcToManilaDateTimeInput(article.topic_target_publish_at)
     const targetUtc = manilaInput ? manilaDateTimeToUtc(manilaInput) : null
     if (manilaInput && targetUtc && Date.parse(targetUtc) > Date.now()) {
       requestedPublishStatus.value = 'schedule'
@@ -1321,19 +1286,13 @@ async function createTelegraphAccount() {
   }
 }
 
-async function loadEditorialMediums(siteId: number) {
+async function loadEditorialMediums() {
   try {
-    const data = await mediumApi.list({ category: 'editorial', website_id: siteId, is_active: true })
-    if (websiteId.value !== siteId) return
-    editorialMediums.value = data.items
-    const routeMedium = Number(route.query.medium_id)
-    if (routeMedium && data.items.some(item => item.id === routeMedium) && !editingProfileId.value) {
-      chooseMedium(routeMedium)
-      mediumSettingsOpen.value = true
-    }
+    const data = await mediumApi.list({ category: 'editorial', is_active: true })
+    allEditorialMediums.value = data.items
   }
   catch (error) {
-    if (websiteId.value === siteId) toast.add({ title: 'Could not list Editorial Mediums', description: extractErrorMessage(error), color: 'error' })
+    toast.add({ title: 'Could not list Editorial Mediums', description: extractErrorMessage(error), color: 'error' })
   }
 }
 
@@ -1530,11 +1489,6 @@ async function generatePostingImage() {
         }
       }
     }
-    articles.value = articles.value.map(item =>
-      item.id === article.id
-        ? { ...item, featured_media_id: featuredMediaId, featured_image_url: previewUrl }
-        : item,
-    )
     toast.add({
       title: 'Featured image generated',
       description: 'Generated with the AI Image Generator and attached for posting.',
@@ -1650,7 +1604,7 @@ async function saveArticle(showToast = true): Promise<boolean> {
       savedSnapshot.value = JSON.stringify(saved)
       article.status = saved.status
     }
-    articles.value = articles.value.map(item => item.id === saved.id ? saved : item)
+    syncTopicArticle(saved)
     try {
       const loaded = await request<typeof revisions.value>(`${root}/revisions`)
       if (selectedArticle.value?.id === saved.id) revisions.value = loaded
@@ -1689,7 +1643,7 @@ async function approveArticle() {
     )
     websiteBlogApprovalOpen.value = false
     setArticle(approved)
-    articles.value = articles.value.map(item => item.id === approved.id ? approved : item)
+    syncTopicArticle(approved)
     await selectArticle(approved.id)
     toast.add({
       title: approved.status === 'scheduled' ? 'Article approved and scheduled'
@@ -1736,9 +1690,9 @@ async function updateWebsiteBlog(action: 'reschedule' | 'reject' | 'cancel') {
         const nextQuery = { ...route.query }
         delete nextQuery.id
         delete nextQuery.article_id
-        void router.replace({ query: nextQuery })
+        await router.replace({ query: nextQuery })
       }
-      await load()
+      await loadTopics()
       toast.add({
         title: 'Article rejected and removed',
         description: 'The article was permanently deleted and its keyword and posting slot are available again.',
@@ -1775,9 +1729,9 @@ async function rejectEditorialArticle() {
       const nextQuery = { ...route.query }
       delete nextQuery.id
       delete nextQuery.article_id
-      void router.replace({ query: nextQuery })
+      await router.replace({ query: nextQuery })
     }
-    await load()
+    await loadTopics()
     toast.add({
       title: 'Article rejected and removed',
       description: 'The article was permanently deleted and its keyword and posting slot are available again.',
@@ -1828,7 +1782,7 @@ async function recordManualPublication() {
       { method: 'POST', body: { published_url: publishedUrl.value.trim() } },
     )
     publishedUrl.value = ''
-    await load()
+    await loadEditor()
     toast.add({
       title: 'Publication URL recorded',
       description: 'This is marked as administrator-reported and is not API-verified.',
@@ -2035,24 +1989,54 @@ function removeActiveLink() {
   linkModalOpen.value = false
 }
 
-function openImageModal() {
+function openImageModal(editExisting = false) {
   if (editorLocked.value) return
   if (editorMode.value === 'html') setEditorMode('visual')
+  if (editExisting && editor.value?.isActive('image')) {
+    const imgAttrs = editor.value.getAttributes('image') as { src?: string; alt?: string }
+    const linkAttrs = editor.value.getAttributes('link') as { href?: string }
+    editingSelectedImage.value = true
+    imageUrlInput.value = imgAttrs.src || 'https://'
+    imageAltInput.value = imgAttrs.alt || ''
+    imageLinkInput.value = linkAttrs.href || ''
+    inlineImagePrompt.value = ''
+    imageModalOpen.value = true
+    return
+  }
+  editingSelectedImage.value = false
   imageUrlInput.value = 'https://'
   imageAltInput.value = ''
+  imageLinkInput.value = ''
   inlineImagePrompt.value = ''
   imageModalOpen.value = true
 }
 
-function insertImageIntoBody(src: string, alt: string) {
+function insertImageIntoBody(src: string, alt: string, linkUrl = '') {
   if (editorMode.value === 'html' && selectedArticle.value) {
     const escapedSrc = src.replaceAll('"', '&quot;')
     const escapedAlt = alt.replaceAll('"', '&quot;')
-    selectedArticle.value.body_html = `${selectedArticle.value.body_html}\n<figure><img src="${escapedSrc}" alt="${escapedAlt}"></figure>`.trim()
+    const imgTag = `<img src="${escapedSrc}" alt="${escapedAlt}">`
+    const wrapped = linkUrl
+      ? `<a href="${linkUrl.replaceAll('"', '&quot;')}" target="_blank" rel="noopener noreferrer">${imgTag}</a>`
+      : imgTag
+    selectedArticle.value.body_html = `${selectedArticle.value.body_html}\n<figure>${wrapped}</figure>`.trim()
     selectedArticle.value.body_markdown = ''
     return
   }
-  editor.value?.chain().focus().setImage({ src, alt }).run()
+  if (!editor.value) return
+  if (linkUrl) {
+    editor.value
+      .chain()
+      .focus()
+      .insertContent({
+        type: 'image',
+        attrs: { src, alt },
+        marks: [{ type: 'link', attrs: { href: linkUrl, target: '_blank', rel: 'noopener noreferrer' } }],
+      })
+      .run()
+    return
+  }
+  editor.value.chain().focus().setImage({ src, alt }).run()
 }
 
 function applyImageModal() {
@@ -2065,7 +2049,32 @@ function applyImageModal() {
     })
     return
   }
-  insertImageIntoBody(url, imageAltInput.value.trim())
+  const linkUrl = imageLinkInput.value.trim()
+  if (linkUrl && !isSafeArticleImageUrl(linkUrl)) {
+    toast.add({
+      title: 'Enter a valid link URL',
+      description: 'Image link URLs must start with http:// or https://.',
+      color: 'warning',
+    })
+    return
+  }
+  const alt = imageAltInput.value.trim()
+  if (editingSelectedImage.value && editor.value?.isActive('image')) {
+    const chain = editor.value.chain().focus().updateAttributes('image', { src: url, alt })
+    if (linkUrl) {
+      chain.extendMarkRange('link').setLink({ href: linkUrl, target: '_blank', rel: 'noopener noreferrer' }).run()
+    }
+    else if (editor.value.isActive('link')) {
+      chain.extendMarkRange('link').unsetLink().run()
+    }
+    else {
+      chain.run()
+    }
+    editingSelectedImage.value = false
+    imageModalOpen.value = false
+    return
+  }
+  insertImageIntoBody(url, alt, linkUrl)
   imageModalOpen.value = false
 }
 
@@ -2114,6 +2123,8 @@ function insertQuickHeading(level: 2 | 3 = 2) {
 
 async function refreshArticles() {
   if (!confirmArticleChange()) return
+  void loadTopics()
+  if (isMediumScope.value) void loadEditorialMediums()
   if (draftDirty.value && selectedArticle.value) {
     clearAutosave()
     try {
@@ -2127,36 +2138,26 @@ async function refreshArticles() {
       })
     }
   }
-  else await load()
+  else await loadEditor()
 }
 
-watch(websiteId, (siteId, previousId) => {
-  if (siteId !== previousId && previousId && !confirmArticleChange()) {
-    uiStore.setWebsiteFilter(previousId)
-    return
-  }
+watch(websiteId, (siteId) => {
   if (selectedArticle.value?.website_id !== siteId) clearArticle()
-  selectedTopicId.value = undefined
-  activeMediumFilter.value = 0
-  editorialMediums.value = []
   publishingProfiles.value = []
   approvedInternalTargets.value = []
+  articleKeywordCheckSeq++
+  quickKeywordCheckSeq++
+  quickKeywordChecking.value = false
   articleKeywordUsage.value = null
   articleKeywordCheckError.value = ''
   quickKeywordUsage.value = null
   quickKeywordError.value = ''
+  requestedPublishStatus.value = 'draft'
+  scheduledPublishAt.value = ''
+  publishedUrl.value = ''
   clearProfileForm()
-  void load().then(() => {
-    if (siteId && websiteId.value === siteId) {
-      if (isMediumScope.value) void loadEditorialMediums(siteId)
-      void loadApprovedInternalTargets(siteId)
-    }
-  })
-}, { immediate: true })
-watch(activeMediumFilter, () => {
-  if (!isMediumScope.value || !websiteId.value) return
-  selectedTopicId.value = undefined
-  void load()
+  void loadEditor()
+  if (siteId) void loadApprovedInternalTargets(siteId)
 })
 watch(
   () => [websiteId.value, selectedArticle.value?.id, selectedArticle.value?.focus_keyphrase],
@@ -2182,10 +2183,15 @@ onBeforeUnmount(() => {
 onMounted(async () => {
   syncEditorContent()
   window.addEventListener('beforeunload', warnBeforeUnload)
-  if (!uiStore.filtersLoaded) await uiStore.refreshGlobalSelectors()
-  const routeSite = Number(route.query.website_id)
-  if ((route.query.medium_id || route.query.id || route.query.publishing_profiles)
-    && uiStore.websitesCatalog.some(site => site.id === routeSite)) uiStore.setWebsiteFilter(routeSite)
+  if (!uiStore.filtersLoaded) void uiStore.refreshGlobalSelectors()
+  void loadTopics()
+  if (websiteId.value) void loadApprovedInternalTargets(websiteId.value)
+  await Promise.all([loadEditor(), isMediumScope.value && loadEditorialMediums()])
+  const routeMedium = Number(route.query.medium_id)
+  if (routeMedium && editorialMediums.value.some(item => item.id === routeMedium) && !editingProfileId.value) {
+    chooseMedium(routeMedium)
+    mediumSettingsOpen.value = true
+  }
 })
 
 </script>
@@ -2204,8 +2210,8 @@ onMounted(async () => {
         </div>
         <p class="mt-1 text-sm text-slate-600 dark:text-slate-400">
           {{ isWebsiteScope
-            ? 'Write, revise, approve, and publish blog articles for your registered website.'
-            : 'Write, revise, approve, and publish editorial articles for external mediums such as WordPress.com and Telegraph.' }}
+            ? 'Review topics and write blog articles across all websites.'
+            : 'Review topics for external editorial mediums across all websites.' }}
         </p>
       </div>
       <div class="flex flex-wrap gap-2">
@@ -2238,29 +2244,20 @@ onMounted(async () => {
         >
           Switch to {{ isWebsiteScope ? 'Medium Blogs' : 'Website Blogs' }}
         </UButton>
-        <UButton color="neutral" variant="outline" :disabled="loading || draftSaving" @click="refreshArticles">
+        <UButton color="neutral" variant="outline" :disabled="loading || topicsLoading || draftSaving" @click="refreshArticles">
           <RefreshCw class="mr-1 h-4 w-4" /> Refresh
         </UButton>
       </div>
     </div>
     <UAlert
-      v-if="!websiteId"
-      color="warning"
-      title="Select a website"
-      :description="isWebsiteScope
-        ? 'Choose a website in the global website selector to view its website blog articles.'
-        : 'Choose a website in the global website selector to view medium blog articles targeting it.'"
-    />
-    <UAlert
-      v-else-if="errorMessage"
+      v-if="errorMessage"
       color="error"
-      :title="isWebsiteScope ? 'Website blogs unavailable' : 'Medium blogs unavailable'"
+      title="Could not load the article editor"
       :description="errorMessage"
     />
-    <template v-else-if="websiteId">
-    <details :open="mediumSettingsOpen" class="rounded-lg border border-default bg-default p-4" @toggle="mediumSettingsOpen = ($event.target as HTMLDetailsElement).open">
+    <details v-if="websiteId" :open="mediumSettingsOpen" class="rounded-lg border border-default bg-default p-4" @toggle="mediumSettingsOpen = ($event.target as HTMLDetailsElement).open">
       <summary class="cursor-pointer text-sm font-semibold">
-        {{ isWebsiteScope ? 'Website CMS Profiles' : 'Medium Publishing Profiles' }}
+        {{ isWebsiteScope ? 'Website CMS Profiles' : 'Medium Publishing Profiles' }} · {{ selectedWebsiteName }}
       </summary>
       <div class="mt-4 space-y-4">
           <div class="flex flex-wrap items-center justify-between gap-2">
@@ -2475,18 +2472,18 @@ onMounted(async () => {
         <UButton :loading="cmsActionBusy" @click="createTelegraphAccount">Create account</UButton>
       </template>
     </UModal>
-    <div class="grid gap-5 xl:grid-cols-[320px_1fr]">
-      <aside class="space-y-4 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+    <div class="grid gap-5 xl:grid-cols-[340px_minmax(0,1fr)]">
+      <aside class="min-w-0 space-y-4 self-start rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
         <!-- Quick Website Keyword Checker (Website Blogs only) -->
         <div
-          v-if="isWebsiteScope"
+          v-if="isWebsiteScope && websiteId"
           class="space-y-2 rounded-md border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-950/50"
         >
           <div class="flex items-center justify-between gap-2">
             <h3 class="text-xs font-semibold text-slate-800 dark:text-slate-100">
               Keyword Usage Checker
             </h3>
-            <span class="text-[11px] text-slate-500">Website blogs</span>
+            <span class="truncate text-[11px] text-slate-500">{{ selectedWebsiteName }}</span>
           </div>
           <form class="flex gap-1.5" @submit.prevent="runQuickKeywordCheck">
             <UInput
@@ -2549,58 +2546,71 @@ onMounted(async () => {
           />
         </div>
 
-        <h2 class="font-semibold">
-          {{ isWebsiteScope ? 'Website blog drafts' : 'Medium blog drafts' }}
-        </h2>
-        <div class="flex gap-2">
-          <USelect
-            v-model="selectedTopicId"
-            :items="topics.filter(topic => topic.status === 'approved').map(topic => ({
-              label: isMediumScope && topic.medium_id ? `${topic.title} (${mediumLabel(topic.medium_id)})` : topic.title,
-              value: topic.id,
-            }))"
-            :placeholder="isWebsiteScope ? 'Choose a website topic' : 'Choose a medium topic'"
-            class="min-w-0 flex-1"
-          />
-          <UButton :disabled="!selectedTopicId || saving" aria-label="Create article" @click="createArticle">
-            <Plus class="h-4 w-4" />
-          </UButton>
+        <div class="flex items-center justify-between gap-2">
+          <h2 class="text-sm font-semibold">All websites</h2>
+          <UBadge color="neutral" variant="subtle">{{ topicTotal }}</UBadge>
         </div>
-        <p v-if="!articles.length" class="py-4 text-sm text-slate-500">
-          {{ isWebsiteScope
-            ? 'No website blog drafts yet. Generate weekly slots in Blog Generation or pick an approved website topic above.'
-            : 'No medium blog drafts yet. Approve medium topics in Editorial Planner or pick an approved medium topic above.' }}
+        <UTabs
+          v-model="topicView"
+          :content="false"
+          :items="[{ label: 'Pending topics', value: 'pending' }, { label: 'All articles', value: 'articles' }]"
+          size="sm"
+        />
+        <UAlert v-if="topicsError" color="error" title="Could not load topics" :description="topicsError" />
+        <p v-else-if="topicsLoading && !topics.length" class="text-sm text-muted">Loading…</p>
+        <p v-else-if="!topics.length" class="text-sm text-muted">
+          {{ topicView === 'pending' ? 'No pending topics.' : 'No articles yet.' }}
         </p>
-        <button
-          v-for="article in articles"
-          :key="article.id"
-          class="block w-full rounded-md border p-3 text-left"
-          :class="selectedArticle?.id === article.id ? 'border-primary-500 bg-primary-50 dark:bg-primary-950/30' : 'border-slate-200 dark:border-slate-800'"
-          @click="openArticle(article.id)"
-        >
-          <div class="flex flex-wrap items-center gap-1.5">
-            <UBadge
-              v-if="isMediumScope && article.medium_id"
-              color="info"
-              variant="subtle"
-              size="xs"
+        <ul v-else class="max-h-[65vh] space-y-2 overflow-y-auto" :key="`${topicView}-${topicPage}`">
+          <li
+            v-for="topic in topics"
+            :key="topic.id"
+            class="relative space-y-1.5 rounded-md border p-3 text-sm break-words"
+            :class="selectedArticle?.id === topic.article_id ? 'border-primary-500 bg-primary-50 dark:bg-primary-950/30' : 'border-default hover:border-primary-400'"
+          >
+            <div class="flex flex-wrap items-center gap-1.5 text-xs text-muted">
+              <span class="font-medium">{{ topic.website_name }}</span>
+              <UBadge v-if="topic.medium_id" color="info" variant="subtle" size="xs">
+                {{ mediumLabel(topic.medium_id) }}
+              </UBadge>
+              <UBadge v-else-if="topic.weekly_blog" variant="subtle" size="xs">Weekly Blog</UBadge>
+            </div>
+            <button
+              v-if="topic.article_id || topic.status === 'approved'"
+              type="button"
+              class="block cursor-pointer text-left font-medium after:absolute after:inset-0"
+              :disabled="loading || saving || articleLoading || draftSaving"
+              @click="openTopic(topic)"
             >
-              {{ mediumLabel(article.medium_id) }}
-            </UBadge>
-            <UBadge
-              v-else-if="isWebsiteScope && article.website_blog"
-              color="primary"
-              variant="subtle"
-              size="xs"
-            >
-              Weekly Blog
-            </UBadge>
-          </div>
-          <span class="mt-0.5 block truncate text-sm font-medium">{{ article.title }}</span>
-          <span class="text-xs text-slate-500">
-            {{ humanizeCategory(article.status) }}<template v-if="article.focus_keyphrase"> · {{ article.focus_keyphrase }}</template>
-          </span>
-        </button>
+              {{ topic.article_title || topic.title }}
+              <span v-if="!topic.article_id" class="mt-1 flex items-center gap-1 text-xs text-primary">
+                <Plus class="size-3.5" /> Create article
+              </span>
+            </button>
+            <p v-else class="font-medium">{{ topic.title }}</p>
+            <p v-if="topicView === 'pending' && topic.article_title && topic.article_title !== topic.title" class="text-xs text-muted">
+              Topic · {{ topic.title }}
+            </p>
+            <p class="text-xs text-muted">
+              <template v-if="topicView === 'pending' && topic.article_status && topic.status !== 'approved' && topic.status !== topic.article_status">
+                {{ humanizeCategory(topic.status) }} ·
+              </template>
+              {{ humanizeCategory(topic.article_status || topic.status) }}<template v-if="topic.focus_keyphrase"> · {{ topic.focus_keyphrase }}</template>
+            </p>
+            <p v-if="topic.target_publish_at" class="text-xs text-muted">{{ formatDateTime(topic.target_publish_at) }}</p>
+            <NuxtLink
+              v-if="!topic.article_id && topic.status !== 'approved'"
+              :to="{ path: '/keyword-research', query: { website_id: topic.website_id } }"
+              class="inline-block text-xs text-primary hover:underline"
+            >Review in Keyword Research</NuxtLink>
+          </li>
+        </ul>
+        <UPagination
+          v-if="topicTotal > topicPageSize"
+          :page="topicPage" :total="topicTotal" :items-per-page="topicPageSize"
+          :disabled="topicsLoading" :show-edges="false" :sibling-count="0" size="xs"
+          @update:page="loadTopics"
+        />
       </aside>
 
       <section v-if="selectedArticle" class="space-y-4 rounded-lg border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
@@ -2609,6 +2619,7 @@ onMounted(async () => {
             <h2 class="font-semibold">
               {{ isWebsiteScope ? 'Website blog editor' : 'Medium blog editor' }}
             </h2>
+            <UBadge color="neutral" variant="subtle" size="xs">{{ selectedWebsiteName }}</UBadge>
             <UBadge
               v-if="isMediumScope && selectedArticleMediumId"
               color="info"
@@ -3167,9 +3178,20 @@ onMounted(async () => {
                 variant="ghost"
                 :disabled="editorLocked"
                 title="Insert image"
-                @click="openImageModal"
+                @click="openImageModal(false)"
               >
                 <ImageIcon class="h-3.5 w-3.5" />
+              </UButton>
+              <UButton
+                v-if="editor?.isActive('image')"
+                size="xs"
+                color="primary"
+                variant="soft"
+                :disabled="editorLocked || editorMode === 'html'"
+                title="Edit selected image alt text and link"
+                @click="openImageModal(true)"
+              >
+                Edit Image
               </UButton>
 
               <span class="mx-1 h-4 w-px bg-slate-200 dark:bg-slate-700" />
@@ -3388,12 +3410,12 @@ onMounted(async () => {
           </template>
         </UModal>
 
-        <!-- Insert Image Modal -->
-        <UModal v-model:open="imageModalOpen" title="Insert Image">
+        <!-- Insert / Edit Image Modal -->
+        <UModal v-model:open="imageModalOpen" :title="editingSelectedImage ? 'Edit Image' : 'Insert Image'">
           <template #body>
             <div class="space-y-4 text-xs">
               <div
-                v-if="canUseEditorialAiImages"
+                v-if="canUseEditorialAiImages && !editingSelectedImage"
                 class="space-y-2 rounded-md border border-slate-200 bg-slate-50/80 p-3 dark:border-slate-800 dark:bg-slate-950/50"
               >
                 <div class="flex items-center justify-between gap-2">
@@ -3433,12 +3455,16 @@ onMounted(async () => {
                   <span class="font-medium">Alternative text (alt)</span>
                   <UInput v-model="imageAltInput" size="sm" placeholder="Short description of the image" />
                 </label>
+                <label class="block space-y-1">
+                  <span class="font-medium">Link URL (optional)</span>
+                  <UInput v-model="imageLinkInput" size="sm" placeholder="https://example.com/target-page" />
+                </label>
                 <div class="flex justify-end gap-2 pt-1">
                   <UButton type="button" size="xs" color="neutral" variant="outline" @click="imageModalOpen = false">
                     Cancel
                   </UButton>
                   <UButton type="submit" size="xs" color="primary">
-                    Insert Image
+                    {{ editingSelectedImage ? 'Save Image' : 'Insert Image' }}
                   </UButton>
                 </div>
               </form>
@@ -3783,12 +3809,9 @@ onMounted(async () => {
           </ul>
         </section>
       </section>
-      <section v-else class="rounded-lg border border-dashed border-slate-300 p-10 text-center text-sm text-slate-500 dark:border-slate-700">
-        {{ isWebsiteScope
-          ? 'Select a website blog draft or choose an approved website topic to start writing.'
-          : 'Select a medium blog draft or choose an approved medium topic to start writing.' }}
+      <section v-else class="self-start rounded-lg border border-dashed border-slate-300 p-10 text-center text-sm text-slate-500 dark:border-slate-700">
+        {{ loading || articleLoading ? 'Loading editor…' : 'Open a draft or choose an approved topic to start writing.' }}
       </section>
     </div>
-    </template>
   </div>
 </template>

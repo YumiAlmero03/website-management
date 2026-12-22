@@ -352,6 +352,7 @@ class MediumService:
             ai_instructions=medium.ai_instructions,
             article_min_words=medium.article_min_words,
             article_max_words=medium.article_max_words,
+            featured_image_enabled=bool(getattr(medium, "featured_image_enabled", True)),
             is_active=medium.is_active,
             is_archived=medium.is_archived,
             assigned_website_ids=site_ids,
@@ -528,7 +529,7 @@ class MediumService:
             raise ValidationAppError("Article length is available for editorial Mediums only.")
         if changes.get("is_active") and (medium.is_archived or not platform.is_active):
             raise ConflictError("An archived account or disabled platform cannot be enabled.")
-        for key in ("account_name", "notes", "is_active"):
+        for key in ("account_name", "notes", "is_active", "featured_image_enabled"):
             if key in changes and changes[key] is None:
                 raise ValidationAppError(f"{key.replace('_', ' ').capitalize()} cannot be null.")
         if "profile_url" in changes:

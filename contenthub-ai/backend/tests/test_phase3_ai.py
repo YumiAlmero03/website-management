@@ -572,6 +572,7 @@ def test_scenarios_14_to_19_prompts_security_preview_context_and_caching(
     test_settings: Settings,
     memory_repos: dict[str, Any],
     db_diagnostic_ok: Any,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client, csrf = auth_client
     fake_gemini = FakeGeminiProviderClient()
@@ -717,7 +718,11 @@ def test_scenarios_14_to_19_prompts_security_preview_context_and_caching(
     prof_resp = client.post(
         f"/api/v1/websites/{site_a['id']}/social-profiles",
         headers={"X-CSRF-Token": csrf},
-        json={"platform_key": "facebook", "profile_name": "Alpha FB"},
+        json={
+            "platform_key": "facebook",
+            "profile_name": "person+page@example.test",
+            "default_hashtags": ["#person+page@example.test", "#PersonPageExampleTest", "#Sports"],
+        },
     )
     assert prof_resp.status_code == 201
 
@@ -730,6 +735,7 @@ def test_scenarios_14_to_19_prompts_security_preview_context_and_caching(
     assert res1.status == "completed"
     assert res1.result_summary["api_calls"] == 1
     assert len(fake_gemini.calls) == 1
+    assert "person" not in fake_gemini.calls[0]["user_prompt"].lower()
 
     # Cache hit on same profile config/content when archiving and re-running non-forced job:
     draft_id = res1.result_summary["created_draft_ids"][0]
@@ -738,6 +744,10 @@ def test_scenarios_14_to_19_prompts_security_preview_context_and_caching(
         headers={"X-CSRF-Token": csrf},
     )
     assert arch.status_code == 200
+    monkeypatch.setattr(
+        "app.services.social_trends.current_trends",
+        lambda settings, country: ("VIP Tournament", "Weather"),
+    )
     cache_job = client.post(
         f"/api/v1/contents/{content_a.id}/generate-social",
         headers={"X-CSRF-Token": csrf},
@@ -747,6 +757,10 @@ def test_scenarios_14_to_19_prompts_security_preview_context_and_caching(
     assert res2.status == "completed"
     assert res2.result_summary["cache_hits"] == 1
     assert len(fake_gemini.calls) == 1
+    cached_id = res2.result_summary["created_draft_ids"][0]
+    cached_draft = memory_repos["social_posts"].get_by_id(cached_id)
+    assert "#VIPTournament" in cached_draft.hashtags_json
+    assert "#Weather" not in cached_draft.assembled_content
     logs = client.get("/api/v1/ai/history", params={"task_type": "social_generation"}).json()
     cache_log, provider_log = logs["items"]
     assert cache_log["cache_hit"] is True and cache_log["total_measured_tokens"] is None

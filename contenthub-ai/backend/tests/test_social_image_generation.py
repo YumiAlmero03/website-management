@@ -96,7 +96,7 @@ def test_social_image_is_validated_persisted_and_website_scoped(
     assert asset.width == 2 and asset.height == 2
     assert image_provider.call is not None
     assert image_provider.call["api_key"] == key
-    assert image_provider.call["model_name"] == "imagen-3.0-generate-002"
+    assert image_provider.call["model_name"] == "imagen-4.0-generate-001"
     assert "Do not include text, logos, or watermarks." in image_provider.call["prompt"]
     assert "safer online play" in image_provider.call["prompt"]
 
@@ -161,12 +161,12 @@ def test_gemini_image_adapter_requests_one_image(monkeypatch: pytest.MonkeyPatch
 
     result = provider.generate_image(
         api_key="key",
-        model_name="imagen-3.0-generate-002",
+        model_name="imagen-4.0-generate-001",
         prompt="A small test image",
     )
 
     assert result == b"generated-image"
-    assert call_args["model"] == "imagen-3.0-generate-002"
+    assert call_args["model"] == "imagen-4.0-generate-001"
     assert call_args["config"].number_of_images == 1
 
 

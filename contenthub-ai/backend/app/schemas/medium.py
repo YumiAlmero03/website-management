@@ -88,6 +88,7 @@ class AccountPostingLimits(PostingLimits):
 class MediumSettingsInput(AccountPostingLimits):
     article_min_words: ArticleWordCount | None = None
     article_max_words: ArticleWordCount | None = None
+    featured_image_enabled: bool | None = None
 
     @model_validator(mode="after")
     def validate_article_length(self) -> MediumSettingsInput:
@@ -208,6 +209,7 @@ class MediumResponse(AccountPostingLimits):
     ai_instructions: str | None = None
     article_min_words: ArticleWordCount | None = None
     article_max_words: ArticleWordCount | None = None
+    featured_image_enabled: bool = True
     is_active: bool
     is_archived: bool
     backlink_post_limits_need_review: bool = False

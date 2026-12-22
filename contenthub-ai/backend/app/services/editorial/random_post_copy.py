@@ -8,6 +8,8 @@ from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from app.services.social_hashtags import without_emails
+
 MANILA = ZoneInfo("Asia/Manila")
 
 RANDOM_POST_STYLES: tuple[tuple[str, str], ...] = (
@@ -359,7 +361,7 @@ def _clean_team_display(raw: str) -> str:
 
 
 def _team_hashtag(team: str) -> str:
-    words = [w for w in re.findall(r"[A-Za-z0-9]+", team) if w]
+    words = re.findall(r"[A-Za-z0-9]+", without_emails(team))
     if not words:
         return "#GameDay"
     significant = [w for w in words if w.lower() not in _TEAM_SHORT_IGNORE]
@@ -412,6 +414,8 @@ def parse_sports_item(item: Any) -> dict[str, str] | None:
 
 
 def _extract_topic_hashtags(title: str, source_name: str, *, limit: int = 3) -> list[str]:
+    title = without_emails(title)
+    source_name = without_emails(source_name)
     tags: list[str] = []
     seen: set[str] = set()
     # Prefer capitalized proper nouns / multi-word names from the title first
@@ -468,7 +472,7 @@ def natural_item_fallback(
 
     if sports is not None:
         ta, tb = sports["team_a"], sports["team_b"]
-        league = sports["league"] or sports["sport"]
+        league = without_emails(sports["league"] or sports["sport"])
         venue_part = f" at {sports['venue']}" if sports["venue"] else ""
         when_part = f" on {sports['when']}" if sports["when"] else ""
         tag_a, tag_b = sports["tag_a"], sports["tag_b"]
@@ -693,7 +697,8 @@ def build_random_localai_prompts(
             "matchup or article details, follow with relatable fan/community commentary, and end "
             "with a genuine question or interactive reaction prompt (for head-to-head matchups, "
             "add two reaction lines like 'React ❤️ for #TeamA\\nReact 👍 for #TeamB'). "
-            "Include 2-4 relevant organic hashtags in `hashtags`."
+            "Include 2-4 relevant organic hashtags in `hashtags`. Never use account names, "
+            "email addresses or other contact information as hashtags."
         )
     else:
         format_rules = (
@@ -727,7 +732,7 @@ def build_random_localai_prompts(
         f"Write exactly {len(entries)} distinct post(s) matching these items in order:\n\n"
         + "\n\n".join(item_blocks)
     )
-    return sys_inst, user_prompt
+    return sys_inst, without_emails(user_prompt) if category == "social" else user_prompt
 
 
 def build_backlink_localai_prompts(
@@ -814,4 +819,4 @@ def build_backlink_localai_prompts(
         f"Write exactly {len(batch)} distinct post(s) in order:\n\n"
         + "\n\n".join(target_lines)
     )
-    return sys_inst, user_prompt
+    return sys_inst, without_emails(user_prompt) if medium.category == "social" else user_prompt

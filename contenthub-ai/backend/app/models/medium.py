@@ -52,6 +52,7 @@ class Medium(TimestampMixin, Base):
     ai_instructions: Mapped[str | None] = mapped_column(Text, nullable=True)
     article_min_words: Mapped[int | None] = mapped_column(Integer)
     article_max_words: Mapped[int | None] = mapped_column(Integer)
+    featured_image_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     is_archived: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     backlink_post_count: Mapped[int | None] = mapped_column(Integer)

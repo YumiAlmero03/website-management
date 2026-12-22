@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.core.exceptions import ConflictError
 from app.models.base import utc_now_naive
+from app.models.blog_generation import WebsiteBlogSlot
 from app.models.content_approval import ContentApproval
 from app.models.content_keyword import ContentKeyword
 from app.models.content_source import (
@@ -87,6 +88,15 @@ class EditorialRepositoryProtocol(Protocol):
     def create_plan_with_topics(
         self, data: dict[str, Any], topics: list[dict[str, Any]]
     ) -> tuple[EditorialPlan, list[EditorialTopic]]: ...
+    def list_blog_topics(
+        self,
+        *,
+        scope: str,
+        medium_id: int | None,
+        pending_statuses: tuple[str, ...] | None,
+        page: int,
+        page_size: int,
+    ) -> tuple[list[dict[str, Any]], int]: ...
     def list_topics(
         self,
         website_id: int,
@@ -408,6 +418,61 @@ class SQLAlchemyEditorialRepository:
             raise
         return plan, rows
 
+    def list_blog_topics(
+        self,
+        *,
+        scope: str,
+        medium_id: int | None,
+        pending_statuses: tuple[str, ...] | None,
+        page: int,
+        page_size: int,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """One summary per topic across sites. Fetch article bodies only in the editor."""
+        topic, article = EditorialTopic, EditorialArticle
+        stmt = (
+            select(
+                topic.id, topic.website_id, Website.name.label("website_name"),
+                topic.medium_id, topic.title, topic.status, topic.target_publish_at,
+                article.id.label("article_id"), article.title.label("article_title"),
+                article.status.label("article_status"),
+                func.coalesce(article.focus_keyphrase, topic.focus_keyphrase).label(
+                    "focus_keyphrase"
+                ),
+                WebsiteBlogSlot.id.is_not(None).label("weekly_blog"),
+            )
+            .select_from(topic)
+            .join(Website, Website.id == topic.website_id)
+            .outerjoin(
+                article, (article.topic_id == topic.id) & (article.website_id == topic.website_id)
+            )
+            .outerjoin(WebsiteBlogSlot, WebsiteBlogSlot.topic_id == topic.id)
+            .where(
+                topic.medium_id.is_(None) if scope == "website" else topic.medium_id.is_not(None)
+            )
+        )
+        if medium_id is not None:
+            stmt = stmt.where(topic.medium_id == medium_id)
+        if pending_statuses is None:
+            stmt = stmt.where(article.id.is_not(None))
+        else:
+            # A topic can need updates even if its previous article was published.
+            # After topic approval, keep it visible until the article is ready.
+            stmt = stmt.where(
+                or_(
+                    topic.status.in_(pending_statuses),
+                    (topic.status == "approved")
+                    & or_(article.id.is_(None), article.status.in_(pending_statuses)),
+                )
+            )
+        total = self.db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
+        updated = func.coalesce(article.updated_at, topic.updated_at)
+        rows = self.db.execute(
+            stmt.order_by(updated.desc(), topic.id.desc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        ).mappings()
+        return [dict(row) for row in rows], total
+
     def list_topics(
         self,
         website_id: int,
@@ -441,7 +506,7 @@ class SQLAlchemyEditorialRepository:
             EditorialTopic.id == topic_id,
         )
         if for_update:
-            statement = statement.with_for_update()
+            statement = statement.with_for_update().execution_options(populate_existing=True)
         return self.db.execute(statement).scalar_one_or_none()
 
     def get_topic_by_hash(self, website_id: int, topic_hash: str) -> EditorialTopic | None:
@@ -837,6 +902,7 @@ class SQLAlchemyEditorialRepository:
             "medium_ai_instructions": medium.ai_instructions or "",
             "platform": platform.key,
             "category": platform.category,
+            "featured_image_enabled": bool(getattr(medium, "featured_image_enabled", True)),
         }
         if medium.article_min_words is not None and medium.article_max_words is not None:
             instructions["article_min_words"] = medium.article_min_words

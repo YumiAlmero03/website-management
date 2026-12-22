@@ -10,7 +10,6 @@ from typing import Any
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
-import feedparser
 import httpx
 
 from app.config import Settings
@@ -39,9 +38,9 @@ from app.services.seo.analysis import (
     find_content_gaps,
     normalize_keyword,
 )
+from app.services.seo.trends import GOOGLE_TRENDS_RSS_URL, parse_google_trends
 
 SEARCH_ANALYTICS_URL = "https://www.googleapis.com/webmasters/v3/sites/{site}/searchAnalytics/query"
-GOOGLE_TRENDS_RSS_URL = "https://trends.google.com/trending/rss"
 MIN_REFRESH_INTERVAL = timedelta(minutes=15)
 MAX_ROWS_PER_REFRESH = 5_000
 MAX_OPPORTUNITIES_PER_REFRESH = 300
@@ -532,28 +531,7 @@ class SearchConsoleResearchService:
                 code="GOOGLE_TRENDS_UNAVAILABLE",
             ) from exc
 
-        parsed_feed = feedparser.parse(response.content)
-        if parsed_feed.bozo and not parsed_feed.entries:
-            raise ServiceUnavailableError(
-                "Google Trends RSS returned an invalid feed.",
-                code="GOOGLE_TRENDS_INVALID_FEED",
-            )
-        items = []
-        seen: set[str] = set()
-        for entry in parsed_feed.entries:
-            keyword = str(entry.get("title") or "").strip()
-            normalized = normalize_keyword(keyword)
-            if not normalized or normalized in seen:
-                continue
-            seen.add(normalized)
-            items.append(
-                {
-                    "keyword": keyword,
-                    "published_at": str(entry.get("published") or "") or None,
-                }
-            )
-            if len(items) == 25:
-                break
+        items = parse_google_trends(response.content)
 
         return {
             "website_id": website_id,

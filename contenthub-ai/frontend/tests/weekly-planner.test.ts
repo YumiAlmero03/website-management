@@ -5,6 +5,7 @@ import {
   getWeekBounds,
   groupCardsByDay,
   isCardMovable,
+  isCardClearable,
   isCardRemovable,
   mapManualTaskToPlannerCard,
   mapSocialPostToPlannerCard,
@@ -116,6 +117,7 @@ describe('Weekly Planner utilities', () => {
         statusLabel: 'Needs Review',
         approvable: false,
       })
+      expect(isCardClearable(card!)).toBe(status !== 'approved')
     }
     for (const status of ['approved', 'awaiting_source_update']) {
       const card = mapTopicToPlannerCard(
@@ -354,6 +356,8 @@ describe('Weekly Planner utilities', () => {
     expect(tgCard?.websiteName).toBe('Random')
     expect(tgCard?.targetWebsiteName).toBeNull()
     expect(tgCard?.statusBucket).toBe('approved')
+    expect(isCardClearable(tgCard!)).toBe(false)
+    expect(isCardRemovable(tgCard!)).toBe(true)
     expect(isCardMovable(tgCard!)).toBe(true)
     expect(isCardMovable(manualCard!)).toBe(false)
     expect(isCardMovable({ statusBucket: 'scheduled', rawStatus: 'publishing' })).toBe(false)

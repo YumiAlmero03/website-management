@@ -166,7 +166,7 @@ def test_batch_contract():
         '{"planned_post_id":4,"caption":"repeat"},{"planned_post_id":4,"caption":"repeat"},'
         '{"planned_post_id":5,"caption":"foreign"}]}'
     )
-    assert valid_captions(raw, {3, 4, 6}) == {3: "First post"}
+    assert valid_captions(raw, {3, 4, 6}) == {3: ("First post", [])}
     assert batch_size(5, 280, 1500, 8192) == 5
     assert batch_size(5, 2200, 750, 4096) == 1
     assert batch_size(5, 280, 1500, 8192, 550) < 5

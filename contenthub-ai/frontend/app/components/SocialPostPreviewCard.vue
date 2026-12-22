@@ -12,6 +12,7 @@ import {
   Share2,
   ThumbsUp,
 } from 'lucide-vue-next'
+import { socialPreviewName } from '~/utils/ai'
 
 export interface PreviewMediaItem {
   url: string
@@ -75,9 +76,7 @@ function markBroken(url: string) {
 
 const normalizedPlatform = computed(() => (props.platformKey || 'custom_social').toLowerCase())
 
-const displayName = computed(
-  () => props.profileName?.trim() || props.websiteName?.trim() || 'Brand Account',
-)
+const displayName = computed(() => socialPreviewName(props.profileName, props.websiteName))
 
 const handleSlug = computed(() => {
   const base = displayName.value

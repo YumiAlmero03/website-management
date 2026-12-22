@@ -47,6 +47,7 @@ from app.schemas.ai import (
 )
 from app.schemas.common import PaginationMeta
 from app.schemas.social_post import SocialPostRegenerateRequest
+from app.services import social_trends
 from app.services.ai.banned_word_matching import BannedWordMatcher, BannedWordViolation
 from app.services.ai.banned_word_policy import (
     banned_prompt,
@@ -88,6 +89,7 @@ from app.services.ai.response_validator import (
     MultiProfileSocialBatchOutput,
     ValidatedAssembledDraft,
     parse_structured_response,
+    sanitize_hashtags,
     validate_multi_profile_batch,
 )
 from app.services.ai.token_tracker import estimate_tokens_from_text, resolve_usage_fields
@@ -105,6 +107,7 @@ from app.services.monitoring.health_service import HealthService
 from app.services.monitoring.resource_slots import resource_slot
 from app.services.publishers.media import editorial_media_url
 from app.services.settings_service import SettingsService
+from app.services.social_hashtags import email_aliases, social_prompt, without_emails
 from app.services.social_image_generation_service import SocialImageGenerationService
 
 logger = get_logger("ai.generation")
@@ -2462,7 +2465,10 @@ class AiGenerationService:
                 and self.image_generation_service is not None
                 and is_editorial_medium_article(topic, destination_context=destination_context)
             ):
-                need_featured = (
+                featured_allowed = bool(
+                    (destination_context or {}).get("featured_image_enabled", True)
+                )
+                need_featured = featured_allowed and (
                     (getattr(current, "featured_media_id", None) is None)
                     if fixing
                     else (regenerating or getattr(current, "featured_media_id", None) is None)
@@ -3210,6 +3216,7 @@ class AiGenerationService:
         exchange_prompt: tuple[str, str] | None = None
         exchange_result: ProviderGenerationResult | None = None
         social_log_session: AiPromptLogSession | None = None
+        trends: tuple[str, ...] | None = None
         exchange_estimate: int | None = None
         exchange_template_id: int | None = None
         try:
@@ -3263,12 +3270,23 @@ class AiGenerationService:
                 )
 
                 profile_lines: list[str] = []
+                tags_by_profile: dict[int, list[str]] = {}
                 medium_instr_by_profile: dict[int, str] = {}
                 for prof, plat in pending_batch:
                     eff_lang = prof.custom_language or site.primary_language
                     eff_tone = prof.writing_tone or site.tone or "Clear"
                     eff_limit = prof.character_limit or plat.default_max_chars
-                    eff_tags = list(prof.default_hashtags or site.default_hashtags or [])
+                    raw_tags = list(prof.default_hashtags or site.default_hashtags or [])
+                    eff_tags = sanitize_hashtags(
+                        raw_tags,
+                        restricted_keywords=list(site.restricted_keywords or []),
+                        include_hashtags=prof.include_hashtags,
+                        platform=plat,
+                        aliases=email_aliases(
+                            prof.profile_name, prof.external_account_id, *raw_tags
+                        ),
+                    )
+                    tags_by_profile[prof.id] = eff_tags
                     eff_cta = prof.default_cta or site.default_cta or ""
                     p_tpl = prompts_map.get(prof.id)
                     extra_prompt_hint = (
@@ -3283,8 +3301,8 @@ class AiGenerationService:
                     )
                     profile_lines.append(
                         f"- social_profile_id={prof.id} | platform={plat.platform_key} | "
-                        f"profile_name='{prof.profile_name}' | language={eff_lang} | "
-                        f"tone='{eff_tone}' | "
+                        f"profile_name='{without_emails(prof.profile_name)}' | "
+                        f"language={eff_lang} | tone='{eff_tone}' | "
                         f"preferred_length={prof.preferred_length or 'medium'} | "
                         f"character_limit={eff_limit} | "
                         f"include_source_url={prof.include_source_url} | "
@@ -3324,14 +3342,12 @@ class AiGenerationService:
                         "relevant_internal_links": relevant_links_str,
                         "language": primary_prof.custom_language or site.primary_language,
                         "tone": primary_prof.writing_tone or site.tone or "Informative",
-                        "profile_name": primary_prof.profile_name,
+                        "profile_name": without_emails(primary_prof.profile_name),
                         "platform": primary_plat.platform_key,
                         "character_limit": (
                             primary_prof.character_limit or primary_plat.default_max_chars or 2000
                         ),
-                        "hashtags": ", ".join(
-                            primary_prof.default_hashtags or site.default_hashtags or []
-                        ),
+                        "hashtags": ", ".join(tags_by_profile[primary_prof.id]),
                         "cta": primary_prof.default_cta or site.default_cta or "",
                         "custom_instructions": combined_custom_instructions,
                         "target_profiles_summary": "\n".join(profile_lines),
@@ -3348,6 +3364,7 @@ class AiGenerationService:
                         "(echo exact social_profile_id and platform):\n"
                         f"{header_lines}\n\n{user_prompt}"
                     )
+                system_prompt, user_prompt = social_prompt(system_prompt, user_prompt)
                 system_prompt += banned_prompt(banned_words.phrases)
 
                 profile_config_hash = self._profile_config_hash(
@@ -3524,14 +3541,21 @@ class AiGenerationService:
                     exchange_estimate = None
                     exchange_template_id = None
 
+                if trends is None and any(
+                    prof.include_hashtags and plat.supports_hashtags for prof, plat in pending_batch
+                ):
+                    trends = social_trends.current_trends(self.settings, site.target_country)
+                active_bans = self.banned_words()
                 accepted_drafts, batch_errors = validate_multi_profile_batch(
                     output=parsed_batch,
                     expected_profiles=expected_map,
                     source_url=content.canonical_url,
                     website_default_hashtags=list(site.default_hashtags or []),
                     website_restricted_keywords=list(site.restricted_keywords or []),
+                    trends=trends or (),
+                    topic_terms=(content.title or "", *combined_keywords),
+                    banned_phrases=active_bans.phrases,
                 )
-                active_bans = self.banned_words()
                 violations_by_profile = {
                     pid: violations
                     for pid, draft in accepted_drafts.items()

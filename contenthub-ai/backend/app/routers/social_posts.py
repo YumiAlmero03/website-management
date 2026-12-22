@@ -89,6 +89,14 @@ def generate_social_post_image(
     ],
 ) -> MediaAssetResponse:
     post = post_service.get_post(post_id)
+    if getattr(post, "website_content_id", None) is not None or bool(
+        getattr(post, "backlink_target_url", None)
+    ):
+        from app.core.exceptions import ValidationAppError
+
+        raise ValidationAppError(
+            "AI image generation is only enabled for random social posts, not backlink posts."
+        )
     asset = image_service.generate_for_website(
         website_id=post.website_id,
         prompt=payload.prompt,

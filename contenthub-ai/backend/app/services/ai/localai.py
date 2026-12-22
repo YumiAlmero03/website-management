@@ -16,6 +16,7 @@ from app.services.ai.provider import (
     ProviderTestResult,
 )
 from app.services.ai.response_validator import GeneratedArticleOutput
+from app.services.social_hashtags import clean_hashtags, email_aliases, strip_private_tags
 
 
 class LocalAiTopicSuggestion(BaseModel):
@@ -106,16 +107,13 @@ class LocalAiRandomTopicItem(BaseModel):
                 break
         if isinstance(out.get("angle"), str):
             out["angle"] = out["angle"].strip()[:240]
-        raw_tags = out.get("hashtags")
-        if isinstance(raw_tags, list):
-            clean_tags: list[str] = []
-            for raw in raw_tags:
-                token = re.sub(r"[^a-zA-Z0-9_]", "", str(raw or "").lstrip("#"))[:28]
-                if token:
-                    clean_tags.append(f"#{token}")
-            out["hashtags"] = list(dict.fromkeys(clean_tags))[:6]
-        else:
-            out["hashtags"] = []
+        raw = out.get("hashtags")
+        tags = [t for t in raw if isinstance(t, str)] if isinstance(raw, list) else []
+        aliases = email_aliases(*tags, str(out.get("caption", "")), str(out.get("title", "")))
+        out["hashtags"] = [t[:29] for t in clean_hashtags(tags, aliases=aliases)[:6]]
+        for field in ("caption", "title"):
+            if isinstance(out.get(field), str):
+                out[field] = strip_private_tags(out[field], aliases)
         return out
 
 

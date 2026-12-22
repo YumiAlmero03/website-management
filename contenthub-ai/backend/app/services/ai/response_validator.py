@@ -9,6 +9,12 @@ from pydantic import BaseModel, Field, ValidationError
 from app.models.platform import Platform
 from app.models.social_profile import SocialProfile
 from app.services.ai.exceptions import AiResponseValidationError
+from app.services.social_hashtags import (
+    clean_hashtags,
+    email_aliases,
+    related_hashtags,
+    strip_private_tags,
+)
 
 _URL_REGEX = re.compile(r"https?://\S+")
 
@@ -105,24 +111,15 @@ def sanitize_hashtags(
     restricted_keywords: list[str],
     include_hashtags: bool,
     platform: Platform,
+    aliases: set[str] | None = None,
 ) -> list[str]:
     if not include_hashtags or not platform.supports_hashtags:
         return []
-    restricted_lower = {k.strip().lower() for k in restricted_keywords if k.strip()}
-    cleaned: list[str] = []
-    seen: set[str] = set()
-    for tag in raw_hashtags:
-        norm = tag.strip().lstrip("#")
-        if not norm:
-            continue
-        if any(r in norm.lower() for r in restricted_lower):
-            continue
-        formatted = f"#{norm.replace(' ', '')}"
-        if formatted.lower() in seen:
-            continue
-        seen.add(formatted.lower())
-        cleaned.append(formatted)
-    return cleaned[:10]
+    return clean_hashtags(
+        raw_hashtags,
+        aliases=aliases if aliases is not None else email_aliases(*raw_hashtags),
+        restricted=restricted_keywords,
+    )[:10]
 
 
 def assemble_and_validate_draft(
@@ -133,15 +130,29 @@ def assemble_and_validate_draft(
     source_url: str | None,
     website_default_hashtags: list[str],
     website_restricted_keywords: list[str],
+    trends: tuple[str, ...] = (),
+    topic_terms: tuple[str, ...] = (),
+    banned_phrases: tuple[str, ...] = (),
+    account_name: str | None = None,
 ) -> ValidatedAssembledDraft:
-    caption = item.caption.strip()
-    hashtags = sanitize_hashtags(
-        item.hashtags or list(profile.default_hashtags or []) or website_default_hashtags,
-        restricted_keywords=website_restricted_keywords,
-        include_hashtags=profile.include_hashtags,
-        platform=platform,
+    profile_tags = list(profile.default_hashtags or [])
+    aliases = email_aliases(
+        account_name,
+        profile.profile_name,
+        profile.external_account_id,
+        profile.default_cta,
+        item.title,
+        item.caption,
+        item.cta,
+        *item.hashtags,
+        *profile_tags,
+        *website_default_hashtags,
+        *topic_terms,
     )
-    cta_text = (item.cta or profile.default_cta or "").strip() or None
+    caption = strip_private_tags(item.caption, aliases)
+    if len(caption) < 5:
+        raise AiResponseValidationError("Generated caption has no usable text after filtering.")
+    cta_text = strip_private_tags(item.cta or profile.default_cta or "", aliases) or None
     if not platform.supports_cta:
         cta_text = None
 
@@ -167,11 +178,6 @@ def assemble_and_validate_draft(
         parts.append(cta_text)
     if effective_source_url and effective_source_url not in caption:
         parts.append(effective_source_url)
-    if hashtags:
-        tag_str = " ".join(hashtags)
-        if tag_str.lower() not in caption.lower():
-            parts.append(tag_str)
-
     assembled = "\n\n".join(parts).strip()
     limit = (
         profile.character_limit
@@ -179,6 +185,31 @@ def assemble_and_validate_draft(
         else platform.default_max_chars
     )
     char_count = measure_platform_character_count(assembled, platform)
+
+    hashtags: list[str] = []
+    if profile.include_hashtags and platform.supports_hashtags:
+        restricted = [*website_restricted_keywords, *banned_phrases]
+        matches = related_hashtags(trends, *topic_terms, item.title or "", caption)
+        candidates = clean_hashtags(matches, aliases=aliases, restricted=restricted)[:2]
+        for source in (item.hashtags, profile_tags, website_default_hashtags):
+            safe = clean_hashtags(source, aliases=aliases, restricted=restricted)
+            if safe:
+                candidates.extend(safe)
+                break
+        # Optional tags must never displace the caption, CTA or source link.
+        seen = {tag.casefold() for tag in re.findall(r"#\w+", assembled)}
+        for tag in candidates:
+            if tag.casefold() in seen:
+                continue
+            addition = (" " if hashtags else "\n\n") + tag
+            if limit is not None and char_count + len(addition) > limit:
+                continue
+            hashtags.append(tag)
+            seen.add(tag.casefold())
+            assembled += addition
+            char_count += len(addition)
+            if len(hashtags) == 10:
+                break
 
     if limit is not None and char_count > limit:
         # Preserve mandatory source URL cleanly when tightening over-budget AI drafts,
@@ -210,12 +241,14 @@ def assemble_and_validate_draft(
         if r and r in lowered:
             warnings.append(f"Contains restricted term '{restricted.strip()}'; requires review.")
 
-    pin_title = item.title.strip()[:250] if (platform.supports_title and item.title) else None
+    pin_title = (
+        strip_private_tags(item.title or "", aliases)[:250] if platform.supports_title else None
+    )
 
     return ValidatedAssembledDraft(
         social_profile_id=profile.id,
         platform_key=platform.platform_key,
-        title=pin_title,
+        title=pin_title or None,
         caption=caption,
         assembled_content=assembled,
         hashtags=hashtags,
@@ -234,6 +267,9 @@ def validate_multi_profile_batch(
     source_url: str | None,
     website_default_hashtags: list[str],
     website_restricted_keywords: list[str],
+    trends: tuple[str, ...] = (),
+    topic_terms: tuple[str, ...] = (),
+    banned_phrases: tuple[str, ...] = (),
 ) -> tuple[dict[int, ValidatedAssembledDraft], dict[int, str]]:
     """Validate batch drafts by social_profile_id, rejecting unknown/foreign IDs."""
     for item in output.drafts:
@@ -259,6 +295,9 @@ def validate_multi_profile_batch(
                 source_url=source_url,
                 website_default_hashtags=website_default_hashtags,
                 website_restricted_keywords=website_restricted_keywords,
+                trends=trends,
+                topic_terms=topic_terms,
+                banned_phrases=banned_phrases,
             )
         except AiResponseValidationError as exc:
             errors[pid] = str(exc)

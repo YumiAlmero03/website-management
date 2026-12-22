@@ -563,6 +563,12 @@ export function isCardRemovable(card: Pick<WeeklyPlannerCard, 'statusBucket' | '
   return !card.slot && card.statusBucket !== 'published'
 }
 
+export function isCardClearable(card: WeeklyPlannerCard): boolean {
+  // The card may display a linked draft's review status even after topic approval.
+  if (card.topic?.status === 'approved') return false
+  return isCardRemovable(card) || Boolean(card.slot && !card.slot.social_post_id)
+}
+
 export function isCardMovable(card: Pick<WeeklyPlannerCard, 'statusBucket' | 'rawStatus' | 'slot'>): boolean {
   return !card.slot && card.statusBucket !== 'published' && card.rawStatus !== 'publishing'
 }

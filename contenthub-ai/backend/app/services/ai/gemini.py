@@ -262,7 +262,6 @@ class GeminiSdkProvider:
         target_model = normalize_model_name(model_name)
         started = time.monotonic()
 
-        continuation = {} if allow_retries else {"automatic_continuation": False}
         try:
             interaction = client.interactions.create(
                 model=target_model,
@@ -279,7 +278,6 @@ class GeminiSdkProvider:
                 },
                 store=False,
                 timeout=float(timeout_seconds),
-                **continuation,
             )
         except Exception as exc:
             self._raise_mapped_sdk_error(exc)
@@ -299,19 +297,54 @@ class GeminiSdkProvider:
         prompt: str,
         timeout_seconds: int = 45,
     ) -> bytes:
+        import base64
+
         client = self._create_client(api_key=api_key, timeout_seconds=timeout_seconds)
+        target_model = normalize_model_name(model_name)
+        if target_model.lower().startswith("imagen"):
+            try:
+                response = client.models.generate_images(
+                    model=target_model,
+                    prompt=prompt,
+                    config=genai_types.GenerateImagesConfig(number_of_images=1),
+                )
+            except Exception as exc:
+                self._raise_mapped_sdk_error(exc)
+
+            generated_images = getattr(response, "generated_images", None) or []
+            image = getattr(generated_images[0], "image", None) if generated_images else None
+            image_bytes = getattr(image, "image_bytes", None)
+            if not isinstance(image_bytes, bytes) or not image_bytes:
+                raise AiResponseValidationError("Gemini Imagen returned no image data.")
+            return image_bytes
+
         try:
-            response = client.models.generate_images(
-                model=model_name,
-                prompt=prompt,
-                config=genai_types.GenerateImagesConfig(number_of_images=1),
+            interaction = client.interactions.create(
+                model=target_model,
+                input=prompt,
+                response_modalities=["image"],
+                store=False,
+                timeout=float(timeout_seconds),
             )
         except Exception as exc:
             self._raise_mapped_sdk_error(exc)
 
-        generated_images = getattr(response, "generated_images", None) or []
-        image = getattr(generated_images[0], "image", None) if generated_images else None
-        image_bytes = getattr(image, "image_bytes", None)
-        if not isinstance(image_bytes, bytes) or not image_bytes:
-            raise AiResponseValidationError("Gemini Imagen returned no image data.")
-        return image_bytes
+        raw_data: bytes | str | None = None
+        for output in getattr(interaction, "outputs", None) or []:
+            if getattr(output, "type", None) == "image" and getattr(output, "data", None):
+                raw_data = output.data
+                break
+        if raw_data is None:
+            output_image = getattr(interaction, "output_image", None)
+            if output_image is not None:
+                raw_data = getattr(output_image, "data", None)
+        if isinstance(raw_data, bytes) and raw_data:
+            return raw_data
+        if isinstance(raw_data, str) and raw_data.strip():
+            try:
+                decoded = base64.b64decode(raw_data)
+            except Exception as exc:
+                raise AiResponseValidationError("Gemini returned invalid image data.") from exc
+            if decoded:
+                return decoded
+        raise AiResponseValidationError("Gemini returned no image data.")
