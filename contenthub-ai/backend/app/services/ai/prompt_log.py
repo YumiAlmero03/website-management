@@ -184,6 +184,8 @@ def resolve_prompt_log_source_page(
         return "/editorial-planner"
     if normalized in {"social_generation", "social_image_generation"}:
         return "/social-media"
+    if normalized == "editorial_image_generation":
+        return "/medium-blogs"
     if normalized == "connection_probe":
         return "/ai-management"
     if normalized == "web_fetch_analysis":

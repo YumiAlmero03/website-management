@@ -78,6 +78,7 @@ class SocialImageGenerationService:
         prompt: str,
         image_context: str = "social media image",
         alt_text: str | None = None,
+        task_type: str = "social_image_generation",
     ) -> MediaAsset:
         cleaned_prompt = prompt.strip()
         if len(cleaned_prompt) < 5 or len(cleaned_prompt) > 1500:
@@ -89,17 +90,22 @@ class SocialImageGenerationService:
             "represents the supplied context. Do not include text, logos, or watermarks.\n\n"
             f"Post context: {cleaned_prompt}"
         )
+        is_editorial = task_type == "editorial_image_generation"
         started = time.monotonic()
         log_session = start_ai_prompt_log(
             ai_repo=self.ai_repo,
             encryption_key=self.settings.app_encryption_key,
-            task_type="social_image_generation",
+            task_type=task_type,
             model_name=IMAGEN_MODEL,
             ai_provider_id=getattr(provider, "id", None),
             website_id=website_id,
             user_prompt=full_prompt,
             api_key=api_key,
-            initial_message=f"Started social image generation using {IMAGEN_MODEL}.",
+            initial_message=(
+                f"Started editorial blog image generation using {IMAGEN_MODEL}."
+                if is_editorial
+                else f"Started social image generation using {IMAGEN_MODEL}."
+            ),
         )
         try:
             log_session.step(
@@ -141,7 +147,8 @@ class SocialImageGenerationService:
             )
             raise AiResponseValidationError(str(exc)) from exc
         extension = ALLOWED_IMAGE_MIMES[mime_type]
-        filename = f"social_{website_id}_{uuid4().hex}.{extension}"
+        filename_prefix = "editorial" if is_editorial else "social"
+        filename = f"{filename_prefix}_{website_id}_{uuid4().hex}.{extension}"
         relative_path = Path("images") / filename
         destination = self.settings.resolved_storage_root / relative_path
         destination.parent.mkdir(parents=True, exist_ok=True)

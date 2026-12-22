@@ -38,6 +38,11 @@ export function isSafeHttpUrl(url: string): boolean {
   return /^https?:\/\/\S+$/i.test(url.trim())
 }
 
+export function isSafeArticleImageUrl(url: string): boolean {
+  const trimmed = url.trim()
+  return isSafeHttpUrl(trimmed) || /^\/api\/v1\/media\/public\/\d+\/[a-f0-9]+$/i.test(trimmed)
+}
+
 function normalizeHost(domainOrUrl: string): string {
   const raw = domainOrUrl.trim().toLowerCase()
   if (!raw) return ''

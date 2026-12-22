@@ -29,6 +29,8 @@ from app.schemas.editorial import (
     ArticleSourceResponse,
     BlogLinkSelectionRequest,
     BlogLinkSelectionResponse,
+    EditorialArticleImageRequest,
+    EditorialArticleImageResponse,
     EditorialPlanGenerateRequest,
     EditorialPlanResponse,
     EditorialSettings,
@@ -591,6 +593,31 @@ def save_editorial_article(
             website_id,
             article_id,
             data.model_dump(),
+            user_id=admin.user.id,
+        )
+    )
+
+
+@router.post(
+    "/websites/{website_id}/articles/{article_id}/generate-image",
+    response_model=EditorialArticleImageResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def generate_editorial_article_image(
+    website_id: int,
+    article_id: int,
+    admin: Annotated[AuthenticatedSession, Depends(require_csrf)],
+    service: Annotated[EditorialService, Depends(get_editorial_service)],
+    payload: Annotated[EditorialArticleImageRequest | None, Body()] = None,
+) -> EditorialArticleImageResponse:
+    req = payload or EditorialArticleImageRequest()
+    return EditorialArticleImageResponse.model_validate(
+        service.generate_article_image(
+            website_id,
+            article_id,
+            prompt=req.prompt,
+            target=req.target,
+            alt_text=req.alt_text,
             user_id=admin.user.id,
         )
     )

@@ -93,9 +93,17 @@ from app.services.ai.response_validator import (
 from app.services.ai.token_tracker import estimate_tokens_from_text, resolve_usage_fields
 from app.services.editorial.blog_generation import BlogGenerationWorkflow
 from app.services.editorial.blog_links import anchor_identity
+from app.services.editorial.editorial_images import (
+    build_editorial_featured_image_prompt,
+    build_editorial_inline_image_prompt,
+    html_inline_image_placements,
+    insert_inline_image_html,
+    is_editorial_medium_article,
+)
 from app.services.match_eligibility import MATCH_REVIEW_MESSAGE
 from app.services.monitoring.health_service import HealthService
 from app.services.monitoring.resource_slots import resource_slot
+from app.services.publishers.media import editorial_media_url
 from app.services.settings_service import SettingsService
 from app.services.social_image_generation_service import SocialImageGenerationService
 
@@ -2445,6 +2453,135 @@ class AiGenerationService:
             review_messages = banned_word_messages(violations)
             if match_changed:
                 review_messages.insert(0, MATCH_REVIEW_MESSAGE)
+            image_requests = 0
+            image_issues: list[str] = []
+            image_error_code: str | None = None
+            if (
+                not violations
+                and not match_changed
+                and self.image_generation_service is not None
+                and is_editorial_medium_article(topic, destination_context=destination_context)
+            ):
+                need_featured = (
+                    (getattr(current, "featured_media_id", None) is None)
+                    if fixing
+                    else (regenerating or getattr(current, "featured_media_id", None) is None)
+                )
+                need_inline = True if not fixing else ("<img" not in safe_html.lower())
+                if need_featured or need_inline:
+                    article_title_for_img = (
+                        article_updates.get("title", current.title) or topic.title
+                    )
+                    focus_for_img = current.focus_keyphrase or topic.focus_keyphrase or ""
+                    meta_for_img = (
+                        article_updates.get("meta_description", current.meta_description) or ""
+                    )
+                    self.ai_repo.update_job(
+                        claimed.id,
+                        {
+                            "heartbeat_at": utc_now_naive(),
+                            "result_summary_json": {
+                                "stage": "generating_images",
+                                "progress": 80,
+                                "article_id": article.id,
+                                "image_requests": image_requests,
+                            },
+                        },
+                    )
+                    try:
+                        if not self.settings.app_encryption_key.strip():
+                            raise AiProviderNotConfiguredError(
+                                "Configure APP_ENCRYPTION_KEY before generating "
+                                "public article images."
+                            )
+                        if need_featured:
+                            featured_prompt = build_editorial_featured_image_prompt(
+                                title=article_title_for_img,
+                                focus_keyphrase=focus_for_img,
+                                meta_description=meta_for_img,
+                            )
+                            featured_asset = self.image_generation_service.generate_for_website(
+                                website_id=site.id,
+                                prompt=featured_prompt,
+                                image_context="featured editorial article image",
+                                alt_text=f"Featured image for {article_title_for_img}"[:255],
+                                task_type="editorial_image_generation",
+                            )
+                            article_updates["featured_media_id"] = featured_asset.id
+                            image_requests += 1
+                            self.ai_repo.update_job(
+                                claimed.id,
+                                {
+                                    "heartbeat_at": utc_now_naive(),
+                                    "result_summary_json": {
+                                        "stage": "generating_images",
+                                        "progress": 85,
+                                        "article_id": article.id,
+                                        "image_requests": image_requests,
+                                    },
+                                },
+                            )
+                        if need_inline:
+                            soup, placements = html_inline_image_placements(
+                                safe_html,
+                                max_images=2,
+                                fallback_heading=article_title_for_img,
+                            )
+                            for heading, target_tag in placements:
+                                alt_text = f"Illustration for {heading}"[:255]
+                                inline_asset = self.image_generation_service.generate_for_website(
+                                    website_id=site.id,
+                                    prompt=build_editorial_inline_image_prompt(
+                                        heading=heading,
+                                        title=article_title_for_img,
+                                    ),
+                                    image_context="inline editorial article image",
+                                    alt_text=alt_text,
+                                    task_type="editorial_image_generation",
+                                )
+                                insert_inline_image_html(
+                                    soup,
+                                    target_tag,
+                                    image_url=editorial_media_url(self.settings, inline_asset.id),
+                                    alt_text=alt_text,
+                                )
+                                image_requests += 1
+                                safe_html = sanitize_article_html(str(soup))
+                                article_updates["body_html"] = safe_html
+                                article_updates["body_markdown"] = markdownify(
+                                    safe_html, heading_style="ATX"
+                                ).strip()
+                                self.ai_repo.update_job(
+                                    claimed.id,
+                                    {
+                                        "heartbeat_at": utc_now_naive(),
+                                        "result_summary_json": {
+                                            "stage": "generating_images",
+                                            "progress": min(98, 85 + image_requests * 4),
+                                            "article_id": article.id,
+                                            "image_requests": image_requests,
+                                        },
+                                    },
+                                )
+                    except AiError as img_exc:
+                        image_error_code = img_exc.code
+                        image_issues.append(
+                            "Article image generation needs review: "
+                            f"{redact_ai_log_text(str(img_exc))[:400]}"
+                        )
+                        article_updates["status"] = "needs_review"
+                        review_messages.extend(image_issues)
+                existing_bg = dict(getattr(current, "blog_generation_json", None) or {})
+                if image_issues:
+                    article_updates["blog_generation_json"] = {
+                        **existing_bg,
+                        "issues": image_issues,
+                    }
+                elif existing_bg.get("issues"):
+                    article_updates["blog_generation_json"] = {
+                        **existing_bg,
+                        "issues": [],
+                    }
             engine_label = (
                 "LocalAI" if getattr(provider, "provider_type", "gemini") == "localai" else "Gemini"
             )
@@ -2483,17 +2620,29 @@ class AiGenerationService:
                 final_notes: list[str] = []
                 if rework_attempts:
                     final_notes.append(f"reworked {rework_attempts}x")
+                if image_requests:
+                    final_notes.append(f"{image_requests} image(s)")
                 if used_fallback:
                     final_notes.append("LocalAI fallback")
                 suffix = f" ({', '.join(final_notes)})" if final_notes else ""
                 article_log_session.finish(
-                    status="invalid_response" if violations else "succeeded",
+                    status=(
+                        "invalid_response"
+                        if violations
+                        else "failed"
+                        if image_issues
+                        else "succeeded"
+                    ),
                     model_name=model_name,
                     response_text=result.raw_text if result else generated.model_dump_json(),
                     provider_result=result,
                     latency_ms=latency_ms,
-                    error_code="ARTICLE_BANNED_WORDS" if violations else None,
-                    error_message=review_messages[0][:500] if violations else None,
+                    error_code=(
+                        "ARTICLE_BANNED_WORDS"
+                        if violations
+                        else (image_error_code or ("BLOG_NEEDS_REVIEW" if image_issues else None))
+                    ),
+                    error_message=review_messages[0][:500] if review_messages else None,
                     cache_hit=cached_entry is not None,
                     final_detail=f"{word_count} words{suffix}",
                 )
@@ -2509,9 +2658,21 @@ class AiGenerationService:
                         "context_mode": "optimized",
                         "cache_hit": cached_entry is not None,
                         "cache_key_hash": None if used_fallback else cache_key,
-                        "status": "invalid_response" if violations else "succeeded",
-                        "error_code": "ARTICLE_BANNED_WORDS" if violations else None,
-                        "error_message": review_messages[0][:500] if violations else None,
+                        "status": (
+                            "invalid_response"
+                            if violations
+                            else "failed"
+                            if image_issues
+                            else "succeeded"
+                        ),
+                        "error_code": (
+                            "ARTICLE_BANNED_WORDS"
+                            if violations
+                            else (
+                                image_error_code or ("BLOG_NEEDS_REVIEW" if image_issues else None)
+                            )
+                        ),
+                        "error_message": review_messages[0][:500] if review_messages else None,
                         **usage,
                         "latency_ms": latency_ms,
                         "encrypted_prompt_exchange": encrypt_prompt_exchange(
@@ -2530,7 +2691,9 @@ class AiGenerationService:
                     "status": "failed" if review_messages else "completed",
                     "completed_at": utc_now_naive(),
                     "error_code": "MATCH_REVIEW_REQUIRED" if match_changed else (
-                        "ARTICLE_BANNED_WORDS" if violations else None
+                        "ARTICLE_BANNED_WORDS"
+                        if violations
+                        else (image_error_code or ("BLOG_NEEDS_REVIEW" if image_issues else None))
                     ),
                     "error_message": review_messages[0][:500] if review_messages else None,
                     "result_summary_json": {
@@ -2539,6 +2702,8 @@ class AiGenerationService:
                         "article_id": article.id,
                         "word_count": word_count,
                         "length_rework_attempts": rework_attempts,
+                        "image_requests": image_requests,
+                        "validation_issues": image_issues,
                         "cache_hit": cached_entry is not None,
                         "provider_type": getattr(provider, "provider_type", "gemini"),
                         "banned_word_violations": violations,

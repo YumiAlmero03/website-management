@@ -37,6 +37,7 @@ const providerItems = computed(() => [
 const taskLabels: Record<string, string> = {
   social_generation: 'Social drafts',
   social_image_generation: 'Social image generation',
+  editorial_image_generation: 'Editorial blog image generation',
   article_generation: 'Article / Blog generation',
   knowledge_analysis: 'Website knowledge',
   keyword_refinement: 'Keyword refinement',

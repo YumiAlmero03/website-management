@@ -88,6 +88,7 @@ class FacebookPagesAdapter(BasePublisherAdapter):
                 "state": state,
                 "response_type": "code",
                 "scope": ",".join(chosen_scopes),
+                "auth_type": "rerequest",
             }
         )
         return OAuthStartResult(
@@ -152,18 +153,24 @@ class FacebookPagesAdapter(BasePublisherAdapter):
             exp_sec = int(long_json.get("expires_in") or 5184000)
             expires_at = utc_now_naive() + timedelta(seconds=exp_sec)
 
-        accounts_resp = self.http.request(
-            "GET",
-            f"https://graph.facebook.com/{self.api_version}/me/accounts",
-            params={
-                "fields": "id,name,category,link,tasks,access_token",
-                "limit": "100",
-                "access_token": user_token,
-            },
-        )
-        if accounts_resp.status_code != 200:
-            raise classify_http_failure(accounts_resp)
-        pages_raw = accounts_resp.json().get("data") or []
+        pages_raw: list[dict[str, Any]] = []
+        next_url: str | None = f"https://graph.facebook.com/{self.api_version}/me/accounts"
+        next_params: dict[str, str] | None = {
+            "fields": "id,name,category,link,tasks,access_token",
+            "limit": "100",
+            "access_token": user_token,
+        }
+        for _ in range(10):
+            if not next_url:
+                break
+            accounts_resp = self.http.request("GET", next_url, params=next_params)
+            if accounts_resp.status_code != 200:
+                raise classify_http_failure(accounts_resp)
+            body = accounts_resp.json() or {}
+            pages_raw.extend(body.get("data") or [])
+            paging = body.get("paging") or {}
+            next_url = paging.get("next") if isinstance(paging, dict) else None
+            next_params = None
         targets: list[TargetResourceOption] = []
         for page in pages_raw:
             if not isinstance(page, dict) or not page.get("id"):

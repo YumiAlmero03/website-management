@@ -68,6 +68,25 @@ export function shouldCheckKeywordUsage(scope: ArticleScope): boolean {
   return scope === 'website'
 }
 
+export interface EditorialImageArticleLike extends ScopedArticleLike {
+  article_type?: string | null
+}
+
+export function canUseEditorialArticleAiImages(params: {
+  scope: ArticleScope
+  article: EditorialImageArticleLike | null | undefined
+  articleMediumId: number | null | undefined
+  editorialMediumIds: readonly number[]
+}): boolean {
+  if (params.scope !== 'medium' || !params.article || params.articleMediumId == null) {
+    return false
+  }
+  if ((params.article.article_type ?? 'article') !== 'article') {
+    return false
+  }
+  return params.editorialMediumIds.includes(params.articleMediumId)
+}
+
 export function filterPublishingProfilesForArticle<T extends ScopedProfileLike>(
   profiles: readonly T[],
   scope: ArticleScope,

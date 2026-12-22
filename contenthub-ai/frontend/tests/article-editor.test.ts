@@ -7,6 +7,7 @@ import {
   canRetrySourceGeneration,
   hasArticleBody,
   hydrateArticleEditor,
+  isSafeArticleImageUrl,
   isSafeHttpUrl,
   serializeArticleBody,
 } from '~/utils/articleEditor'
@@ -119,6 +120,10 @@ describe('Article editor persistence', () => {
     expect(stats.wordCount).toBeGreaterThan(10)
     expect(isSafeHttpUrl('https://bygame.ph/slots')).toBe(true)
     expect(isSafeHttpUrl('javascript:alert(1)')).toBe(false)
+    expect(isSafeArticleImageUrl('https://bygame.ph/cover.png')).toBe(true)
+    expect(isSafeArticleImageUrl('/api/v1/media/public/15/abcdef1234')).toBe(true)
+    expect(isSafeArticleImageUrl('/etc/passwd')).toBe(false)
+    expect(isSafeArticleImageUrl('javascript:alert(1)')).toBe(false)
   })
 
   it('supports H1-H4 headings, ordered lists, blockquotes, and internal link insertion', () => {

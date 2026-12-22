@@ -739,6 +739,9 @@ def get_editorial_service(
     article_publishing_service: Annotated[
         ArticlePublishingService, Depends(get_article_publishing_service)
     ],
+    image_generation_service: Annotated[
+        SocialImageGenerationService, Depends(get_social_image_generation_service)
+    ],
 ) -> EditorialService:
     from app.services.mediums import MediumService
 
@@ -755,6 +758,7 @@ def get_editorial_service(
         social_profile_repo=social_profile_repo,
         ai_generation_service=ai_generation_service,
         article_publishing_service=article_publishing_service,
+        image_generation_service=image_generation_service,
     )
 
 
@@ -763,6 +767,7 @@ def get_article_publishing_service(
     settings: Annotated[Settings, Depends(get_app_settings)],
     website_repo: Annotated[WebsiteRepositoryProtocol, Depends(get_website_repo)],
     editorial_repo: Annotated[EditorialRepositoryProtocol, Depends(get_editorial_repo)],
+    media_repo: Annotated[MediaRepositoryProtocol, Depends(get_media_repo)],
     indexing_service: Annotated[IndexingService, Depends(get_indexing_service)],
 ) -> ArticlePublishingService:
     from app.services.mediums import MediumService
@@ -773,6 +778,7 @@ def get_article_publishing_service(
         editorial_repo=editorial_repo,
         medium_service=MediumService(db),
         inspect_published_blog=indexing_service.queue_published_blog_inspection,
+        media_repo=media_repo,
     )
 
 

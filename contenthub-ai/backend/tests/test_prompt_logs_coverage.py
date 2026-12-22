@@ -540,6 +540,9 @@ def test_resolve_prompt_log_source_page_maps_all_ai_routes() -> None:
     assert resolve_prompt_log_source_page("social_image_generation", website_id=4) == (
         "/social-media"
     )
+    assert resolve_prompt_log_source_page("editorial_image_generation", website_id=4) == (
+        "/medium-blogs"
+    )
     assert resolve_prompt_log_source_page("connection_probe") == "/ai-management"
 
 

@@ -53,6 +53,7 @@ const saving = ref(false)
 const telegraphBusy = ref(false)
 const wordpressBusy = ref<number | null>(null)
 const wordpressGlobalRetryMediumId = ref<number | null>(null)
+const wordpressConnectedBanner = ref(false)
 const saveError = ref('')
 let handledInitialMedium = false
 let version = 0
@@ -416,7 +417,12 @@ watch(() => route.query.wordpress_oauth, (outcome) => {
   if (outcome !== 'connected' && outcome !== 'error') return
   const reason = typeof route.query.reason === 'string' ? route.query.reason : ''
   const needsGlobalScope = outcome === 'error' && reason === 'global_scope_required'
-  if (outcome === 'connected') wordpressGlobalRetryMediumId.value = null
+  if (outcome === 'connected') {
+    wordpressGlobalRetryMediumId.value = null
+    wordpressConnectedBanner.value = true
+    activeView.value = 'accounts'
+    category.value = 'editorial'
+  }
   if (!needsGlobalScope || !showWordPressGlobalRetry(route.query.medium_id)) {
     toast.add({
       title: outcome === 'connected' ? 'WordPress.com connected' : 'WordPress.com authorization failed',
@@ -451,6 +457,9 @@ async function completeRelayedWordPressOAuth() {
   try {
     await wordpressComApi.completeCallback({ state, code, error: oauthError })
     wordpressGlobalRetryMediumId.value = null
+    wordpressConnectedBanner.value = true
+    activeView.value = 'accounts'
+    category.value = 'editorial'
     toast.add({
       title: 'WordPress.com connected',
       description: 'The WordPress.com site is connected. Test the connection or set default categories and tags.',
@@ -552,6 +561,20 @@ onMounted(() => {
     />
 
     <template v-else>
+    <UAlert
+      v-if="wordpressConnectedBanner"
+      color="success"
+      variant="subtle"
+      title="WordPress.com connected"
+      description="Your WordPress.com site is now connected and ready for publishing. You can test the connection or configure default categories and tags below."
+    >
+      <template #actions>
+        <UButton size="xs" color="neutral" variant="outline" @click="wordpressConnectedBanner = false">
+          Dismiss
+        </UButton>
+      </template>
+    </UAlert>
+
     <div class="space-y-3 border-b border-default pb-3">
       <nav aria-label="Medium category" class="flex flex-wrap gap-1.5">
         <UButton

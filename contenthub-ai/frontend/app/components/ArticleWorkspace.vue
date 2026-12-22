@@ -30,6 +30,7 @@ import {
   Send,
   Sparkles,
   Strikethrough,
+  Trash2,
   Undo2,
   Unlink,
 } from 'lucide-vue-next'
@@ -41,11 +42,13 @@ import {
   canRetrySourceGeneration,
   hasArticleBody,
   hydrateArticleEditor,
+  isSafeArticleImageUrl,
   isSafeHttpUrl,
   serializeArticleBody,
 } from '~/utils/articleEditor'
 import {
   articleRouteForScope,
+  canUseEditorialArticleAiImages,
   filterPublishingProfilesForArticle,
   resolveArticleScopeFromEntity,
   type ArticleScope,
@@ -63,6 +66,7 @@ import type {
   BannedWordViolation,
   KeywordMapListResponse,
   KeywordUsageCheckResponse,
+  MediaAsset,
 } from '~/types/api'
 import type { WeeklyBlogArticle } from '~/types/blogGeneration'
 import type { Medium } from '~/types/mediums'
@@ -97,9 +101,11 @@ interface Article {
   id: number
   website_id: number
   featured_media_id: number | null
+  featured_image_url?: string | null
   topic_id: number
   medium_id?: number | null
   article_scope?: ArticleScope
+  article_type?: string
   title: string
   slug: string
   focus_keyphrase: string
@@ -181,6 +187,13 @@ interface ArticlePublishingProfile {
   enabled: boolean
   auto_publish_enabled?: boolean
   connection_status: string
+}
+
+interface EditorialArticleImageResponse {
+  media: MediaAsset
+  public_url: string
+  featured_media_id: number | null
+  target: 'featured' | 'inline'
 }
 
 interface ArticlePublicationJob {
@@ -462,6 +475,25 @@ const requestedPublishStatus = ref<'draft' | 'publish' | 'schedule'>('draft')
 const scheduledPublishAt = ref('')
 const wordpressFeaturedImage = ref<{ id: number; mediumId: number; url: string | null } | null>(null)
 const uploadingWordPressImage = ref(false)
+const postingImagePrompt = ref('')
+const generatingPostingImage = ref(false)
+const inlineImagePrompt = ref('')
+const generatingInlineImage = ref(false)
+const canUseEditorialAiImages = computed(() =>
+  canUseEditorialArticleAiImages({
+    scope: props.scope,
+    article: selectedArticle.value,
+    articleMediumId: selectedArticleMediumId.value,
+    editorialMediumIds: editorialMediums.value.map(item => item.id),
+  }),
+)
+const articleFeaturedImageUrl = computed(() => {
+  const article = selectedArticle.value
+  if (!article) return null
+  if (article.featured_image_url) return article.featured_image_url
+  if (article.featured_media_id != null) return `/api/v1/media/${article.featured_media_id}/file`
+  return null
+})
 
 function syncEditorContent() {
   if (editor.value && selectedArticle.value) hydrateArticleEditor(editor.value, selectedArticle.value)
@@ -614,6 +646,9 @@ function setArticle(article: Article) {
     websiteBlogRescheduleOpen.value = false
     websiteBlogPreviewOpen.value = false
     websiteBlogRemoval.value = null
+    wordpressFeaturedImage.value = null
+    postingImagePrompt.value = ''
+    inlineImagePrompt.value = ''
   }
   if (article.website_blog) {
     websiteBlogTime.value = utcToManilaDateTimeInput(
@@ -641,6 +676,9 @@ function clearArticle() {
   generationJob.value = null
   publicationJob.value = null
   fixWithAiOpen.value = false
+  wordpressFeaturedImage.value = null
+  postingImagePrompt.value = ''
+  inlineImagePrompt.value = ''
   savedSnapshot.value = ''
   saveError.value = ''
 }
@@ -1455,6 +1493,76 @@ async function uploadWordPressFeaturedImage(event: Event) {
   }
 }
 
+async function generatePostingImage() {
+  const article = selectedArticle.value
+  if (!websiteId.value || !article || !canUseEditorialAiImages.value || generatingPostingImage.value) return
+  generatingPostingImage.value = true
+  try {
+    const wasDirty = draftDirty.value
+    const result = await request<EditorialArticleImageResponse>(
+      `/api/v1/editorial/websites/${websiteId.value}/articles/${article.id}/generate-image`,
+      {
+        method: 'POST',
+        body: {
+          target: 'featured',
+          ...(postingImagePrompt.value.trim() ? { prompt: postingImagePrompt.value.trim() } : {}),
+        },
+      },
+    )
+    const featuredMediaId = result.featured_media_id ?? result.media.id
+    const previewUrl = `/api/v1/media/${result.media.id}/file`
+    if (selectedArticle.value?.id === article.id) {
+      selectedArticle.value.featured_media_id = featuredMediaId
+      selectedArticle.value.featured_image_url = previewUrl
+      wordpressFeaturedImage.value = null
+      if (!wasDirty) {
+        savedSnapshot.value = JSON.stringify(selectedArticle.value)
+      }
+      else if (savedSnapshot.value) {
+        try {
+          const parsed = JSON.parse(savedSnapshot.value) as Article
+          parsed.featured_media_id = featuredMediaId
+          parsed.featured_image_url = previewUrl
+          savedSnapshot.value = JSON.stringify(parsed)
+        }
+        catch {
+          // Leave existing dirty baseline intact when JSON parsing fails.
+        }
+      }
+    }
+    articles.value = articles.value.map(item =>
+      item.id === article.id
+        ? { ...item, featured_media_id: featuredMediaId, featured_image_url: previewUrl }
+        : item,
+    )
+    toast.add({
+      title: 'Featured image generated',
+      description: 'Generated with the AI Image Generator and attached for posting.',
+      color: 'success',
+    })
+  }
+  catch (error) {
+    toast.add({
+      title: 'Image generation failed',
+      description: extractErrorMessage(error, 'Could not generate an image. Verify Gemini Imagen configuration.'),
+      color: 'error',
+    })
+  }
+  finally {
+    generatingPostingImage.value = false
+  }
+}
+
+async function clearPostingFeaturedImage() {
+  const article = selectedArticle.value
+  if (!article || editorLocked.value) return
+  wordpressFeaturedImage.value = null
+  if (article.featured_media_id == null && !article.featured_image_url) return
+  article.featured_media_id = null
+  article.featured_image_url = null
+  await saveArticle(true)
+}
+
 async function reconcileWordPressPublication(record: ArticlePublicationRecordItem) {
   if (reconcilingRecordId.value !== null || !selectedArticle.value) return
   reconcilingRecordId.value = record.id
@@ -1932,12 +2040,24 @@ function openImageModal() {
   if (editorMode.value === 'html') setEditorMode('visual')
   imageUrlInput.value = 'https://'
   imageAltInput.value = ''
+  inlineImagePrompt.value = ''
   imageModalOpen.value = true
+}
+
+function insertImageIntoBody(src: string, alt: string) {
+  if (editorMode.value === 'html' && selectedArticle.value) {
+    const escapedSrc = src.replaceAll('"', '&quot;')
+    const escapedAlt = alt.replaceAll('"', '&quot;')
+    selectedArticle.value.body_html = `${selectedArticle.value.body_html}\n<figure><img src="${escapedSrc}" alt="${escapedAlt}"></figure>`.trim()
+    selectedArticle.value.body_markdown = ''
+    return
+  }
+  editor.value?.chain().focus().setImage({ src, alt }).run()
 }
 
 function applyImageModal() {
   const url = imageUrlInput.value.trim()
-  if (!isSafeHttpUrl(url)) {
+  if (!isSafeArticleImageUrl(url)) {
     toast.add({
       title: 'Enter a valid image URL',
       description: 'Image URLs must start with http:// or https://.',
@@ -1945,8 +2065,45 @@ function applyImageModal() {
     })
     return
   }
-  editor.value?.chain().focus().setImage({ src: url, alt: imageAltInput.value.trim() }).run()
+  insertImageIntoBody(url, imageAltInput.value.trim())
   imageModalOpen.value = false
+}
+
+async function generateAndInsertInlineImage() {
+  const article = selectedArticle.value
+  if (!websiteId.value || !article || !canUseEditorialAiImages.value || editorLocked.value || generatingInlineImage.value) return
+  generatingInlineImage.value = true
+  try {
+    const result = await request<EditorialArticleImageResponse>(
+      `/api/v1/editorial/websites/${websiteId.value}/articles/${article.id}/generate-image`,
+      {
+        method: 'POST',
+        body: {
+          target: 'inline',
+          ...(inlineImagePrompt.value.trim() ? { prompt: inlineImagePrompt.value.trim() } : {}),
+          ...(imageAltInput.value.trim() ? { alt_text: imageAltInput.value.trim() } : {}),
+        },
+      },
+    )
+    const alt = imageAltInput.value.trim() || result.media.alt_text || article.title
+    insertImageIntoBody(result.public_url, alt)
+    imageModalOpen.value = false
+    toast.add({
+      title: 'Image generated and inserted',
+      description: 'Added the AI-generated image into the article body.',
+      color: 'success',
+    })
+  }
+  catch (error) {
+    toast.add({
+      title: 'Image generation failed',
+      description: extractErrorMessage(error, 'Could not generate an image. Verify Gemini Imagen configuration.'),
+      color: 'error',
+    })
+  }
+  finally {
+    generatingInlineImage.value = false
+  }
 }
 
 function insertQuickHeading(level: 2 | 3 = 2) {
@@ -3234,24 +3391,58 @@ onMounted(async () => {
         <!-- Insert Image Modal -->
         <UModal v-model:open="imageModalOpen" title="Insert Image">
           <template #body>
-            <form class="space-y-3 text-xs" @submit.prevent="applyImageModal">
-              <label class="block space-y-1">
-                <span class="font-medium">Image URL *</span>
-                <UInput v-model="imageUrlInput" type="url" size="sm" placeholder="https://example.com/image.jpg" required />
-              </label>
-              <label class="block space-y-1">
-                <span class="font-medium">Alternative text (alt)</span>
-                <UInput v-model="imageAltInput" size="sm" placeholder="Short description of the image" />
-              </label>
-              <div class="flex justify-end gap-2 pt-1">
-                <UButton type="button" size="xs" color="neutral" variant="outline" @click="imageModalOpen = false">
-                  Cancel
-                </UButton>
-                <UButton type="submit" size="xs" color="primary">
-                  Insert Image
-                </UButton>
+            <div class="space-y-4 text-xs">
+              <div
+                v-if="canUseEditorialAiImages"
+                class="space-y-2 rounded-md border border-slate-200 bg-slate-50/80 p-3 dark:border-slate-800 dark:bg-slate-950/50"
+              >
+                <div class="flex items-center justify-between gap-2">
+                  <span class="font-medium text-slate-900 dark:text-slate-100">Generate with AI Image Generator</span>
+                  <UBadge color="info" variant="subtle" size="xs">Editorial Medium</UBadge>
+                </div>
+                <label class="block space-y-1">
+                  <span class="font-medium">Image prompt (optional)</span>
+                  <UTextarea
+                    v-model="inlineImagePrompt"
+                    :rows="2"
+                    maxlength="1500"
+                    size="sm"
+                    placeholder="Optional visual description (defaults to the article title)"
+                  />
+                </label>
+                <div class="flex justify-end">
+                  <UButton
+                    type="button"
+                    size="xs"
+                    color="primary"
+                    :loading="generatingInlineImage"
+                    :disabled="generatingInlineImage || editorLocked"
+                    @click="generateAndInsertInlineImage"
+                  >
+                    <Sparkles class="mr-1 h-3.5 w-3.5" />
+                    Generate &amp; Insert
+                  </UButton>
+                </div>
               </div>
-            </form>
+              <form class="space-y-3" @submit.prevent="applyImageModal">
+                <label class="block space-y-1">
+                  <span class="font-medium">Image URL *</span>
+                  <UInput v-model="imageUrlInput" size="sm" placeholder="https://example.com/image.jpg" required />
+                </label>
+                <label class="block space-y-1">
+                  <span class="font-medium">Alternative text (alt)</span>
+                  <UInput v-model="imageAltInput" size="sm" placeholder="Short description of the image" />
+                </label>
+                <div class="flex justify-end gap-2 pt-1">
+                  <UButton type="button" size="xs" color="neutral" variant="outline" @click="imageModalOpen = false">
+                    Cancel
+                  </UButton>
+                  <UButton type="submit" size="xs" color="primary">
+                    Insert Image
+                  </UButton>
+                </div>
+              </form>
+            </div>
           </template>
         </UModal>
         <div v-if="validation" class="rounded-md border border-slate-200 p-4 dark:border-slate-800">
@@ -3369,6 +3560,77 @@ onMounted(async () => {
             <button type="button" class="text-xs text-primary underline" @click="mediumSettingsOpen = true">
               {{ isWebsiteScope ? 'Manage website CMS profiles above' : 'Manage medium publishing profiles above' }}
             </button>
+          </div>
+          <div
+            v-if="!websiteBlog && canUseEditorialAiImages"
+            class="space-y-3 border-t border-slate-200 pt-3 dark:border-slate-800"
+          >
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h4 class="text-sm font-medium">Featured image for posting</h4>
+                <p class="text-xs text-muted">
+                  Generate a featured image using the AI Image Generator for this editorial medium article.
+                </p>
+              </div>
+              <UButton
+                v-if="articleFeaturedImageUrl || wordpressFeaturedImage"
+                size="xs"
+                color="neutral"
+                variant="ghost"
+                :disabled="editorLocked || generatingPostingImage"
+                @click="clearPostingFeaturedImage"
+              >
+                <Trash2 class="mr-1 h-3.5 w-3.5" />
+                Clear featured image
+              </UButton>
+            </div>
+            <div class="flex flex-wrap items-end gap-2">
+              <label class="min-w-60 flex-1 space-y-1 text-xs">
+                <span>AI image prompt (optional)</span>
+                <UInput
+                  v-model="postingImagePrompt"
+                  size="sm"
+                  maxlength="1500"
+                  :disabled="generatingPostingImage || editorLocked || ['published', 'archived'].includes(selectedArticle.status)"
+                  placeholder="Optional visual prompt (defaults to the article title and focus keyphrase)"
+                />
+              </label>
+              <UButton
+                color="neutral"
+                variant="outline"
+                :loading="generatingPostingImage"
+                :disabled="generatingPostingImage || editorLocked || ['published', 'archived'].includes(selectedArticle.status)"
+                @click="generatePostingImage"
+              >
+                <Sparkles class="mr-1 h-4 w-4" />
+                {{ articleFeaturedImageUrl ? 'Regenerate image (AI)' : 'Generate image (AI)' }}
+              </UButton>
+            </div>
+            <div
+              v-if="wordpressFeaturedImage?.url || articleFeaturedImageUrl"
+              class="flex flex-wrap items-center gap-3 rounded-md border border-slate-200 bg-slate-50/70 p-2.5 text-xs dark:border-slate-800 dark:bg-slate-950/50"
+            >
+              <img
+                :src="wordpressFeaturedImage?.url || articleFeaturedImageUrl || ''"
+                :alt="`Featured image for ${selectedArticle.title}`"
+                class="h-16 w-24 rounded border border-slate-200 object-cover dark:border-slate-700"
+              >
+              <div class="min-w-0 space-y-1">
+                <p class="font-medium text-slate-800 dark:text-slate-200">
+                  {{ wordpressFeaturedImage
+                    ? `Uploaded WordPress.com media ID ${wordpressFeaturedImage.id}`
+                    : `AI featured image #${selectedArticle.featured_media_id}` }}
+                </p>
+                <a
+                  :href="wordpressFeaturedImage?.url || articleFeaturedImageUrl || ''"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="inline-block text-primary underline"
+                >
+                  Open full image
+                </a>
+              </div>
+            </div>
           </div>
           <div v-if="!websiteBlog" class="flex flex-wrap items-end gap-2 border-t border-slate-200 pt-3 dark:border-slate-800">
             <label class="min-w-56 flex-1 space-y-1 text-sm">

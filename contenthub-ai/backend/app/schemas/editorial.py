@@ -9,6 +9,7 @@ from app.models.base import ensure_utc
 from app.schemas.ai import BannedWordViolationResponse, BlogEndingSection
 from app.schemas.blog_generation import ArticleWebsiteBlogResponse
 from app.schemas.common import PaginationMeta
+from app.schemas.media import MediaAssetResponse
 
 EditorialStatus = Literal[
     "idea",
@@ -336,7 +337,9 @@ class ArticleResponse(BaseModel):
     topic_id: int
     medium_id: int | None = None
     article_scope: ArticleScope = "website"
+    article_type: str = "article"
     featured_media_id: int | None
+    featured_image_url: str | None = None
     title: str
     slug: str
     focus_keyphrase: str
@@ -359,7 +362,22 @@ class ArticleResponse(BaseModel):
     def _sync_article_scope(self) -> ArticleResponse:
         if self.medium_id is not None:
             self.article_scope = "medium"
+        if self.featured_media_id is not None and not self.featured_image_url:
+            self.featured_image_url = f"/api/v1/media/{self.featured_media_id}/file"
         return self
+
+
+class EditorialArticleImageRequest(BaseModel):
+    prompt: str | None = Field(default=None, max_length=1500)
+    target: Literal["featured", "inline"] = "featured"
+    alt_text: str | None = Field(default=None, max_length=255)
+
+
+class EditorialArticleImageResponse(BaseModel):
+    media: MediaAssetResponse
+    public_url: str
+    featured_media_id: int | None = None
+    target: Literal["featured", "inline"] = "featured"
 
 
 class BlogLinkSelectionRequest(BaseModel):

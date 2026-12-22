@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
+from html import escape as html_escape
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urljoin, urlparse
 
@@ -27,6 +28,7 @@ from app.models.base import utc_now_naive
 from app.models.editorial import is_website_blog_topic
 from app.repositories.blog_generation_repo import SQLAlchemyBlogGenerationRepository
 from app.repositories.editorial_repo import EditorialRepositoryProtocol
+from app.repositories.media_repo import MediaRepositoryProtocol
 from app.repositories.website_repo import WebsiteRepositoryProtocol
 from app.schemas.editorial import (
     ArticlePublishingProfileResponse,
@@ -37,6 +39,7 @@ from app.services.editorial.telegraph import TELEGRAPH_API, page_content
 from app.services.match_eligibility import MATCH_REVIEW_MESSAGE
 from app.services.publishers.base import classify_http_failure
 from app.services.publishers.exceptions import PublisherError, VerificationRequiredError
+from app.services.publishers.media import editorial_media_url, resolve_public_media_base_url
 from app.services.scanner.security import _build_pinned_url, validate_outbound_url
 from app.services.scanner.url_normalizer import is_same_site
 
@@ -207,6 +210,7 @@ class ArticlePublishingService:
         medium_service: MediumService | None = None,
         website_blog_ai: Callable[[], AiGenerationService] | None = None,
         inspect_published_blog: Callable[[int, int], None] | None = None,
+        media_repo: MediaRepositoryProtocol | None = None,
     ) -> None:
         self.settings = settings
         self.website_repo = website_repo
@@ -216,6 +220,7 @@ class ArticlePublishingService:
         self.medium_service = medium_service
         self.website_blog_ai = website_blog_ai
         self.inspect_published_blog = inspect_published_blog
+        self.media_repo = media_repo
 
     @staticmethod
     def _dispatch_job(job_id: int) -> None:
@@ -1169,11 +1174,14 @@ class ArticlePublishingService:
     @staticmethod
     def _revision(article: Any, *, website_blog: bool = False) -> str:
         fields = [article.title, article.slug, article.body_html, article.meta_description]
+        featured_media_id = getattr(article, "featured_media_id", None)
         if website_blog:
             fields.extend([
                 article.seo_title, article.body_markdown, article.focus_keyphrase,
-                article.secondary_keywords_json, article.featured_media_id,
+                article.secondary_keywords_json, featured_media_id,
             ])
+        elif featured_media_id is not None:
+            fields.append(featured_media_id)
         return hashlib.sha256(json.dumps(fields, ensure_ascii=True).encode()).hexdigest()
 
     def _flag_match_review(self, article: Any, *, commit: bool) -> None:
@@ -1256,6 +1264,72 @@ class ArticlePublishingService:
             require_due=require_due,
         )
 
+    def _resolve_wordpress_featured_media(
+        self,
+        profile: Any,
+        headers: dict[str, str],
+        article: Any,
+        job: Any,
+    ) -> int | None:
+        featured_image_id = (job.result_json or {}).get("featured_image_id")
+        if featured_image_id is not None:
+            if isinstance(featured_image_id, bool) or not str(featured_image_id).isdigit():
+                raise ValidationAppError("WordPress featured image ID is invalid.")
+            return int(featured_image_id)
+        asset_id = getattr(article, "featured_media_id", None)
+        if asset_id is None or self.media_repo is None:
+            return None
+        asset = self.media_repo.get_by_id(int(asset_id))
+        if asset is None or not asset.file_path:
+            raise ValidationAppError("Article featured image file is unavailable for upload.")
+        root = self.settings.resolved_storage_root.resolve()
+        candidate = (root / asset.file_path).resolve()
+        if not str(candidate).startswith(str(root)) or not candidate.is_file():
+            raise ValidationAppError("Article featured image file could not be found on disk.")
+        image_bytes = candidate.read_bytes()
+        media_response = self.http.request(
+            "POST",
+            f"{self._wordpress_api_base(profile)}/media",
+            headers=headers,
+            files={"file": (asset.file_name, image_bytes, asset.mime_type or "image/png")},
+            publish_mutation=True,
+        )
+        media_data = self._publication_response_json(media_response)
+        remote_id = media_data.get("id")
+        if isinstance(remote_id, bool) or not str(remote_id).isdigit():
+            raise VerificationRequiredError(
+                "WordPress did not return a valid uploaded featured media ID."
+            )
+        return int(remote_id)
+
+    def _embed_featured_image_html(
+        self,
+        article: Any,
+        html: str,
+        *,
+        metadata_warnings: list[str],
+    ) -> str:
+        featured_id = getattr(article, "featured_media_id", None)
+        if not featured_id:
+            return html
+        if f"/api/v1/media/public/{featured_id}/" in html:
+            return html
+        if resolve_public_media_base_url(self.settings) is None:
+            metadata_warnings.append(
+                "Featured image was not embedded remotely because PUBLIC_MEDIA_BASE_URL / "
+                "APP_URL is not configured as a public HTTPS URL."
+            )
+            return html
+        public_url = editorial_media_url(self.settings, int(featured_id))
+        alt = html_escape(
+            str(getattr(article, "title", None) or "Featured image")[:255],
+            quote=True,
+        )
+        return (
+            f'<figure><img src="{html_escape(public_url, quote=True)}" alt="{alt}"></figure>\n'
+            f"{html}"
+        )
+
     def _publish_article(self, article: Any, profile: Any, job: Any) -> dict[str, Any]:
         credentials = self._credentials(profile)
         status_value = job.requested_status
@@ -1303,11 +1377,11 @@ class ArticlePublishingService:
                 payload["categories"] = categories
             if tags:
                 payload["tags"] = tags
-            featured_image_id = (job.result_json or {}).get("featured_image_id")
-            if featured_image_id is not None:
-                if isinstance(featured_image_id, bool) or not str(featured_image_id).isdigit():
-                    raise ValidationAppError("WordPress.com featured image ID is invalid.")
-                payload["featured_media"] = int(featured_image_id)
+            resolved_featured_media = self._resolve_wordpress_featured_media(
+                profile, headers, article, job
+            )
+            if resolved_featured_media is not None:
+                payload["featured_media"] = resolved_featured_media
             if status_value == "schedule":
                 raw_scheduled_at = (job.result_json or {}).get("scheduled_at")
                 if not isinstance(raw_scheduled_at, str):
@@ -1340,18 +1414,24 @@ class ArticlePublishingService:
                 if not str(previous.external_id).isdigit():
                     raise ValidationAppError("The saved WordPress post ID is invalid.")
                 path += f"/{previous.external_id}"
+            wp_payload: dict[str, Any] = {
+                **settings,
+                "title": article.title,
+                "slug": article.slug or None,
+                "content": html,
+                "status": status_value,
+                "excerpt": article.meta_description or None,
+            }
+            resolved_featured_media = self._resolve_wordpress_featured_media(
+                profile, headers, article, job
+            )
+            if resolved_featured_media is not None:
+                wp_payload["featured_media"] = resolved_featured_media
             response = self.http.request(
                 "POST",
                 path,
                 headers=headers,
-                json_body={
-                    **settings,
-                    "title": article.title,
-                    "slug": article.slug or None,
-                    "content": html,
-                    "status": status_value,
-                    "excerpt": article.meta_description or None,
-                },
+                json_body=wp_payload,
                 publish_mutation=True,
             )
             data = self._publication_response_json(response)
@@ -1366,6 +1446,9 @@ class ArticlePublishingService:
                 if not re.fullmatch(r"[A-Za-z0-9_-]{1,255}", str(previous.external_id)):
                     raise ValidationAppError("The saved Telegraph page path is invalid.")
                 method = f"editPage/{previous.external_id}"
+            telegraph_html = self._embed_featured_image_html(
+                article, html, metadata_warnings=metadata_warnings
+            )
             data = self._telegraph_request(
                 method,
                 {
@@ -1376,7 +1459,7 @@ class ArticlePublishingService:
                     },
                     "access_token": token,
                     "title": article.title[:256],
-                    "content": page_content(html),
+                    "content": page_content(telegraph_html),
                 },
                 mutation=True,
             )
@@ -1390,6 +1473,9 @@ class ArticlePublishingService:
                 if not str(previous.external_id).isdigit():
                     raise ValidationAppError("The saved Blogger post ID is invalid.")
                 path += f"/{previous.external_id}"
+            blogger_html = self._embed_featured_image_html(
+                article, html, metadata_warnings=metadata_warnings
+            )
             response = self.http.request(
                 "PUT" if previous else "POST",
                 path,
@@ -1400,7 +1486,7 @@ class ArticlePublishingService:
                 json_body={
                     **settings,
                     "title": article.title,
-                    "content": html,
+                    "content": blogger_html,
                 },
                 publish_mutation=True,
             )

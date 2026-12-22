@@ -115,6 +115,7 @@ def _build_article_publishing_service(db: Session, settings: Settings) -> Articl
         medium_service=MediumService(db),
         website_blog_ai=lambda: _build_ai_generation_service(db, settings),
         inspect_published_blog=queue_blog_inspection,
+        media_repo=SQLAlchemyMediaRepository(db),
     )
 
 

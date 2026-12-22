@@ -320,6 +320,12 @@ class EditorialArticle(TimestampMixin, Base):
         return "medium" if self.medium_id is not None else "website"
 
     @property
+    def article_type(self) -> str:
+        if self.topic is None:
+            return "article"
+        return str(getattr(self.topic, "article_type", "article") or "article")
+
+    @property
     def blog_planner(self) -> bool:
         return self.topic is not None and is_blog_planner_topic(self.topic)
 

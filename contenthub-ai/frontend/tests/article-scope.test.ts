@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   articleRouteForScope,
+  canUseEditorialArticleAiImages,
   filterPublishingProfilesForArticle,
   normalizeArticleScope,
   resolveArticleScopeFromEntity,
@@ -60,5 +61,40 @@ describe('articleScope helpers', () => {
       profiles[2],
       profiles[3],
     ])
+  })
+
+  it('allows AI image generation only for editorial medium articles in medium-blogs', () => {
+    expect(canUseEditorialArticleAiImages({
+      scope: 'medium',
+      article: { medium_id: 10, article_scope: 'medium', article_type: 'article' },
+      articleMediumId: 10,
+      editorialMediumIds: [10, 12],
+    })).toBe(true)
+
+    // Website blogs, non-editorial mediums, and non-article types must stay excluded.
+    expect(canUseEditorialArticleAiImages({
+      scope: 'website',
+      article: { medium_id: 10, article_scope: 'medium', article_type: 'article' },
+      articleMediumId: 10,
+      editorialMediumIds: [10],
+    })).toBe(false)
+    expect(canUseEditorialArticleAiImages({
+      scope: 'medium',
+      article: { medium_id: 99, article_scope: 'medium', article_type: 'article' },
+      articleMediumId: 99,
+      editorialMediumIds: [10],
+    })).toBe(false)
+    expect(canUseEditorialArticleAiImages({
+      scope: 'medium',
+      article: { medium_id: 10, article_scope: 'medium', article_type: 'content_update' },
+      articleMediumId: 10,
+      editorialMediumIds: [10],
+    })).toBe(false)
+    expect(canUseEditorialArticleAiImages({
+      scope: 'medium',
+      article: { medium_id: null, article_scope: 'medium', article_type: 'article' },
+      articleMediumId: null,
+      editorialMediumIds: [10],
+    })).toBe(false)
   })
 })

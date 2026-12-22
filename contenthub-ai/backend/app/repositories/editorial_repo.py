@@ -836,6 +836,7 @@ class SQLAlchemyEditorialRepository:
             "medium_notes": medium.notes,
             "medium_ai_instructions": medium.ai_instructions or "",
             "platform": platform.key,
+            "category": platform.category,
         }
         if medium.article_min_words is not None and medium.article_max_words is not None:
             instructions["article_min_words"] = medium.article_min_words

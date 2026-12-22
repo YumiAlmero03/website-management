@@ -74,6 +74,11 @@ from app.services.ai.prompt_log import classify_ai_log_status, start_ai_prompt_l
 from app.services.content_approval_service import KeywordReuseService
 from app.services.editorial.blog_article import render_blog_body
 from app.services.editorial.blog_generation import BlogGenerationWorkflow
+from app.services.editorial.editorial_images import (
+    build_editorial_featured_image_prompt,
+    build_editorial_inline_image_prompt,
+    is_editorial_medium_article,
+)
 from app.services.editorial.random_post_copy import (
     BACKLINK_COPIES_JSON_SCHEMA,
     EDITORIAL_BACKLINK_COPIES_JSON_SCHEMA,
@@ -87,7 +92,9 @@ from app.services.editorial.random_post_copy import (
     resolve_medium_brand_keyphrase,
 )
 from app.services.match_eligibility import MATCH_REVIEW_MESSAGE, match_reference
+from app.services.media_service import MediaService
 from app.services.medium_scheduling import cadence_slots, cadence_window, publication_slot
+from app.services.publishers.media import editorial_media_url
 from app.services.scanner.exceptions import ScannerError, SSRFBlockedError
 from app.services.scanner.security import SafeHttpFetcher
 from app.services.seo.analysis import classify_search_intent, keyword_hash, normalize_keyword
@@ -96,6 +103,7 @@ if TYPE_CHECKING:
     from app.services.ai.generation_service import AiGenerationService
     from app.services.editorial.article_publishing_service import ArticlePublishingService
     from app.services.mediums import MediumService
+    from app.services.social_image_generation_service import SocialImageGenerationService
 
 logger = get_logger("editorial.service")
 
@@ -449,6 +457,7 @@ class EditorialService:
         social_profile_repo: SocialProfileRepositoryProtocol | None = None,
         ai_generation_service: AiGenerationService | None = None,
         article_publishing_service: ArticlePublishingService | None = None,
+        image_generation_service: SocialImageGenerationService | None = None,
     ) -> None:
         self.settings = settings
         self.website_repo = website_repo
@@ -462,6 +471,7 @@ class EditorialService:
         self.social_profile_repo = social_profile_repo
         self.ai_generation_service = ai_generation_service
         self.article_publishing_service = article_publishing_service
+        self.image_generation_service = image_generation_service
 
     def _website(self, website_id: int) -> Any:
         website = self.website_repo.get_by_id(website_id)
@@ -4448,6 +4458,105 @@ class EditorialService:
         if article is None:
             raise NotFoundError(f"Editorial article #{article_id} not found.")
         return article
+
+    def generate_article_image(
+        self,
+        website_id: int,
+        article_id: int,
+        *,
+        prompt: str | None = None,
+        target: str = "featured",
+        alt_text: str | None = None,
+        user_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Generate a featured or inline posting image for an editorial medium article."""
+        self._website(website_id)
+        article = self.editorial_repo.get_article(website_id, article_id, for_update=True)
+        if article is None:
+            raise NotFoundError(f"Editorial article #{article_id} not found.")
+        topic = (
+            self.editorial_repo.get_topic(website_id, article.topic_id)
+            if getattr(article, "topic_id", None)
+            else None
+        )
+        if topic is None:
+            raise NotFoundError(f"Editorial topic for article #{article_id} not found.")
+
+        medium = None
+        if getattr(topic, "medium_id", None) is not None and self.medium_service is not None:
+            with suppress(NotFoundError):
+                medium = self.medium_service.get_medium(topic.medium_id)
+        destination_context = None
+        dest_fn = getattr(self.editorial_repo, "destination_instructions", None)
+        if medium is None and callable(dest_fn) and getattr(topic, "medium_id", None) is not None:
+            destination_context = dest_fn(topic)
+
+        if not is_editorial_medium_article(
+            topic, medium=medium, destination_context=destination_context
+        ):
+            raise ConflictError(
+                "AI image generation is only available for editorial mediums and articles."
+            )
+        if article.status in {"published", "archived"}:
+            raise ConflictError("Published or archived articles cannot be modified.")
+
+        image_service = self.image_generation_service or getattr(
+            self.ai_generation_service, "image_generation_service", None
+        )
+        if image_service is None:
+            raise AiProviderNotConfiguredError(
+                "Set an active Gemini provider as the default to generate images."
+            )
+        if not self.settings.app_encryption_key.strip():
+            raise AiProviderNotConfiguredError(
+                "Configure APP_ENCRYPTION_KEY before generating public article images."
+            )
+
+        clean_title = (article.title or topic.title or "Editorial article").strip()
+        if target == "inline":
+            resolved_prompt = (
+                prompt.strip()[:1500]
+                if prompt is not None and prompt.strip()
+                else build_editorial_inline_image_prompt(
+                    heading=(alt_text or clean_title),
+                    title=clean_title,
+                )
+            )
+            image_context = "inline editorial article image"
+            resolved_alt = (alt_text or f"Illustration for {clean_title}").strip()[:255]
+        else:
+            resolved_prompt = build_editorial_featured_image_prompt(
+                title=clean_title,
+                focus_keyphrase=article.focus_keyphrase or getattr(topic, "focus_keyphrase", ""),
+                meta_description=article.meta_description or "",
+                custom_prompt=prompt,
+            )
+            image_context = "featured editorial article image"
+            resolved_alt = (alt_text or f"Featured image for {clean_title}").strip()[:255]
+
+        asset = image_service.generate_for_website(
+            website_id=website_id,
+            prompt=resolved_prompt,
+            image_context=image_context,
+            alt_text=resolved_alt,
+            task_type="editorial_image_generation",
+        )
+        public_url = editorial_media_url(self.settings, asset.id)
+        featured_media_id = getattr(article, "featured_media_id", None)
+        if target == "featured":
+            saved = self.editorial_repo.save_article(
+                article,
+                {"featured_media_id": asset.id},
+                user_id=user_id,
+                change_note="Generated featured image for posting",
+            )
+            featured_media_id = saved.featured_media_id
+        return {
+            "media": MediaService.to_response(asset),
+            "public_url": public_url,
+            "featured_media_id": featured_media_id,
+            "target": target,
+        }
 
     def save_article(
         self,
