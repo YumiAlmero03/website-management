@@ -7,8 +7,9 @@ from sqlalchemy.orm import Session
 
 from app.models.ai_generation_log import AiGenerationLog
 from app.models.automation import AutomationJob
+from app.models.base import utc_now_naive
+from app.models.medium import Medium, MediumPlatform, WeeklyPlan
 from app.models.medium import MediumReservation as Slot
-from app.models.medium import WeeklyPlan
 from app.models.publishing import SocialProfileConnection
 from app.models.social_post import SocialPost, SocialPostRevision
 from app.models.social_profile import SocialProfile
@@ -54,6 +55,7 @@ class WeeklyRepository:
         stmt = select(Slot).where(
             Slot.weekly_plan_id.is_not(None),
             Slot.social_post_id.is_(None),
+            Slot.generation_approved_at.is_(None),
             Slot.scheduled_at.between(start, end),
         )
         if website_id:
@@ -176,13 +178,39 @@ class WeeklyRepository:
         )
         return list(self.db.scalars(stmt))
 
+    @staticmethod
+    def _pending_proposal():
+        # Expired, unapproved topics must not hold a source for subsequent weeks.
+        return (
+            (Slot.status == "planned")
+            & Slot.social_post_id.is_(None)
+            & Slot.social_proposal.is_not(None)
+            & (Slot.generation_approved_at.is_not(None) | (Slot.scheduled_at > utc_now_naive()))
+        )
+
+    def proposed_backlinks(self, website_id: int):
+        return (
+            self.db.execute(
+                select(Slot.id, MediumPlatform.key, Slot.social_proposal)
+                .join(Medium, Medium.id == Slot.medium_id)
+                .join(MediumPlatform, MediumPlatform.id == Medium.platform_id)
+                .where(
+                    Slot.website_id == website_id,
+                    Slot.post_type == "backlink_post",
+                    self._pending_proposal(),
+                )
+            )
+            .tuples()
+            .all()
+        )
+
     def used_items(self, profile: int) -> set[int]:
         return set(
             self.db.scalars(
                 select(Slot.source_item_id).where(
                     Slot.social_profile_id == profile,
                     Slot.source_item_id.is_not(None),
-                    Slot.social_post_id.is_not(None),
+                    Slot.social_post_id.is_not(None) | self._pending_proposal(),
                 )
             )
         )

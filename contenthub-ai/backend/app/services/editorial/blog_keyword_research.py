@@ -614,17 +614,41 @@ class BlogKeywordResearchService:
         self._last_localai_provider_id: int | None = None
 
     def _resolve_localai_config(self) -> tuple[str, str, str, int] | None:
-        provider = self.db.scalar(
+        stmt = (
             select(AiProvider)
             .where(
-                AiProvider.provider_type == "localai",
+                AiProvider.provider_type.in_(("openrouter", "localai")),
                 AiProvider.is_active.is_(True),
                 AiProvider.generation_enabled.is_(True),
             )
             .order_by(AiProvider.is_default.desc(), AiProvider.id.asc())
-            .limit(1)
         )
-        if provider is not None and provider.base_url and provider.selected_model:
+        if hasattr(self.db, "scalars"):
+            rows = list(self.db.scalars(stmt))
+        else:
+            single = self.db.scalar(stmt)
+            rows = [single] if single is not None else []
+        rows.sort(
+            key=lambda p: (
+                0 if p.provider_type == "openrouter" else 1,
+                not getattr(p, "is_default", False),
+                getattr(p, "id", 0) or 0,
+            )
+        )
+        openrouter_url = getattr(
+            self.settings, "openrouter_base_url", "https://openrouter.ai/api/v1"
+        )
+        openrouter_key = (getattr(self.settings, "openrouter_api_key", "") or "").strip()
+        openrouter_model = (getattr(self.settings, "openrouter_model", "") or "").strip()
+        for provider in rows:
+            default_url = (
+                openrouter_url
+                if provider.provider_type == "openrouter"
+                else self.settings.localai_base_url
+            )
+            base_url = (provider.base_url or default_url or "").strip()
+            if not base_url or not provider.selected_model:
+                continue
             self._last_localai_provider_id = getattr(provider, "id", None)
             api_key = ""
             if provider.encrypted_api_key:
@@ -634,13 +658,26 @@ class BlogKeywordResearchService:
                     )
                 except Exception:
                     api_key = ""
+            elif provider.provider_type == "openrouter":
+                api_key = openrouter_key
             return (
-                provider.base_url,
+                base_url,
                 api_key,
                 provider.selected_model,
                 provider.request_timeout_seconds,
             )
         self._last_localai_provider_id = None
+        if (
+            getattr(self.settings, "openrouter_enabled", False)
+            and openrouter_key
+            and openrouter_model
+        ):
+            return (
+                openrouter_url,
+                openrouter_key,
+                openrouter_model,
+                getattr(self.settings, "openrouter_timeout_seconds", 60),
+            )
         if (
             self.settings.localai_enabled
             and self.settings.localai_base_url

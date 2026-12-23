@@ -11,7 +11,7 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-vue-next'
-import type { SocialPostListResponse, Website, WebsiteListResponse } from '~/types/api'
+import type { SocialPostItem, SocialPostListResponse, Website, WebsiteListResponse } from '~/types/api'
 import type { ManualPostingTask, Medium, MediumCategory } from '~/types/mediums'
 import { extractErrorMessage, formatDateTime } from '~/utils/format'
 import { articleRouteForScope } from '~/utils/articleScope'
@@ -92,6 +92,9 @@ const allCards = ref<WeeklyPlannerCard[]>([])
 
 const selectedTopicCard = ref<WeeklyPlannerCard | null>(null)
 const topicModalOpen = ref(false)
+const socialModalOpen = ref(false)
+const socialSelection = ref<{ slotId?: number, postId?: number } | null>(null)
+const socialLoadError = ref('')
 const selectedManualCard = ref<WeeklyPlannerCard | null>(null)
 const manualModalOpen = ref(false)
 const manualPublishedUrl = ref('')
@@ -188,6 +191,41 @@ const pendingCards = computed(() => {
   return weeklySlots.value.filter(s => !s.social_post_id || !ids.has(s.social_post_id))
     .map(s => slotCard(s, websites.value, mediums.value))
 })
+
+// Keep the same dialog open when the worker replaces a proposal with a draft.
+const selectedSocialCard = computed(() => {
+  const selection = socialSelection.value
+  if (!selection) return null
+  const slot = progress.value.items.find(s => s.id === selection.slotId)
+  const postId = slot?.social_post_id ?? selection.postId
+  const post = allCards.value.find(c => c.sourceKind === 'social_post' && c.sourceId === postId)
+  return post ?? (slot ? slotCard(slot, websites.value, mediums.value) : null)
+})
+
+watch(() => selectedSocialCard.value?.slot?.social_post_id, async (postId, _, onCleanup) => {
+  // The week list may have loaded just before the worker saved the draft.
+  if (!postId) return
+  let cancelled = false
+  onCleanup(() => { cancelled = true })
+  try {
+    const post = await request<SocialPostItem>(`/api/v1/social-posts/${postId}`)
+    const card = mapSocialPostToPlannerCard(post, websites.value, mediums.value)
+    if (!cancelled && card && !allCards.value.some(c => c.uid === card.uid)) {
+      card.approvedForGeneration = selectedSocialCard.value?.slot?.approved_for_generation
+      allCards.value.push(card)
+    }
+  }
+  catch (error) {
+    if (!cancelled) socialLoadError.value = extractErrorMessage(error, 'Could not load the post.')
+  }
+})
+
+watch(socialModalOpen, (open) => {
+  if (!open) {
+    socialSelection.value = null
+    socialLoadError.value = ''
+  }
+})
 const baseFilteredCards = computed(() =>
   [...allCards.value, ...pendingCards.value].filter((card) => {
     if (websiteFilter.value === 'random') {
@@ -248,7 +286,7 @@ const clearConfirmDescription = computed(() => {
   const scopeNote = hasClearScopeFilter.value
     ? 'matching your active website, medium, category, or content type filters '
     : ''
-  return `Clear the weekly plan ${scopeNote}for ${weekBounds.value.dateRangeLabel}? Approved topics, their articles and published items will stay. Other unpublished editorial, social and manual items will be removed and their scheduled jobs cancelled.`
+  return `Clear the weekly plan ${scopeNote}for ${weekBounds.value.dateRangeLabel}? Approved topics and their drafts, approved social posts and published items will stay. Other unpublished items will be removed and their scheduled jobs cancelled.`
 })
 
 async function fetchAllSocialPostsForWeek(
@@ -348,9 +386,10 @@ async function loadWeekData(quiet: boolean | Event = false) {
       }
     }
 
+    const approvedSocialIds = new Set(current.items.filter(slot => slot.approved_for_generation).map(slot => slot.social_post_id))
     for (const post of socialPosts) {
       const card = mapSocialPostToPlannerCard(post, sitesRes.items, mediumsRes.items)
-      if (card) builtCards.push(card)
+      if (card) builtCards.push({ ...card, approvedForGeneration: approvedSocialIds.has(post.id) })
     }
 
     for (const task of manualTasksRes.items) {
@@ -422,7 +461,7 @@ async function generateWeeklyPlan() {
         ? ` Note: ${res.skipped_reasons[0]}`
         : ''
       toast.add({
-        title: `Weekly plan queued · ${res.job_ids.length} jobs`,
+        title: `Preparing the weekly plan · ${res.job_ids.length} jobs`,
         description: `Created ${res.total_created} item${res.total_created === 1 ? '' : 's'} (${backlinkTotal} backlink, ${randomTotal} random across ${res.websites_processed} active website${res.websites_processed === 1 ? '' : 's'}).${skippedHint}`,
         color: 'success',
       })
@@ -447,15 +486,49 @@ async function generateWeeklyPlan() {
   }
 }
 
+function approveSocialTopics(cards: WeeklyPlannerCard[]) {
+  return request<{ approved: number, job_ids: number[] }>('/api/v1/editorial/weekly-plans/slots/approve', {
+    method: 'POST',
+    body: { slots: cards.map(({ slot }) => ({ slot_id: slot!.id, job_id: slot!.job_id })) },
+  })
+}
+
+async function approveSocialCard() {
+  const card = selectedSocialCard.value
+  if (!card?.approvable || actionBusy.value || approving.value) return
+  actionBusy.value = true
+  try {
+    if (card.slot) {
+      await approveSocialTopics([card])
+      toast.add({ title: 'Topic approved', description: 'Your post is queued for generation.', color: 'success' })
+    }
+    else if (card.socialPost) {
+      await request(`/api/v1/social-posts/${card.sourceId}/approve`, { method: 'POST' })
+      toast.add({ title: 'Social post approved', description: 'The post is ready to schedule.', color: 'success' })
+    }
+    await loadWeekData(true)
+  }
+  catch (error) {
+    toast.add({ title: 'Approval failed', description: extractErrorMessage(error, 'Review this social post and try again.'), color: 'error' })
+    await loadWeekData(true)
+  }
+  finally { actionBusy.value = false }
+}
+
 async function approveWeeklyPlan() {
   const targets = approvableCards.value
   if (!targets.length || approving.value) return
 
   approving.value = true
   try {
+    const socialTopics = targets.filter(card => card.slot)
+    const queued = socialTopics.length ? approveSocialTopics(socialTopics) : null
     const results = await Promise.allSettled(
       targets.map(async (card) => {
-        if (card.sourceKind === 'editorial_topic') {
+        if (card.slot) {
+          await queued
+        }
+        else if (card.sourceKind === 'editorial_topic') {
           await request(`/api/v1/editorial/websites/${card.websiteId}/topics/${card.sourceId}`, {
             method: 'PATCH',
             body: { status: 'approved' },
@@ -476,9 +549,11 @@ async function approveWeeklyPlan() {
       && card.sourceKind === 'editorial_topic'
       && card.mediumId === null,
     ).length
-    const generationMessage = approvedBlogTopics
-      ? ` Article generation started for ${approvedBlogTopics} Blog Planner topic${approvedBlogTopics === 1 ? '' : 's'}; each draft will include up to two images.`
-      : ''
+    const queuedSocial = targets.filter((card, i) => card.slot && results[i]?.status === 'fulfilled').length
+    const generationMessage = [
+      approvedBlogTopics ? ` Article generation started for ${approvedBlogTopics} Blog Planner topic${approvedBlogTopics === 1 ? '' : 's'}.` : '',
+      queuedSocial ? ` Queued ${queuedSocial} social post${queuedSocial === 1 ? '' : 's'} for generation.` : '',
+    ].join('')
     await loadWeekData()
 
     if (approvedCount > 0 && failedCount === 0) {
@@ -581,16 +656,9 @@ async function clearWeeklyPlan() {
 
 async function handleCardClick(card: WeeklyPlannerCard) {
   if (wasDraggingRecently || draggingCardUid.value) return
-  if (card.slot && !card.slot.social_post_id) {
-    await router.push('/automation')
-    return
-  }
   if (card.sourceKind === 'social_post') {
-    uiStore.setWebsiteFilter(card.contentType === 'backlink' ? card.websiteId : null)
-    await router.push({
-      path: '/social-media',
-      query: { post_id: String(card.sourceId) },
-    })
+    socialSelection.value = card.slot ? { slotId: card.slot.id } : { postId: card.sourceId }
+    socialModalOpen.value = true
     return
   }
 
@@ -899,6 +967,7 @@ watch(websiteFilter, () => {
 })
 
 watch([weekOffset, websiteFilter], () => {
+  socialModalOpen.value = false
   void loadWeekData()
 })
 
@@ -937,7 +1006,7 @@ onUnmounted(() => {
           variant="outline"
           size="sm"
           :loading="approving"
-          :disabled="!approvableCards.length || loading || generating || clearing"
+          :disabled="!approvableCards.length || loading || generating || clearing || actionBusy"
           @click="approveWeeklyPlan"
         >
           <CalendarCheck2 class="h-4 w-4" />
@@ -1064,13 +1133,14 @@ onUnmounted(() => {
 
       <div v-if="generation.planned && ['all', 'social'].includes(categoryFilter)" class="mt-3 border-t border-default pt-3 text-xs" aria-live="polite">
         <div class="flex flex-wrap items-center gap-x-4 gap-y-1">
-          <strong>Social generation</strong>
+          <strong>Social posts</strong>
           <span v-for="(value, label) in generation" :key="label" class="capitalize">
-            {{ label }} <strong class="tabular-nums">{{ value }}</strong>
+            {{ label === 'awaitingApproval' ? 'Awaiting approval' : label }} <strong class="tabular-nums">{{ value }}</strong>
           </span>
           <NuxtLink to="/automation" class="ml-auto text-primary underline">View queue</NuxtLink>
         </div>
         <progress class="mt-2 h-1.5 w-full accent-emerald-600" :max="generation.planned" :value="generation.generated" aria-label="Generated social posts" />
+        <p class="mt-1 text-muted">Open a social topic to approve generation. Review the finished post here before scheduling.</p>
       </div>
       <p v-if="progress.editorial_status" class="mt-2 text-xs text-muted">
         Editorial preparation · {{ progress.editorial_status }}
@@ -1211,10 +1281,13 @@ onUnmounted(() => {
               {{ card.platformName }}<template v-if="card.category === 'social'"> · {{ card.websiteName }}</template>
             </p>
             <p v-if="card.category === 'social'" class="mt-1 text-[11px] text-muted">
-              {{ card.slot && !card.slot.social_post_id ? 'Awaiting draft · Unapproved' : 'Generated · ' + (card.socialPost?.status ?? card.slot?.approval_status ?? 'pending review').replaceAll('_', ' ') }}
+              {{ card.slot && !card.slot.social_post_id
+                ? (card.approvable ? 'Review topic and generate' : card.slot.approved_for_generation ? 'Topic approved' : 'View details')
+                : 'View post and image' }}
             </p>
             <UButton v-if="card.slot && ['failed', 'awaiting_source_update', 'cancelled'].includes(card.slot.status)"
               class="mt-1" size="xs" variant="outline" :loading="retrying === card.slot.id"
+              @keydown.stop
               @click.stop="retrySlot(card.slot.id)">
               Retry post
             </UButton>
@@ -1237,7 +1310,7 @@ onUnmounted(() => {
             </p>
 
             <UButton
-              v-if="card.rawStatus === 'awaiting_source_update' && !card.articleId"
+              v-if="card.rawStatus === 'awaiting_source_update' && !card.articleId && !card.slot"
               class="mt-2"
               variant="outline"
               size="xs"
@@ -1316,6 +1389,16 @@ onUnmounted(() => {
         </div>
       </div>
     </UCard>
+
+    <PlannerSocialPostModal
+      v-model:open="socialModalOpen"
+      :card="selectedSocialCard"
+      :busy="actionBusy || approving || retrying !== null"
+      :load-error="socialLoadError"
+      @approve="approveSocialCard"
+      @retry="retrySlot"
+      @refresh="loadWeekData(true)"
+    />
 
     <!-- Editorial topic modal (when topic does not yet have an article draft) -->
     <UModal

@@ -1407,11 +1407,12 @@ class EditorialService:
                 (
                     item
                     for item in ai_repo.list_providers()
-                    if item.provider_type == "localai"
+                    if item.provider_type in {"openrouter", "localai"}
                     and item.is_active
                     and item.generation_enabled
                 ),
                 key=lambda item: (
+                    0 if item.provider_type == "openrouter" else 1,
                     not getattr(item, "is_default", False),
                     getattr(item, "last_test_status", None) != "connected",
                     item.id,
@@ -1419,9 +1420,12 @@ class EditorialService:
             )
             enc_key = getattr(self.settings, "app_encryption_key", "")
             for provider in providers:
-                base_url = provider.base_url or getattr(
-                    self.settings, "localai_base_url", "http://localai:8080/v1"
+                default_url = (
+                    getattr(self.settings, "openrouter_base_url", "https://openrouter.ai/api/v1")
+                    if provider.provider_type == "openrouter"
+                    else getattr(self.settings, "localai_base_url", "http://localai:8080/v1")
                 )
+                base_url = provider.base_url or default_url
                 model_name = provider.selected_model or "localai"
                 key = (normalize_localai_base_url(base_url), model_name)
                 if key in dead_keys or key in seen_urls:
@@ -1429,6 +1433,8 @@ class EditorialService:
                 api_key = ""
                 if provider.encrypted_api_key and enc_key:
                     api_key = decrypt_secret(provider.encrypted_api_key, enc_key)
+                elif provider.provider_type == "openrouter":
+                    api_key = (getattr(self.settings, "openrouter_api_key", "") or "").strip()
                 max_tok = max(
                     1800, min(int(getattr(provider, "max_output_tokens", 1800) or 1800), 3000)
                 )
@@ -1440,6 +1446,28 @@ class EditorialService:
                         "model_name": model_name,
                         "timeout_seconds": provider.request_timeout_seconds,
                         "max_output_tokens": max_tok,
+                    }
+                )
+                seen_urls.add(key)
+        if (
+            getattr(self.settings, "openrouter_enabled", False)
+            and (getattr(self.settings, "openrouter_api_key", "") or "").strip()
+            and (getattr(self.settings, "openrouter_model", "") or "").strip()
+        ):
+            base_url = getattr(
+                self.settings, "openrouter_base_url", "https://openrouter.ai/api/v1"
+            )
+            model_name = self.settings.openrouter_model.strip()
+            key = (normalize_localai_base_url(base_url), model_name)
+            if key not in seen_urls and key not in dead_keys:
+                configs.append(
+                    {
+                        "provider_id": None,
+                        "base_url": base_url,
+                        "api_key": self.settings.openrouter_api_key.strip(),
+                        "model_name": model_name,
+                        "timeout_seconds": self.settings.openrouter_timeout_seconds,
+                        "max_output_tokens": 1800,
                     }
                 )
                 seen_urls.add(key)
@@ -2976,8 +3004,12 @@ class EditorialService:
             SocialPost.published_at, SocialPost.scheduled_for, SocialPost.created_at
         )
         stmt = select(SocialPost).where(
-            SocialPost.status != "archived",
+            SocialPost.status.notin_(("archived", "approved")),
             SocialPost.publishing_status != "archived",
+            ~select(MediumReservation.id).where(
+                MediumReservation.social_post_id == SocialPost.id,
+                MediumReservation.generation_approved_at.is_not(None),
+            ).exists(),
             effective_at >= start,
             effective_at <= end,
         )
@@ -2995,14 +3027,16 @@ class EditorialService:
                 or_(
                     SocialPost.website_content_id.is_not(None),
                     SocialPost.target_url_with_utm.is_not(None),
+                    SocialPost.source_url.is_not(None),
                 )
             )
         elif post_type_filter == "random_post":
             stmt = stmt.where(
                 SocialPost.website_content_id.is_(None),
                 SocialPost.target_url_with_utm.is_(None),
+                SocialPost.source_url.is_(None),
             )
-        posts = list(db.scalars(stmt))
+        posts = list(db.scalars(stmt.with_for_update().execution_options(populate_existing=True)))
 
         removed = 0
         skipped = 0
@@ -3067,6 +3101,7 @@ class EditorialService:
         # Remove prior cancelled weekly_social slots in window so regeneration succeeds cleanly
         stale_social_stmt = delete(MediumReservation).where(
             MediumReservation.status == "cancelled",
+            MediumReservation.generation_approved_at.is_(None),
             MediumReservation.idempotency_key.startswith("weekly_social:"),
             MediumReservation.scheduled_at >= start,
             MediumReservation.scheduled_at <= end,

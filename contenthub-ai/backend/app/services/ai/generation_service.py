@@ -358,11 +358,15 @@ class AiGenerationService:
             raise AiProviderNotConfiguredError(
                 f"AI configuration '{provider.name}' is inactive or generation is disabled."
             )
-        if getattr(provider, "provider_type", "gemini") == "localai":
+        if getattr(provider, "provider_type", "gemini") in {"openrouter", "localai"}:
             api_key = (
                 decrypt_secret(provider.encrypted_api_key, self.settings.app_encryption_key)
                 if getattr(provider, "encrypted_api_key", None)
-                else ""
+                else (
+                    self.settings.openrouter_api_key.strip()
+                    if getattr(provider, "provider_type", "") == "openrouter"
+                    else ""
+                )
             )
             return provider, api_key
         if provider.encrypted_api_key:
@@ -379,7 +383,7 @@ class AiGenerationService:
         candidates = [
             item
             for item in self.ai_repo.list_providers()
-            if getattr(item, "provider_type", None) == "localai"
+            if getattr(item, "provider_type", None) in {"openrouter", "localai"}
             and item.is_active
             and item.generation_enabled
         ]
@@ -399,7 +403,8 @@ class AiGenerationService:
             provider = self.ai_repo.get_provider_by_id(provider_id)
             if (
                 provider is None
-                or getattr(provider, "provider_type", None) not in {"gemini", "localai"}
+                or getattr(provider, "provider_type", None)
+                not in {"gemini", "openrouter", "localai"}
                 or not provider.is_active
                 or not provider.generation_enabled
             ):
@@ -417,7 +422,11 @@ class AiGenerationService:
         localais = [
             item
             for item in providers
-            if item.provider_type == "localai" and item.is_active and item.generation_enabled
+            if (
+                item.provider_type in {"openrouter", "localai"}
+                and item.is_active
+                and item.generation_enabled
+            )
         ]
         has_env_gemini = bool((getattr(self.settings, "gemini_api_key", "") or "").strip())
         has_configured_localai = any(getattr(item, "base_url", None) for item in localais)
@@ -478,12 +487,13 @@ class AiGenerationService:
         estimated_tokens: int,
         fixing: bool = False,
     ) -> ProviderGenerationResult:
-        if getattr(provider, "provider_type", "gemini") == "localai":
-            base_url = (
-                getattr(provider, "base_url", None)
-                or getattr(self.settings, "localai_base_url", None)
-                or "http://localai:8080/v1"
+        if getattr(provider, "provider_type", "gemini") in {"openrouter", "localai"}:
+            default_url = (
+                getattr(self.settings, "openrouter_base_url", "https://openrouter.ai/api/v1")
+                if getattr(provider, "provider_type", "") == "openrouter"
+                else getattr(self.settings, "localai_base_url", "http://localai:8080/v1")
             )
+            base_url = getattr(provider, "base_url", None) or default_url
             return LocalAiProvider().generate_article(
                 base_url=base_url,
                 api_key=api_key,

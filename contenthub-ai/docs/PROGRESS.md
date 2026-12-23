@@ -3,10 +3,17 @@
 ## Current Phase
 - **Active Phase:** Phase 6.1 — Medium Management, Content Sources, Docker LocalAI & Centralized Web Fetch
 - **Status:** Docker LocalAI integration and centralized Web Fetch implemented and locally verified; production aaPanel deployment remains pending administrator setup.
-- **Last Updated:** 2026-12-22
+- **Last Updated:** 2026-12-23
 - **Phase 3 Formal QA Audit:** **PASS** — see [docs/PHASE_3_VERIFICATION.md](./PHASE_3_VERIFICATION.md) (verified live Gemini `gemini-3.5-flash-lite`, live LocalAI `:8081` reasoning-model keyword refinement fix + offline fallback, isolated MySQL `8.0.45` E2E cache/draft/Resource Guardian flow, `86` backend tests + `22` Vitest tests + authenticated headless Chrome walkthrough).
 
 ## Completed Tasks
+### Social post review in Editorial Planner (2026-12-23)
+
+- The weekly worker prepares a social topic for review. **Approve & generate** and **Approve Weekly Plan** queue generation for the reviewed sources. If a source changes, the planner asks for a new review. **Clear Plan** preserves approved social topics, their drafts and approved posts.
+- Random posts use the configured image generator. Backlink posts use the reviewed URL and the page's saved or extracted featured image. When an image is unavailable, the caption remains available with a warning. Open the planner card to see the draft and choose **Approve post** before scheduling. Existing drafts open without regeneration.
+- Migration `20261222_0040` adds the proposal and generation approval time to weekly reservations. Apply it after `20261222_0039` before starting the updated API and worker. Upgrade and downgrade SQL for the new revision passed. Generating the full offline history still stops at a database query in migration `20261127_0003`.
+- Ruff, Nuxt type checking, the production build, 574 backend tests and 100 frontend tests passed. The 33 live MySQL tests skipped because no isolated test database URL was configured. A local FastAPI and Nuxt browser check with sample posts covered access control, single and weekly approval, live preview, final approval and Clear Plan protection. Worker tests simulated provider and image responses. No live generation or publication occurred.
+
 ### Social Media hashtags and account privacy (2026-12-22)
 
 - New and regenerated drafts filter email hashtags from generated fields and configured defaults. The filter also recognizes compact tags derived from known account addresses. Social previews use the website name or a neutral label when the profile name contains an address. Existing drafts and publication history stay unchanged.

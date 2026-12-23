@@ -90,6 +90,12 @@ class AiManagementService:
     def _decrypt_provider_key(self, provider: AiProvider) -> str:
         if provider.encrypted_api_key:
             return decrypt_secret(provider.encrypted_api_key, self.settings.app_encryption_key)
+        if provider.provider_type == "openrouter":
+            if self.settings.openrouter_api_key and self.settings.openrouter_api_key.strip():
+                return self.settings.openrouter_api_key.strip()
+            raise AiProviderNotConfiguredError(
+                f"OpenRouter configuration '{provider.name}' does not have an API key stored."
+            )
         if provider.provider_type == "localai":
             return ""
         if self.settings.gemini_api_key and self.settings.gemini_api_key.strip():
@@ -188,14 +194,24 @@ class AiManagementService:
             {
                 "name": name,
                 "provider_type": payload.provider_type,
-                "base_url": payload.base_url,
+                "base_url": (
+                    payload.base_url
+                    or (
+                        self.settings.openrouter_base_url
+                        if payload.provider_type == "openrouter"
+                        else None
+                    )
+                ),
                 "encrypted_api_key": encrypted_key,
                 "selected_model": normalize_model_name(payload.selected_model),
                 "available_models_json": [],
                 "default_temperature": payload.default_temperature,
                 "max_output_tokens": payload.max_output_tokens,
                 "request_timeout_seconds": (
-                    self.settings.localai_timeout_seconds
+                    self.settings.openrouter_timeout_seconds
+                    if payload.provider_type == "openrouter"
+                    and "request_timeout_seconds" not in payload.model_fields_set
+                    else self.settings.localai_timeout_seconds
                     if payload.provider_type == "localai"
                     and "request_timeout_seconds" not in payload.model_fields_set
                     else payload.request_timeout_seconds
@@ -375,10 +391,11 @@ class AiManagementService:
             )
 
         probe_session = None
-        if verify_generation and provider.provider_type in {"gemini", "localai"}:
+        is_openai_compat = provider.provider_type in {"openrouter", "localai"}
+        if verify_generation and provider.provider_type in {"gemini", "openrouter", "localai"}:
             probe_prompt = (
                 'Return {"status":"ok"}'
-                if provider.provider_type == "localai"
+                if is_openai_compat
                 else GENERATION_PROBE_PROMPT
             )
             probe_session = start_ai_prompt_log(
@@ -389,7 +406,7 @@ class AiManagementService:
                 ai_provider_id=provider.id,
                 context_mode="metadata_only",
                 system_instruction=(
-                    "Return only valid JSON." if provider.provider_type == "localai" else None
+                    "Return only valid JSON." if is_openai_compat else None
                 ),
                 user_prompt=probe_prompt,
                 estimated_input_tokens=estimate_tokens_from_text(probe_prompt),
@@ -405,9 +422,14 @@ class AiManagementService:
                 f"(timeout {provider.request_timeout_seconds}s).",
             )
 
-        if provider.provider_type == "localai":
+        if is_openai_compat:
+            default_url = (
+                self.settings.openrouter_base_url
+                if provider.provider_type == "openrouter"
+                else self.settings.localai_base_url
+            )
             res = LocalAiProvider().test_connection(
-                base_url=provider.base_url or self.settings.localai_base_url,
+                base_url=provider.base_url or default_url,
                 api_key=api_key,
                 selected_model=provider.selected_model,
                 timeout_seconds=provider.request_timeout_seconds,
@@ -472,7 +494,13 @@ class AiManagementService:
                     error_message=safe_err,
                 )
 
-        svc_label = "LocalAI" if provider.provider_type == "localai" else "Gemini"
+        svc_label = (
+            "OpenRouter"
+            if provider.provider_type == "openrouter"
+            else "LocalAI"
+            if provider.provider_type == "localai"
+            else "Gemini"
+        )
         self.activity_repo.create(
             user_id=user_id,
             actor_type="admin",
@@ -515,9 +543,14 @@ class AiManagementService:
 
         if refresh:
             api_key = self._decrypt_provider_key(provider)
-            if provider.provider_type == "localai":
+            if provider.provider_type in {"openrouter", "localai"}:
+                default_url = (
+                    self.settings.openrouter_base_url
+                    if provider.provider_type == "openrouter"
+                    else self.settings.localai_base_url
+                )
                 descriptors = LocalAiProvider().list_models(
-                    base_url=provider.base_url or self.settings.localai_base_url,
+                    base_url=provider.base_url or default_url,
                     api_key=api_key,
                     timeout_seconds=provider.request_timeout_seconds,
                 )

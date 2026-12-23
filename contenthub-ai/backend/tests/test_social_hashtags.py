@@ -167,8 +167,9 @@ def test_weekly_random_draft_uses_its_own_topic_and_tags():
         '"hashtags":["#EditorNameWorkExampleTest","#OtherAtPageDotTest","#Playoffs"]}]}',
         {7},
     )
-    writer.draft(slot, ({"title": "City League schedule"}, 33, None), *captions[7], "mock")
-    post = writer.repo.save.call_args.args[1]
+    post, _, _ = writer.draft(
+        slot, ({"title": "City League schedule"}, 33, None), *captions[7], "mock"
+    )
     assert post.hashtags_json == ["#CityLeague", "#Playoffs"]
     assert post.assembled_content == "Watch tonight!\n\n#CityLeague #Playoffs"
     assert post.status == "pending_review"

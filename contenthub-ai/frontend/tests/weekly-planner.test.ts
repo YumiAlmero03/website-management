@@ -32,7 +32,7 @@ it('restores generation counts and keeps site, account and approval distinct', (
     social_post_id: [2, 7].includes(id) ? id : null, job_id: 1, error: null,
   }))
   expect(weeklyGenerationCounts(slots)).toEqual({
-    planned: 8, generated: 2, queued: 1, failed: 1, deferred: 1, remaining: 5,
+    planned: 8, awaitingApproval: 0, generated: 2, queued: 1, failed: 1, deferred: 1, remaining: 5,
   })
   const card = slotCard(slots[0]!, websites as Website[], [])
   expect(card).toMatchObject({ accountName: 'Page 2', targetWebsiteName: 'Web 2', approvable: false })
@@ -40,6 +40,27 @@ it('restores generation counts and keeps site, account and approval distinct', (
   const done = slotCard({ ...slots[7]!, approval_status: 'approved', publishing_status: 'published' },
     websites as Website[], [])
   expect(done.statusBucket).toBe('published')
+})
+
+it('keeps a reviewable social source distinct from its approved generation job', () => {
+  const slot = {
+    id: 17, weekly_plan_id: 2, social_post_id: null, medium_id: 12, website_id: 2,
+    account_name: 'Sports Desk', scheduled_at: '2027-01-04T01:00:00Z', job_id: 33,
+    content_type: 'backlink_post' as const, status: 'awaiting_approval', error: null,
+    proposal_title: 'Playoffs', target_url: 'https://web2.example.com/playoffs',
+  }
+  const review = slotCard(slot, websites as Website[], [])
+  expect(review).toMatchObject({
+    approvable: true, title: 'Playoffs', targetUrl: slot.target_url, statusLabel: 'Awaiting approval',
+  })
+  expect(summarizeCardCounts([review]).pending_review).toBe(1)
+  expect(weeklyGenerationCounts([slot]).awaitingApproval).toBe(1)
+  expect(isCardClearable(review)).toBe(true)
+  const generating = slotCard({ ...slot, status: 'queued', approved_for_generation: true }, websites as Website[], [])
+  expect(generating.approvable).toBe(false)
+  expect(isCardClearable(generating)).toBe(false)
+  expect(isCardClearable({ ...review, slot: undefined, approvedForGeneration: true })).toBe(false)
+  expect(slotCard({ ...slot, status: 'expired' }, websites as Website[], []).approvable).toBe(false)
 })
 
 const mediums: Medium[] = [

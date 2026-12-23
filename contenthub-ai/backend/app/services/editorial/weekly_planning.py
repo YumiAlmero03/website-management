@@ -12,6 +12,7 @@ from app.core.social_identity import account_key, normalize_social_platform_key,
 from app.models.base import ensure_utc, utc_now_naive
 from app.models.medium import MediumReservation as Slot
 from app.repositories.weekly_repo import WeeklyRepository
+from app.schemas.editorial import WeeklySocialApproval
 from app.services.automation import ACTIVE, AutomationService
 from app.services.medium_scheduling import cadence_slots, cadence_window
 from app.services.mediums import _bounds
@@ -82,6 +83,7 @@ def provider_time(
 def enqueue(queue, rule, slots: list[Slot], actor: str):
     first = slots[0]
     ids = [row.id for row in slots]
+    stage = "generate" if first.generation_approved_at else "prepare"
     params = dict(
         weekly_plan_id=first.weekly_plan_id,
         medium_id=first.medium_id,
@@ -89,7 +91,8 @@ def enqueue(queue, rule, slots: list[Slot], actor: str):
         social_account_id=first.social_profile_id,
         content_type=first.post_type,
         planned_post_ids=ids,
-        batch_key=f"social:{first.weekly_plan_id}:{ids}",
+        stage=stage,
+        batch_key=f"social:{stage}:{first.weekly_plan_id}:{ids}",
     )
     job = queue.weekly_batch(rule, first.website_id, params, actor)
     for row in slots:
@@ -263,6 +266,48 @@ class WeeklyPlanning:
             skipped_reasons=list(dict.fromkeys(skipped))[:50],
         )
 
+    def approve(self, selections: list[WeeklySocialApproval], user_id: int) -> dict[str, Any]:
+        """Approve only the exact proposals shown to the administrator."""
+        rule = self.queue._manual_rule("weekly_plan", False)
+        expected = {choice.slot_id: choice.job_id for choice in selections}
+        rows = self.repo.slots(list(expected), lock=True)
+        now = utc_now_naive()
+        if (
+            not rows
+            or len(rows) != len(selections)
+            or any(
+                row.status != "planned"
+                or row.social_post_id
+                or row.generation_state != "awaiting_approval"
+                or row.generation_job_id != expected[row.id]
+                or not row.social_proposal
+                or row.generation_approved_at
+                for row in rows
+            )
+        ):
+            raise ConflictError("The social plan has changed. Refresh and review it again.")
+        if any(row.scheduled_at <= now for row in rows):
+            raise ConflictError("A planned posting time has passed. Choose a future post.")
+
+        groups = defaultdict(list)
+        for row in rows:
+            row.generation_approved_at = now
+            key = (
+                row.weekly_plan_id,
+                row.website_id,
+                row.medium_id,
+                row.social_profile_id,
+                row.post_type,
+            )
+            groups[key].append(row)
+        jobs = []
+        size = self.editorial.settings.weekly_social_batch_size
+        for batch in groups.values():
+            for i in range(0, len(batch), size):
+                jobs.append(enqueue(self.queue, rule, batch[i : i + size], f"admin:{user_id}").id)
+        self.db.commit()
+        return {"approved": len(rows), "job_ids": jobs}
+
     def retry(self, slot_id: int, user_id: int):
         rule = self.queue._manual_rule("weekly_plan", False)
         rows = self.repo.slots([slot_id], lock=True)
@@ -270,7 +315,12 @@ class WeeklyPlanning:
             raise NotFoundError("Weekly slot not found.")
         row = rows[0]
         job = self.queue.repo.job(row.generation_job_id)
-        if row.social_post_id or row.status != "planned" or (job and job.status in ACTIVE):
+        if (
+            row.social_post_id
+            or row.status != "planned"
+            or row.generation_state == "awaiting_approval"
+            or (job and job.status in ACTIVE)
+        ):
             raise ConflictError("Only an unfinished, inactive generation can be retried.")
         if row.scheduled_at <= utc_now_naive():
             raise ConflictError("Choose a future posting date before retrying.")
@@ -291,6 +341,9 @@ class WeeklyPlanning:
                     if post.status in {"pending_review", "needs_review"}
                     else "completed"
                 )
+            elif status == "awaiting_approval" and slot.social_proposal:
+                if slot.scheduled_at <= utc_now_naive():
+                    status = "expired"
             elif job and job.status in ACTIVE:
                 status = {"running": "generating", "pending": "deferred"}.get(
                     job.status, job.status
@@ -299,6 +352,7 @@ class WeeklyPlanning:
                 status = "cancelled"
             elif status != "awaiting_source_update":
                 status = "failed"
+            proposal = slot.social_proposal or {}
             items.append(
                 dict(
                     id=slot.id,
@@ -310,6 +364,11 @@ class WeeklyPlanning:
                     account_url=profile.profile_url,
                     external_account_id=profile.external_account_id,
                     content_type=slot.post_type,
+                    proposal_title=proposal.get("title"),
+                    proposal_summary=proposal.get("summary"),
+                    proposal_keyword=proposal.get("keyword"),
+                    target_url=proposal.get("url"),
+                    approved_for_generation=slot.generation_approved_at is not None,
                     scheduled_at=ensure_utc(
                         (post.scheduled_for if post else None) or slot.scheduled_at
                     ),
@@ -318,7 +377,8 @@ class WeeklyPlanning:
                     approval_status=post.status if post else None,
                     publishing_status=post.publishing_status if post else None,
                     job_id=slot.generation_job_id,
-                    error=slot.generation_error or (job.error if job and not post else None),
+                    error=slot.generation_error
+                    or (job.error if job and not post and status != "awaiting_approval" else None),
                 )
             )
         editorial = self.repo.editorial_jobs(start, end, website_id or 0)

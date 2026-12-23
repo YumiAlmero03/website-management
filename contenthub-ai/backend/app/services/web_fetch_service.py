@@ -663,44 +663,75 @@ def resolve_localai_runtime_config(
     *,
     ai_repo: AiRepositoryProtocol | None = None,
 ) -> dict[str, Any]:
-    """Resolve active LocalAI target (DB overrides .env; never falls back to Gemini)."""
+    """Resolve active OpenRouter (or legacy LocalAI) target (DB overrides .env; never Gemini)."""
     repo = ai_repo or (SQLAlchemyAiRepository(db) if db is not None else None)
     if repo is not None:
-        for provider in repo.list_providers():
-            if (
-                provider.provider_type == "localai"
-                and provider.is_active
-                and provider.generation_enabled
-                and provider.selected_model
-            ):
-                api_key = ""
-                if provider.encrypted_api_key:
-                    try:
-                        api_key = decrypt_secret(
-                            provider.encrypted_api_key, settings.app_encryption_key
-                        )
-                    except (SecretDecryptionError, ConfigurationError) as exc:
-                        raise WebFetchError(
-                            "Stored LocalAI API key could not be decrypted with the active "
-                            "APP_ENCRYPTION_KEY. Re-save the LocalAI provider credentials in "
-                            "AI Management.",
-                            code="LOCALAI_INVALID_API_KEY",
-                            status_code=500,
-                        ) from exc
-                return {
-                    "source": "database",
-                    "provider_id": getattr(provider, "id", None),
-                    "base_url": (provider.base_url or settings.localai_base_url).strip(),
-                    "model_name": provider.selected_model.strip(),
-                    "api_key": api_key,
-                    "timeout_seconds": provider.request_timeout_seconds,
-                    "max_output_tokens": min(max(256, int(provider.max_output_tokens)), 4096),
-                }
+        providers = [
+            p
+            for p in repo.list_providers()
+            if p.provider_type in {"openrouter", "localai"}
+            and p.is_active
+            and p.generation_enabled
+            and p.selected_model
+        ]
+        # Prefer OpenRouter over legacy LocalAI when both are active.
+        providers.sort(
+            key=lambda p: (0 if p.provider_type == "openrouter" else 1, getattr(p, "id", 0) or 0)
+        )
+        if providers:
+            provider = providers[0]
+            api_key = ""
+            if provider.encrypted_api_key:
+                try:
+                    api_key = decrypt_secret(
+                        provider.encrypted_api_key, settings.app_encryption_key
+                    )
+                except (SecretDecryptionError, ConfigurationError) as exc:
+                    raise WebFetchError(
+                        "Stored OpenRouter/LocalAI API key could not be decrypted with the active "
+                        "APP_ENCRYPTION_KEY. Re-save the provider credentials in AI Management.",
+                        code="LOCALAI_INVALID_API_KEY",
+                        status_code=500,
+                    ) from exc
+            elif provider.provider_type == "openrouter" and settings.openrouter_api_key.strip():
+                api_key = settings.openrouter_api_key.strip()
+            default_url = (
+                settings.openrouter_base_url
+                if provider.provider_type == "openrouter"
+                else settings.localai_base_url
+            )
+            return {
+                "source": "database",
+                "provider_id": getattr(provider, "id", None),
+                "provider_type": provider.provider_type,
+                "base_url": (provider.base_url or default_url).strip(),
+                "model_name": provider.selected_model.strip(),
+                "api_key": api_key,
+                "timeout_seconds": provider.request_timeout_seconds,
+                "max_output_tokens": min(max(256, int(provider.max_output_tokens)), 4096),
+            }
+
+    if (
+        settings.openrouter_enabled
+        and settings.openrouter_api_key.strip()
+        and settings.openrouter_model.strip()
+    ):
+        return {
+            "source": "environment",
+            "provider_id": None,
+            "provider_type": "openrouter",
+            "base_url": settings.openrouter_base_url.strip(),
+            "model_name": settings.openrouter_model.strip(),
+            "api_key": settings.openrouter_api_key.strip(),
+            "timeout_seconds": settings.openrouter_timeout_seconds,
+            "max_output_tokens": min(max(256, int(settings.localai_max_output_tokens)), 4096),
+        }
 
     if settings.localai_enabled and settings.localai_model.strip():
         return {
             "source": "environment",
             "provider_id": None,
+            "provider_type": "localai",
             "base_url": settings.localai_base_url.strip(),
             "model_name": settings.localai_model.strip(),
             "api_key": settings.localai_api_key.strip(),
@@ -709,9 +740,8 @@ def resolve_localai_runtime_config(
         }
 
     raise WebFetchError(
-        "LocalAI is not enabled or no LocalAI model is configured. "
-        "Configure an active LocalAI provider in AI Management or set LOCALAI_ENABLED=true "
-        "and LOCALAI_MODEL in .env.",
+        "OpenRouter is not configured. Add an active OpenRouter provider in AI Management "
+        "or set OPENROUTER_API_KEY and OPENROUTER_MODEL in .env.",
         code="LOCALAI_NOT_CONFIGURED",
         status_code=503,
     )

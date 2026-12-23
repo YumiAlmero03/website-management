@@ -23,7 +23,7 @@ class AiProviderModelInfo(BaseModel):
 
 class AiProviderCreateRequest(BaseModel):
     name: str = Field(min_length=2, max_length=120)
-    provider_type: str = Field(default="gemini", pattern="^(gemini|localai)$")
+    provider_type: str = Field(default="gemini", pattern="^(gemini|openrouter|localai)$")
     base_url: str | None = Field(default=None, max_length=500)
     api_key: str | None = Field(default=None, min_length=8, max_length=512)
     selected_model: str = Field(default="gemini-3.5-flash-lite", min_length=3, max_length=120)
@@ -44,7 +44,7 @@ class AiProviderCreateRequest(BaseModel):
 
 class AiProviderUpdateRequest(BaseModel):
     name: str | None = Field(default=None, min_length=2, max_length=120)
-    provider_type: str | None = Field(default=None, pattern="^(gemini|localai)$")
+    provider_type: str | None = Field(default=None, pattern="^(gemini|openrouter|localai)$")
     base_url: str | None = Field(default=None, max_length=500)
     api_key: str | None = Field(default=None, max_length=512)
     clear_api_key: bool = False

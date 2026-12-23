@@ -134,6 +134,8 @@ class MediumReservation(TimestampMixin, Base):
     generation_job_id: Mapped[int | None] = mapped_column(BigInteger)
     generation_state: Mapped[str | None] = mapped_column(String(32))
     generation_error: Mapped[str | None] = mapped_column(String(512))
+    social_proposal: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
+    generation_approved_at: Mapped[datetime | None] = mapped_column(DateTime)
     social_post_id: Mapped[int | None] = mapped_column(BigInteger)
     source_item_id: Mapped[int | None] = mapped_column(BigInteger)
     caption_hash: Mapped[str | None] = mapped_column(String(64))

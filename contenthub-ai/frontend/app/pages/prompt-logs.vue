@@ -128,7 +128,7 @@ function eventDotClass(level: string) {
 }
 
 function displayProvider(log: AiGenerationLogItem) {
-  const type = log.provider_type === 'localai' ? 'LocalAI' : log.provider_type === 'gemini' ? 'Gemini' : log.provider_type
+  const type = log.provider_type === 'openrouter' ? 'OpenRouter' : log.provider_type === 'localai' ? 'LocalAI' : log.provider_type === 'gemini' ? 'Gemini' : log.provider_type
   const name = log.provider_name || (log.ai_provider_id !== null ? `Provider #${log.ai_provider_id}` : 'Removed Provider')
   return type && type.toLowerCase() !== name.toLowerCase() ? `${name} · ${type}` : name
 }

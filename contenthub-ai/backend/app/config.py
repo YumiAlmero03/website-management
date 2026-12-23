@@ -113,6 +113,16 @@ class Settings(BaseSettings):
     ai_cache_ttl_days: int = Field(default=30, ge=1, le=365)
     ai_job_stale_timeout_minutes: int = Field(default=15, ge=5, le=180)
     ai_job_max_attempts: int = Field(default=3, ge=1, le=10)
+    openrouter_enabled: bool = True
+    openrouter_base_url: str = "https://openrouter.ai/api/v1"
+    openrouter_api_key: str = ""
+    openrouter_model: str = "openai/gpt-4o-mini"
+    openrouter_timeout_seconds: int = Field(
+        default=60,
+        ge=5,
+        le=300,
+        validation_alias=AliasChoices("OPENROUTER_TIMEOUT_SECONDS", "OPENROUTER_TIMEOUT"),
+    )
     localai_enabled: bool = False
     localai_base_url: str = "http://localai:8080/v1"
     localai_api_key: str = ""

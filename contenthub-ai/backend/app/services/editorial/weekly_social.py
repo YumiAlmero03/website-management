@@ -20,6 +20,7 @@ from app.models.social_post import SocialPost
 from app.repositories.automation_repo import AutomationRepository
 from app.repositories.content_repo import SQLAlchemyContentRepository
 from app.repositories.editorial_repo import SQLAlchemyEditorialRepository
+from app.repositories.media_repo import SQLAlchemyMediaRepository
 from app.repositories.weekly_repo import WeeklyRepository
 from app.services import social_trends
 from app.services.ai.banned_word_policy import banned_words_for_repository, check_social_caption
@@ -36,6 +37,8 @@ from app.services.ai.response_validator import (
 )
 from app.services.ai.token_tracker import estimate_tokens_from_text
 from app.services.automation_handlers import HandlerError
+from app.services.content.media import MediaAssetProcessor
+from app.services.content.metadata import extract_html_metadata
 from app.services.content_source import ContentSourceService
 from app.services.editorial.editorial_service import EditorialService
 from app.services.editorial.weekly_planning import eligible
@@ -45,6 +48,7 @@ from app.services.monitoring.resource_slots import resource_slot
 from app.services.publishers.validator import assemble_publish_caption
 from app.services.scanner.security import SafeHttpFetcher
 from app.services.social_hashtags import email_aliases, strip_private_tags, without_emails
+from app.services.social_image_generation_service import SocialImageGenerationService
 
 CAPTIONS = {
     "type": "object",
@@ -139,12 +143,30 @@ def logged_call(db, settings, site_id, task, model, provider_id, key, system, pr
     return result
 
 
+def social_proposal(evidence: tuple[dict, int | None, dict | None]) -> dict[str, Any]:
+    """Keep the source shown for review separate from private writing instructions."""
+    details, item_id, ref = evidence
+    return {
+        "title": details["title"],
+        "summary": details.get("summary") or details.get("text") or "",
+        "keyword": details.get("keyword"),
+        "url": details.get("url"),
+        "content_id": details.get("id"),
+        "source_item_id": item_id,
+        "match_reference": ref,
+    }
+
+
 class SocialWriter:
+    generating = False
+
     def __init__(self, registry, ed, job):
         self.registry = registry
         self.ed = ed
         self.job = job
         self.params = job.parameters
+        # Older queued jobs without a stage must also stop for review.
+        self.generating = self.params.get("stage") == "generate"
         self.settings = registry.settings
         self.db = registry.db
         self.repo = WeeklyRepository(self.db)
@@ -159,7 +181,9 @@ class SocialWriter:
         self.local = next(iter(ed._localai_providers()), None)
         self.context = self.settings.localai_context_size
         self.output = 1500
-        if self.gemini:
+        if self.local:
+            self.output = min(int(self.local.get("max_output_tokens") or 1500), 3000)
+        elif self.gemini:
             g = self.gemini
             self.output = min(g.max_output_tokens, 3000)
             for model in g.available_models_json or []:
@@ -192,7 +216,7 @@ class SocialWriter:
 
     def local_call(self, system, prompt, schema, task):
         if not self.local:
-            raise HandlerError("Enable LocalAI in AI Management to prepare this batch.")
+            raise HandlerError("Enable OpenRouter in AI Management to prepare this batch.")
         cfg = dict(self.local)
         pid = cfg.pop("provider_id")
         cfg["max_output_tokens"] = min(cfg["max_output_tokens"], 1500)
@@ -222,9 +246,16 @@ class SocialWriter:
 
     def backlinks(self, slots):
         used = self.ed._used_backlink_targets_by_platform(self.site.id)
+        ids = {s.id for s in slots}
+        for slot_id, platform, proposal in self.repo.proposed_backlinks(self.site.id):
+            if slot_id not in ids:
+                self.ed._mark_target_used(used, platform, proposal["content_id"], proposal["url"])
+        approved = {s.social_proposal["content_id"]: s.id for s in slots} if self.generating else {}
         candidates = {}
         host = self.site.domain.lower().removeprefix("www.")
         for content, mapping, _ in self.ed._approved_backlink_entries(self.site.id):
+            if self.generating and content.id not in approved:
+                continue
             url = content.url
             parsed = urlsplit(url)
             if (
@@ -254,6 +285,8 @@ class SocialWriter:
                 break
         if not candidates:
             return {}
+        if self.generating:
+            return {approved[i]: (details, None, None) for i, details in candidates.items()}
         prompt = json.dumps(
             {
                 "brand": self.site.name,
@@ -290,7 +323,7 @@ class SocialWriter:
         due = {
             s.id for s in sources if s.source_url and ContentSourceService._due(s, utc_now_naive())
         }
-        if due:
+        if due and not self.generating:
             # The source service claims the shared refresh lease and stores validated records.
             ContentSourceService(self.db, self.settings).refresh_for_website(
                 self.site.id, source_ids=due, use_localai=True
@@ -313,7 +346,9 @@ class SocialWriter:
                     social_profile_id=self.profile.id,
                 )
             for item in cache[day]:
-                if item.id in used or not item.extracted_text.strip():
+                if self.generating and item.id != slot.source_item_id:
+                    continue
+                if (not self.generating and item.id in used) or not item.extracted_text.strip():
                     continue
                 src = by_id[item.source_id]
                 evidence = {
@@ -361,9 +396,13 @@ class SocialWriter:
             ],
         }
         prompt = without_emails(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+        if self.local:
+            return self.local_call(WRITE, prompt, CAPTIONS, "weekly_social_batch")
         g = self.gemini
         if not g:
-            return self.local_call(WRITE, prompt, CAPTIONS, "weekly_social_batch")
+            raise HandlerError(
+                "Enable OpenRouter or Gemini in AI Management to generate social posts."
+            )
         QuotaManager(
             ai_repo=self.registry.ai_repo, timezone_name=self.settings.app_timezone
         ).ensure_available(g, planned_input_tokens=estimate_tokens_from_text(WRITE + prompt))
@@ -460,31 +499,68 @@ class SocialWriter:
             self.bans, post.title, post.assembled_content
         ):
             raise ValueError("Caption failed validation")
-        if slot.post_type == "random_post":
-            image_service = getattr(self.ed, "image_generation_service", None) or getattr(
-                getattr(self.ed, "ai_generation_service", None),
-                "image_generation_service",
-                None,
-            )
-            if image_service is not None:
-                try:
-                    img_prompt = "\n".join(
-                        part for part in (post.title or "", post.caption or "") if part.strip()
-                    )[:1500]
-                    if img_prompt:
-                        asset = image_service.generate_for_website(
-                            website_id=self.site.id,
-                            prompt=img_prompt,
+        return post, digest, item_id
+
+    def backlink_image(self, post: SocialPost) -> int | None:
+        content = self.ed.content_repo.get_by_id(post.website_content_id)
+        if not content or content.website_id != post.website_id or content.url != post.source_url:
+            return None
+        media = SQLAlchemyMediaRepository(self.db)
+        if content.featured_media_id:
+            cached = media.get_by_id(content.featured_media_id)
+            if cached and cached.website_id == post.website_id:
+                return cached.id
+        page = self.ed.fetcher.fetch(
+            content.url, accept="text/html,application/xhtml+xml", timeout_seconds=15, max_retries=0
+        )
+        if page.status_code != 200:
+            return None
+        meta = extract_html_metadata(
+            page.text, page_url=page.final_url or content.url, domain=self.site.domain
+        )
+        if not meta.featured_image_url:
+            return None
+        asset = MediaAssetProcessor(
+            settings=self.settings,
+            fetcher=self.ed.fetcher,
+            media_repo=media,
+        ).process_featured_image(
+            website_id=post.website_id,
+            source_url=meta.featured_image_url,
+            alt_text=meta.featured_image_alt or content.title,
+        )
+        if asset and asset.website_id == post.website_id:
+            self.ed.content_repo.update(content.id, {"featured_media_id": asset.id})
+            return asset.id
+        return None
+
+    def attach_image(self, post: SocialPost, *, backlink: bool) -> None:
+        """Prepare media outside the slot lock. Media services commit independently."""
+        try:
+            if backlink:
+                post.featured_media_id = self.backlink_image(post)
+            elif self.ed.image_generation_service:
+                with resource_slot(self.settings.resolved_storage_root, "ai", 1) as acquired:
+                    if acquired:
+                        asset = self.ed.image_generation_service.generate_for_website(
+                            website_id=post.website_id,
+                            prompt=f"{post.title or ''}\n{post.caption}".strip()[:1500],
                             alt_text=(post.title or "Social post image")[:255],
                         )
                         post.featured_media_id = asset.id
-                except Exception as exc:
-                    logging.getLogger(__name__).warning(
-                        "Random social post image generation skipped for slot #%s: %s",
-                        slot.id,
-                        exc,
-                    )
-        self.repo.save(slot, post, digest, item_id)
+        except Exception as exc:
+            self.db.rollback()
+            logging.getLogger(__name__).warning(
+                "Weekly social image unavailable for site #%s (%s).",
+                post.website_id,
+                type(exc).__name__,
+            )
+        if not post.featured_media_id:
+            post.validation_warnings_json.append(
+                "No featured image was available. Refresh the URL image in Social Media."
+                if backlink
+                else "Image generation failed. Retry the image in Social Media."
+            )
 
     def lock_live(self, ids):
         current = self.queue.job(self.job.id, lock=True)
@@ -512,6 +588,9 @@ class SocialWriter:
             if row.generation_job_id == current.id
             and not row.social_post_id
             and row.status == "planned"
+            and row.generation_state != "awaiting_approval"
+            and self.generating == bool(row.generation_approved_at)
+            and (not self.generating or row.social_proposal)
         ]
 
     def run(self):
@@ -524,17 +603,41 @@ class SocialWriter:
         evidence = self.backlinks(pending) if backlink else self.random_items(pending)
         current, remaining = self.lock_live(ids)
         ready = []
+        proposed = 0
         for row in remaining:
-            if row.id not in evidence:
+            source = evidence.get(row.id)
+            proposal = social_proposal(source) if source else None
+            if not proposal or (self.generating and row.social_proposal != proposal):
+                row.social_proposal = None
+                row.source_item_id = None
+                row.generation_approved_at = None
                 row.generation_state = "awaiting_source_update"
                 row.generation_error = (
-                    "No unused relevant approved page."
-                    if backlink
-                    else "No reliable assigned source for this date."
+                    "The reviewed source changed or is unavailable. Retry to review a new source."
+                    if self.generating
+                    else (
+                        "No unused relevant approved page."
+                        if backlink
+                        else "No reliable assigned source for this date."
+                    )
                 )
+            elif not self.generating:
+                row.social_proposal = proposal
+                row.source_item_id = proposal["source_item_id"]
+                row.generation_state = "awaiting_approval"
+                row.generation_error = None
+                proposed += 1
             else:
                 ready.append(row)
         self.db.commit()
+        if not self.generating:
+            return {
+                "summary": f"Prepared {proposed} social topics for approval.",
+                "processed": len(remaining),
+                "succeeded": proposed,
+                "skipped": len(remaining) - proposed,
+                "api_calls": self.calls,
+            }
         generated = 0
         invalid = 0
         g = self.gemini
@@ -571,11 +674,21 @@ class SocialWriter:
                     continue
                 slot = live[0]
                 try:
+                    if slot.id not in captions:
+                        raise ValueError("Missing caption")
+                    caption, tags = captions[slot.id]
+                    post, digest, item_id = self.draft(
+                        slot, evidence[slot.id], caption, tags, result.model_name
+                    )
+                    self.db.commit()
+                    self.attach_image(post, backlink=backlink)
+                    current, live = self.lock_live([planned.id])
+                    if not live:
+                        self.db.commit()
+                        continue
+                    slot = live[0]
                     with self.db.begin_nested():
-                        if slot.id not in captions:
-                            raise ValueError("Missing caption")
-                        caption, tags = captions[slot.id]
-                        self.draft(slot, evidence[slot.id], caption, tags, result.model_name)
+                        self.repo.save(slot, post, digest, item_id)
                     generated += 1
                 except (ValueError, AiResponseValidationError, IntegrityError):
                     invalid += 1
@@ -610,6 +723,12 @@ def run_weekly_batch(registry, job) -> dict[str, Any]:
             fetcher=fetcher,
             medium_service=MediumService(registry.db),
             ai_repo=registry.ai_repo,
+            image_generation_service=SocialImageGenerationService(
+                settings=registry.settings,
+                ai_repo=registry.ai_repo,
+                media_repo=SQLAlchemyMediaRepository(registry.db),
+                provider_client=GeminiSdkProvider(),
+            ),
         )
         if params["content_type"] == "editorial":
             result = ed.generate_weekly_editorial(

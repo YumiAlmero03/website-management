@@ -24,7 +24,7 @@ from app.models.website_content import WebsiteContent
 from app.repositories.editorial_repo import SQLAlchemyEditorialRepository
 from app.repositories.publishing_repo import SQLAlchemyPublishingRepository
 from app.repositories.website_repo import SQLAlchemyWebsiteRepository
-from app.services.ai.gemini import GeminiSdkProvider
+from app.schemas.editorial import WeeklySocialApproval
 from app.services.ai.localai import LocalAiProvider
 from app.services.ai.provider import ProviderGenerationResult
 from app.services.automation import _capacity_problem, _recover
@@ -390,13 +390,13 @@ def test_per_connection_queue_and_recovery(monkeypatch, tmp_path):
                 lambda self, site: [(wrong, keyword, True), (page, keyword, True)],
             )
 
-            def relevance(self, **kwargs):
-                pages = json.loads(kwargs["user_prompt"])["pages"]
-                assert [p["id"] for p in pages] == [page.id]
-                return ProviderGenerationResult(json.dumps({"relevant_ids": [page.id]}), "local", 1)
-
-            def captions(self, **kwargs):
+            def local_handler(self, **kwargs):
                 payload = json.loads(kwargs["user_prompt"])
+                if "pages" in payload:
+                    assert [p["id"] for p in payload["pages"]] == [page.id]
+                    return ProviderGenerationResult(
+                        json.dumps({"relevant_ids": [page.id]}), "local", 1
+                    )
                 assert payload["website"] == sites[0].name
                 assert payload["posts"][0]["evidence"]["url"] == target_url
                 post_id = payload["posts"][0]["planned_post_id"]
@@ -411,14 +411,27 @@ def test_per_connection_queue_and_recovery(monkeypatch, tmp_path):
                             ]
                         }
                     ),
-                    "fake",
+                    "local",
                     1,
                 )
 
-            mocks.setattr(LocalAiProvider, "evaluate_blog_context", relevance)
-            mocks.setattr(GeminiSdkProvider, "generate_structured", captions)
+            mocks.setattr(LocalAiProvider, "evaluate_blog_context", local_handler)
+            mocks.setattr(SocialWriter, "backlink_image", lambda self, post: None)
             assert registry.execute_job(backlink)["succeeded"] == 1
             slot = db.get(MediumReservation, backlink.parameters["planned_post_ids"][0])
+            assert slot.social_post_id is None and slot.generation_state == "awaiting_approval"
+            assert slot.social_proposal["url"] == target_url
+            backlink.status = "completed"
+            generation = WeeklyPlanning(service).approve(
+                [WeeklySocialApproval(slot_id=slot.id, job_id=backlink.id)], 1
+            )
+            writing = db.get(AutomationJob, generation["job_ids"][0])
+            writing.status = "running"
+            writing.claim_token = "writing"
+            writing.lease_expires_at = utc_now_naive() + timedelta(minutes=5)
+            db.commit()
+            assert registry.execute_job(writing)["succeeded"] == 1
+            writing.status = "completed"
             linked = db.get(SocialPost, slot.social_post_id)
             assert SQLAlchemyPublishingRepository(db).weekly_draft(linked.id)
             assert linked.website_content_id == page.id and target_url in linked.assembled_content
@@ -453,6 +466,22 @@ def test_per_connection_queue_and_recovery(monkeypatch, tmp_path):
             lambda self, rows: {r.id: ({"title": label}, None, None) for r in rows},
         )
         monkeypatch.setattr(service, "_localai_providers", lambda: [{"provider_id": None}])
+        preparation = job
+        SocialWriter(registry, service, preparation).run()
+        assert not calls
+        preparation.status = "completed"
+        generation = WeeklyPlanning(service).approve(
+            [
+                WeeklySocialApproval(slot_id=slot_id, job_id=preparation.id)
+                for slot_id in preparation.parameters["planned_post_ids"]
+            ],
+            1,
+        )
+        job = db.get(AutomationJob, generation["job_ids"][0])
+        job.status = "running"
+        job.claim_token = "approved-random"
+        job.lease_expires_at = utc_now_naive() + timedelta(minutes=5)
+        db.commit()
         with pytest.raises(HandlerError, match="invalid"):
             SocialWriter(registry, service, job).run()
         slot = db.get(MediumReservation, calls[0][1])
@@ -467,7 +496,8 @@ def test_per_connection_queue_and_recovery(monkeypatch, tmp_path):
         assert saved.caption == "Administrator edited this"
         job.status = "completed"
         other = next(
-            j for j in jobs if j.id != job.id and j.parameters["content_type"] == "random_post"
+            j for j in jobs
+            if j.id != preparation.id and j.parameters["content_type"] == "random_post"
         )
         other.status = "running"
         other.claim_token = "new"
@@ -555,3 +585,43 @@ def test_per_connection_queue_and_recovery(monkeypatch, tmp_path):
         monkeypatch.setattr(EditorialService, "generate_weekly_editorial", check_editorial)
         assert registry.execute_job(editorial_job)["succeeded"] == 1
         tx.rollback()
+
+
+def test_social_writer_prefers_openrouter_over_gemini() -> None:
+    writer = object.__new__(SocialWriter)
+    writer.site = Obj(
+        id=1,
+        name="Site",
+        brand_name="Brand",
+        brand_description="",
+        writing_guidelines="",
+        primary_language="en",
+        tone="helpful",
+    )
+    writer.medium = Obj(platform_name="Facebook", ai_instructions="", notes="")
+    writer.profile = Obj(
+        profile_name="Page",
+        include_hashtags=False,
+        platform_ai_instructions="",
+        content_restrictions="",
+        custom_language="",
+        writing_tone="",
+    )
+    writer.platform = Obj(supports_hashtags=True)
+    writer.bans = Obj(phrases=())
+    writer.params = {"content_type": "backlink_post"}
+    writer.limit = 1000
+    writer.gemini = Obj(id=1, selected_model="gemini-3.1-flash-lite")
+    writer.local = {"provider_id": 6, "model_name": "openai/gpt-4o-mini"}
+
+    called: list[str] = []
+
+    def _local_call(system, prompt, schema, task):
+        called.append(task)
+        return ProviderGenerationResult('{"posts":[]}', "openai/gpt-4o-mini", 10)
+
+    writer.local_call = _local_call  # type: ignore[method-assign]
+    slot = Obj(id=11, scheduled_at=datetime(2026, 12, 23, 8, 0))
+    res = writer.write([slot], {11: ({"title": "Guide", "url": "https://site.test/g"}, None, None)})
+    assert called == ["weekly_social_batch"]
+    assert res.model_name == "openai/gpt-4o-mini"

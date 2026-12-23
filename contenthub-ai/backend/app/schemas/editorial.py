@@ -123,6 +123,20 @@ class WeeklyPlanGenerateResponse(BaseModel):
     skipped_reasons: list[str] = Field(default_factory=list)
 
 
+class WeeklySocialApproval(BaseModel):
+    slot_id: int = Field(gt=0)
+    job_id: int = Field(gt=0)
+
+
+class WeeklySocialApprovalRequest(BaseModel):
+    slots: list[WeeklySocialApproval] = Field(min_length=1, max_length=1000)
+
+
+class WeeklySocialApprovalResponse(BaseModel):
+    approved: int
+    job_ids: list[int]
+
+
 class WeeklyPlanClearRequest(BaseModel):
     starts_at: datetime
     ends_at: datetime

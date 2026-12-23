@@ -442,16 +442,31 @@ class BlogLinkService:
             (
                 provider
                 for provider in self.ai_repo.list_providers()
-                if provider.provider_type == "localai"
+                if provider.provider_type in {"openrouter", "localai"}
                 and provider.is_active
                 and provider.generation_enabled
             ),
-            key=lambda item: (not item.is_default, item.last_test_status != "connected", item.id),
+            key=lambda item: (
+                0 if item.provider_type == "openrouter" else 1,
+                not item.is_default,
+                item.last_test_status != "connected",
+                item.id,
+            ),
         )
+        openrouter_url = getattr(
+            self.settings, "openrouter_base_url", "https://openrouter.ai/api/v1"
+        )
+        openrouter_key = (getattr(self.settings, "openrouter_api_key", "") or "").strip()
+        openrouter_model = (getattr(self.settings, "openrouter_model", "") or "").strip()
         configs = []
         seen: set[tuple[str, str]] = set()
         for provider in providers:
-            base_url = provider.base_url or self.settings.localai_base_url
+            default_url = (
+                openrouter_url
+                if provider.provider_type == "openrouter"
+                else self.settings.localai_base_url
+            )
+            base_url = provider.base_url or default_url
             key = (normalize_localai_base_url(base_url), provider.selected_model)
             if key in seen:
                 continue
@@ -461,6 +476,8 @@ class BlogLinkService:
                 api_key = decrypt_secret(
                     provider.encrypted_api_key, self.settings.app_encryption_key
                 )
+            elif provider.provider_type == "openrouter":
+                api_key = openrouter_key
             configs.append(
                 _LocalAIConfig(
                     provider.id,
@@ -469,6 +486,23 @@ class BlogLinkService:
                     provider.selected_model,
                     provider.request_timeout_seconds,
                     provider.response_caching_enabled,
+                )
+            )
+        if (
+            getattr(self.settings, "openrouter_enabled", False)
+            and openrouter_key
+            and openrouter_model
+            and (normalize_localai_base_url(openrouter_url), openrouter_model) not in seen
+        ):
+            seen.add((normalize_localai_base_url(openrouter_url), openrouter_model))
+            configs.append(
+                _LocalAIConfig(
+                    None,
+                    openrouter_url,
+                    openrouter_key,
+                    openrouter_model,
+                    getattr(self.settings, "openrouter_timeout_seconds", 60),
+                    True,
                 )
             )
         if (

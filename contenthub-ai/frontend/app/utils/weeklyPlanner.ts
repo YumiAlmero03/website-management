@@ -62,6 +62,7 @@ export interface WeeklyPlannerBounds {
 
 export interface WeeklyPlannerCard {
   slot?: WeeklySlot
+  approvedForGeneration?: boolean
   uid: string
   sourceKind: 'editorial_topic' | 'social_post' | 'manual_task'
   sourceId: number
@@ -385,7 +386,7 @@ export function mapSocialPostToPlannerCard(
     post.social_profile_name,
   )
   const scheduledAtIso = post.published_at ?? post.scheduled_for ?? post.created_at
-  const isBacklink = Boolean(post.website_content_id || post.backlink_target_url || post.target_url_with_utm)
+  const isBacklink = Boolean(post.website_content_id || post.backlink_target_url || post.target_url_with_utm || post.source_url)
   const targetUrl = post.backlink_target_url ?? post.target_url_with_utm ?? post.source_url
   const statusMeta = normalizeSocialStatus(post)
 
@@ -515,6 +516,11 @@ export interface WeeklySlot {
   scheduled_at: string
   content_type: 'backlink_post' | 'random_post'
   status: string
+  proposal_title?: string | null
+  proposal_summary?: string | null
+  proposal_keyword?: string | null
+  target_url?: string | null
+  approved_for_generation?: boolean
   approval_status?: string | null
   publishing_status?: string | null
   error: string | null
@@ -525,6 +531,7 @@ export function weeklyGenerationCounts(slots: WeeklySlot[]) {
   const generated = slots.filter(s => s.social_post_id !== null).length
   return {
     planned: slots.length,
+    awaitingApproval: slots.filter(s => s.status === 'awaiting_approval').length,
     generated,
     queued: slots.filter(s => s.status === 'queued').length,
     failed: slots.filter(s => s.status === 'failed').length,
@@ -537,6 +544,8 @@ export function slotCard(slot: WeeklySlot, websites: Website[], mediums: Medium[
   const site = websites.find(x => x.id === slot.website_id)?.name ?? `Website #${slot.website_id}`
   const medium = mediums.find(x => x.id === slot.medium_id)
   const backlink = slot.content_type === 'backlink_post'
+  const review = slot.status === 'awaiting_approval' && !slot.social_post_id
+  const preparing = !slot.approved_for_generation && ['queued', 'generating', 'running'].includes(slot.status)
   const publication = slot.social_post_id ? normalizeSocialStatus({
     status: slot.approval_status ?? 'pending_review',
     publishing_status: slot.publishing_status ?? 'unscheduled',
@@ -550,12 +559,14 @@ export function slotCard(slot: WeeklySlot, websites: Website[], mediums: Medium[
     category: 'social', categoryLabel: 'Social',
     platformName: medium?.platform_name ?? 'Social', platformKey: medium?.platform_key ?? null,
     contentType: backlink ? 'backlink' : 'random', contentTypeLabel: backlink ? 'Backlink' : 'Random',
-    targetWebsiteName: backlink ? site : null, targetUrl: null, backlinkTier: null,
-    title: slot.error || (slot.social_post_id ? 'Open post' : 'Waiting for draft'),
+    targetWebsiteName: backlink ? site : null, targetUrl: slot.target_url ?? null, backlinkTier: null,
+    title: slot.proposal_title || slot.error || (slot.social_post_id ? 'Open post' : 'Finding a source'),
     scheduledAtIso: slot.scheduled_at, dateKey: toManilaDateKey(slot.scheduled_at),
     timeLabel: formatCardTimeManila(slot.scheduled_at), rawStatus: slot.status,
-    statusBucket: publication?.bucket ?? (['failed', 'cancelled'].includes(slot.status) ? 'failed' : 'pending_review'),
-    statusLabel: publication?.label ?? slot.status.replaceAll('_', ' '), approvable: false,
+    statusBucket: publication?.bucket ?? (['failed', 'cancelled', 'expired'].includes(slot.status)
+      ? 'failed' : slot.approved_for_generation ? 'approved' : 'pending_review'),
+    statusLabel: publication?.label ?? (review ? 'Awaiting approval' : preparing ? 'Preparing topic' : slot.status.replaceAll('_', ' ')),
+    approvable: review && Boolean(slot.job_id),
   }
 }
 
@@ -566,6 +577,7 @@ export function isCardRemovable(card: Pick<WeeklyPlannerCard, 'statusBucket' | '
 export function isCardClearable(card: WeeklyPlannerCard): boolean {
   // The card may display a linked draft's review status even after topic approval.
   if (card.topic?.status === 'approved') return false
+  if (card.socialPost?.status === 'approved' || card.slot?.approved_for_generation || card.approvedForGeneration) return false
   return isCardRemovable(card) || Boolean(card.slot && !card.slot.social_post_id)
 }
 
@@ -600,7 +612,7 @@ export function summarizeCardCounts(cards: WeeklyPlannerCard[]): PlannerStatusCo
     failed: 0,
   }
   for (const card of cards) {
-    if (card.slot && !card.slot.social_post_id && card.statusBucket !== 'failed') continue
+    if (card.slot && !card.slot.social_post_id && !card.approvable && card.statusBucket === 'pending_review') continue
     counts[card.statusBucket] += 1
   }
   return counts

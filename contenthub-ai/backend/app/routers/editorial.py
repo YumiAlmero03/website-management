@@ -52,6 +52,8 @@ from app.schemas.editorial import (
     WeeklyPlanGenerateResponse,
     WeeklyPlanRescheduleRequest,
     WeeklyPlanRescheduleResponse,
+    WeeklySocialApprovalRequest,
+    WeeklySocialApprovalResponse,
 )
 from app.services.ai.generation_service import AiGenerationService
 from app.services.auth_service import AuthenticatedSession
@@ -212,6 +214,23 @@ def weekly_progress(
     return WeeklyPlanning(service).progress(
         service._to_utc_naive(starts_at), service._to_utc_naive(ends_at), website_id
     )
+
+
+@router.post(
+    "/weekly-plans/slots/approve",
+    response_model=WeeklySocialApprovalResponse,
+    dependencies=[Depends(require_csrf)],
+    status_code=202,
+)
+def approve_weekly_social(
+    data: WeeklySocialApprovalRequest,
+    admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    service: Annotated[EditorialService, Depends(get_editorial_service)],
+) -> WeeklySocialApprovalResponse:
+    from app.services.editorial.weekly_planning import WeeklyPlanning
+
+    result = WeeklyPlanning(service).approve(data.slots, admin.user.id)
+    return WeeklySocialApprovalResponse.model_validate(result)
 
 
 @router.post("/weekly-plans/slots/{slot_id}/retry", dependencies=[Depends(require_csrf)])

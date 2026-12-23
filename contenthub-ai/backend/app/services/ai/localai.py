@@ -379,8 +379,12 @@ class LocalAiProvider:
         client_timeout = (
             timeout
             if isinstance(timeout, httpx.Timeout)
-            else httpx.Timeout(timeout, connect=min(float(timeout), 3.0))
+            else httpx.Timeout(timeout, connect=min(float(timeout), 10.0))
         )
+        headers = dict(kwargs.get("headers") or {})
+        if "openrouter.ai" in root.lower():
+            headers.setdefault("X-Title", "ContentHub AI")
+            kwargs["headers"] = headers
         with httpx.Client(
             timeout=client_timeout, follow_redirects=False, trust_env=False
         ) as client:
@@ -770,7 +774,7 @@ class LocalAiProvider:
             **base_payload,
             "response_format": {"type": "json_object"},
         }
-        if enable_thinking is not None:
+        if enable_thinking is not None and "openrouter.ai" not in base_url.lower():
             payload["chat_template_kwargs"] = {"enable_thinking": enable_thinking}
         started = time.monotonic()
         try:

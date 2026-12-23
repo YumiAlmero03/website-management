@@ -165,7 +165,7 @@ const deleteProviderDescription = computed(() => {
   if (!target) {
     return ''
   }
-  const typeLabel = target.provider_type === 'localai' ? 'LocalAI' : 'Gemini'
+  const typeLabel = target.provider_type === 'openrouter' ? 'OpenRouter' : target.provider_type === 'localai' ? 'LocalAI' : 'Gemini'
   const hasOtherActive = providers.value.some(p => p.id !== target.id && p.is_active)
   const defaultNote = target.is_default && hasOtherActive
     ? ' Another active AI configuration will automatically become the default.'
@@ -268,7 +268,19 @@ function handleProviderTypeChange() {
   if (editingProvider.value) {
     return
   }
-  if (providerForm.value.provider_type === 'localai') {
+  if (providerForm.value.provider_type === 'openrouter') {
+    providerForm.value.request_timeout_seconds = 60
+    if (!providerForm.value.base_url.trim() || providerForm.value.base_url.includes('localai')) {
+      providerForm.value.base_url = 'https://openrouter.ai/api/v1'
+    }
+    if (!providerForm.value.selected_model || providerForm.value.selected_model.startsWith('gemini-3.5')) {
+      providerForm.value.selected_model = 'openai/gpt-4o-mini'
+    }
+    if (providerForm.value.name.startsWith('Primary Gemini') || providerForm.value.name.startsWith('AI Provider') || providerForm.value.name === 'LocalAI Keyword Assistant') {
+      providerForm.value.name = 'OpenRouter Assistant'
+    }
+  }
+  else if (providerForm.value.provider_type === 'localai') {
     providerForm.value.request_timeout_seconds = localAiHealth.value?.request_timeout_seconds ?? 300
     if (!providerForm.value.base_url.trim()) {
       providerForm.value.base_url = localAiHealth.value?.base_url || 'http://localai:8080/v1'
@@ -282,10 +294,10 @@ function handleProviderTypeChange() {
   }
   else {
     providerForm.value.request_timeout_seconds = 45
-    if (providerForm.value.selected_model === (localAiHealth.value?.selected_model || 'qwen2.5-3b-instruct')) {
+    if (providerForm.value.selected_model === 'openai/gpt-4o-mini' || providerForm.value.selected_model === (localAiHealth.value?.selected_model || 'qwen2.5-3b-instruct')) {
       providerForm.value.selected_model = 'gemini-3.5-flash-lite'
     }
-    if (providerForm.value.name === 'LocalAI Keyword Assistant') {
+    if (providerForm.value.name === 'OpenRouter Assistant' || providerForm.value.name === 'LocalAI Keyword Assistant') {
       providerForm.value.name = providers.value.length === 0 ? 'Primary Gemini Free' : `AI Provider ${providers.value.length + 1}`
     }
   }
@@ -409,7 +421,7 @@ async function runConnectionTest(prov: AiProviderItem, forceVerifyGeneration?: b
         body: { verify_generation: verifyGen },
       },
     )
-    const svcLabel = prov.provider_type === 'localai' ? 'LocalAI' : 'Gemini'
+    const svcLabel = prov.provider_type === 'openrouter' ? 'OpenRouter' : prov.provider_type === 'localai' ? 'LocalAI' : 'Gemini'
     const actionLabel = verifyGen ? 'model inference' : 'connection'
     toast.add({
       title: testResult.value.connected ? `${svcLabel} ${actionLabel} verified` : `${svcLabel} test failed`,
@@ -587,6 +599,22 @@ async function refreshProviderModels(prov: AiProviderItem) {
   finally {
     refreshingModelsId.value = null
   }
+}
+
+function providerModelOptions(prov: AiProviderItem) {
+  const options = prov.available_models.map(m => ({
+    label: `${m.display_name}${m.is_flash_recommended ? ' ★ Recommended' : ''}`,
+    value: m.name,
+    description: m.name,
+  }))
+  if (prov.selected_model && !options.some(o => o.value === prov.selected_model)) {
+    options.unshift({
+      label: prov.selected_model,
+      value: prov.selected_model,
+      description: prov.selected_model,
+    })
+  }
+  return options
 }
 
 async function switchProviderModel(prov: AiProviderItem, modelName: string) {
@@ -1168,11 +1196,11 @@ onMounted(() => {
               <Sparkles class="h-4 w-4 text-teal-600" />
               <span class="text-sm font-semibold">{{ prov.name }}</span>
               <UBadge
-                :color="prov.provider_type === 'localai' ? 'info' : 'neutral'"
+                :color="prov.provider_type === 'openrouter' || prov.provider_type === 'localai' ? 'info' : 'neutral'"
                 variant="subtle"
                 size="xs"
               >
-                {{ prov.provider_type === 'localai' ? 'LocalAI' : 'Gemini' }}
+                {{ prov.provider_type === 'openrouter' ? 'OpenRouter' : prov.provider_type === 'localai' ? 'LocalAI' : 'Gemini' }}
               </UBadge>
               <UBadge v-if="prov.is_default" color="primary" variant="subtle" size="xs">
                 Default
@@ -1182,7 +1210,7 @@ onMounted(() => {
             <p class="mt-1 flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-slate-500">
               <KeyRound class="h-3 w-3" />
               {{ prov.has_api_key ? `API Key Saved (${prov.masked_api_key})` : (prov.provider_type === 'localai' ? 'No API Key (Local)' : 'API Key Not Stored') }}
-              <template v-if="prov.provider_type === 'localai' && prov.base_url">
+              <template v-if="(prov.provider_type === 'openrouter' || prov.provider_type === 'localai') && prov.base_url">
                 · Endpoint: <span>{{ prov.base_url }}</span>
               </template>
               · Model: <strong>{{ prov.selected_model }}</strong>
@@ -1217,7 +1245,7 @@ onMounted(() => {
               Test Connection
             </UButton>
             <UButton
-              v-if="prov.provider_type === 'localai'"
+              v-if="prov.provider_type === 'openrouter' || prov.provider_type === 'localai'"
               color="info"
               variant="subtle"
               size="xs"
@@ -1260,19 +1288,18 @@ onMounted(() => {
           class="flex flex-wrap items-center gap-2 pt-1"
         >
           <span class="font-medium text-slate-500">Active Model:</span>
-          <select
-            :value="prov.selected_model"
-            class="h-8 rounded-md border border-slate-200 bg-white px-2 text-xs dark:border-slate-700 dark:bg-slate-900"
-            @change="switchProviderModel(prov, ($event.target as HTMLSelectElement).value)"
-          >
-            <option
-              v-for="m in prov.available_models"
-              :key="m.name"
-              :value="m.name"
-            >
-              {{ m.display_name }} ({{ m.name }}){{ m.is_flash_recommended ? ' ★ Recommended' : '' }}
-            </option>
-          </select>
+          <USelectMenu
+            :model-value="prov.selected_model"
+            :items="providerModelOptions(prov)"
+            :filter-fields="['label', 'value', 'description']"
+            value-key="value"
+            size="sm"
+            placeholder="Search and select a model"
+            :search-input="{ placeholder: 'Search models (e.g. free, qwen, gpt-4o-mini)...' }"
+            :virtualize="prov.available_models.length > 100"
+            class="min-w-72 flex-1 max-w-xl"
+            @update:model-value="(val: unknown) => { if (typeof val === 'string' && val && val !== prov.selected_model) switchProviderModel(prov, val) }"
+          />
         </div>
       </div>
 
@@ -1786,12 +1813,13 @@ onMounted(() => {
                 @change="handleProviderTypeChange"
               >
                 <option value="gemini">Gemini</option>
-                <option value="localai">LocalAI</option>
+                <option value="openrouter">OpenRouter</option>
+                <option value="localai">LocalAI (Legacy)</option>
               </select>
             </div>
-            <div v-if="providerForm.provider_type === 'localai'">
-              <label class="mb-1 block font-medium">LocalAI API Base URL</label>
-              <UInput v-model="providerForm.base_url" size="sm" placeholder="http://localai:8080/v1" />
+            <div v-if="providerForm.provider_type === 'openrouter' || providerForm.provider_type === 'localai'">
+              <label class="mb-1 block font-medium">{{ providerForm.provider_type === 'openrouter' ? 'OpenRouter API Base URL' : 'LocalAI API Base URL' }}</label>
+              <UInput v-model="providerForm.base_url" size="sm" :placeholder="providerForm.provider_type === 'openrouter' ? 'https://openrouter.ai/api/v1' : 'http://localai:8080/v1'" />
             </div>
             <div>
               <label class="mb-1 block font-medium">Configuration Name *</label>
@@ -1806,7 +1834,7 @@ onMounted(() => {
           <div>
             <div class="mb-1 flex items-center justify-between">
               <label class="font-medium">
-                {{ providerForm.provider_type === 'localai' ? 'LocalAI API Key / Token (Optional, Fernet-Encrypted)' : 'Gemini API Key (Fernet-Encrypted)' }}
+                {{ providerForm.provider_type === 'openrouter' ? 'OpenRouter API Key (Fernet-Encrypted)' : providerForm.provider_type === 'localai' ? 'LocalAI API Key / Token (Optional, Fernet-Encrypted)' : 'Gemini API Key (Fernet-Encrypted)' }}
               </label>
               <span v-if="editingProvider?.masked_api_key" class="font-mono text-[10px] text-teal-600">
                 Current: {{ editingProvider.masked_api_key }}
@@ -1817,7 +1845,7 @@ onMounted(() => {
               type="password"
               size="sm"
               autocomplete="off"
-              :placeholder="editingProvider ? 'Leave blank to keep stored key' : (providerForm.provider_type === 'localai' ? 'Optional Bearer token' : 'AIza...')"
+              :placeholder="editingProvider ? 'Leave blank to keep stored key' : (providerForm.provider_type === 'openrouter' ? 'sk-or-v1-...' : providerForm.provider_type === 'localai' ? 'Optional Bearer token' : 'AIza...')"
             />
             <label v-if="editingProvider?.has_api_key" class="mt-1 inline-flex items-center gap-1 text-[10px] text-rose-600">
               <input v-model="providerForm.clear_api_key" type="checkbox">
@@ -1894,7 +1922,7 @@ onMounted(() => {
                 Cancel
               </UButton>
               <UButton type="submit" color="primary" size="sm" :loading="savingProvider">
-                {{ providerForm.provider_type === 'localai' ? 'Save LocalAI Configuration' : 'Save Gemini Configuration' }}
+                {{ providerForm.provider_type === 'openrouter' ? 'Save OpenRouter Configuration' : providerForm.provider_type === 'localai' ? 'Save LocalAI Configuration' : 'Save Gemini Configuration' }}
               </UButton>
             </div>
           </div>

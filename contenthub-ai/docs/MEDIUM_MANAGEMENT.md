@@ -57,9 +57,25 @@ In **Editorial Planner**, select a future week and **All websites**, then
 click **Generate Weekly Plan**. The seven columns show the site, platform,
 account, type, time and status. You can leave the page and return to see
 progress. Repeat the action after linking a new account to fill gaps.
+
+Open a social topic marked **Awaiting approval** to review its source and
+planned time. Choose **Approve & generate** to queue the caption and
+image. Random posts use the configured image generator. Backlink posts
+include the reviewed URL and use the page's saved featured image or look
+for one at that URL. If the image is unavailable, the draft shows a
+warning and you can retry the image from **Social Media**.
+
+The preview updates when the draft is ready. Check the caption, hashtags,
+link and image, then choose **Approve post**. This leaves the post ready
+for scheduling. Existing drafts open directly for review. **Approve Weekly
+Plan** applies the same actions to eligible items visible in the calendar.
+New drafts still need approval after generation. **Clear Plan** keeps
+approved social topics, their drafts and approved posts.
+
 For **Awaiting Source Update**, refresh the assigned source or provide
 approved pages and keywords. Use **Retry post** for a single future slot.
-Review and approve each draft before scheduling. Only verified integrations
+If the reviewed source changes before generation, review the replacement
+and approve it again. Only verified integrations
 can publish externally. Publication URLs and Backlink Bank updates follow
 the existing publishing workflow.
 

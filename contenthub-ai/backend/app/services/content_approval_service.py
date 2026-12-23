@@ -1559,7 +1559,7 @@ class ContentApprovalService:
         if self.ai_repo is not None:
             if provider_id is not None:
                 provider = self.ai_repo.get_provider_by_id(provider_id)
-                if provider is None or provider.provider_type != "localai":
+                if provider is None or provider.provider_type not in {"openrouter", "localai"}:
                     if require_configured:
                         raise AiProviderNotConfiguredError(
                             "No active LocalAI configuration found. "
@@ -1573,11 +1573,14 @@ class ContentApprovalService:
                         )
                     return None
             else:
-                localai_rows = [
-                    item
-                    for item in self.ai_repo.list_providers()
-                    if item.provider_type == "localai" and item.is_active
-                ]
+                localai_rows = sorted(
+                    (
+                        item
+                        for item in self.ai_repo.list_providers()
+                        if item.provider_type in {"openrouter", "localai"} and item.is_active
+                    ),
+                    key=lambda item: (0 if item.provider_type == "openrouter" else 1, item.id),
+                )
                 if require_configured:
                     provider = next(iter(localai_rows), None)
                     if provider is None:

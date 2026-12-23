@@ -21,8 +21,13 @@ x-backend: &backend
     DB_PORT: ${DOCKER_DB_PORT:-3306}
     BACKEND_HOST: 0.0.0.0
     SCANNER_ENABLE_PLAYWRIGHT: ${SCANNER_ENABLE_PLAYWRIGHT:-true}
+    OPENROUTER_ENABLED: ${OPENROUTER_ENABLED:-true}
+    OPENROUTER_BASE_URL: ${OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}
+    OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+    OPENROUTER_MODEL: ${OPENROUTER_MODEL:-openai/gpt-4o-mini}
+    OPENROUTER_TIMEOUT: ${OPENROUTER_TIMEOUT:-60}
     LOCALAI_BASE_URL: ${LOCALAI_BASE_URL:-http://localai:8080/v1}
-    LOCALAI_ENABLED: ${LOCALAI_ENABLED:-true}
+    LOCALAI_ENABLED: ${LOCALAI_ENABLED:-false}
     WEB_FETCH_ENABLED: ${WEB_FETCH_ENABLED:-true}
     WEB_FETCH_PLAYWRIGHT_FALLBACK: ${WEB_FETCH_PLAYWRIGHT_FALLBACK:-true}
   extra_hosts:
@@ -86,12 +91,10 @@ services:
       api:
         condition: service_healthy
 
-  # Dedicated self-hosted LocalAI inference container (CPU-first, persistent models).
-  # API, worker, and scheduler reach it internally at http://localai:8080/v1.
-  # Unrelated ContentHub AI features stay operational even if LocalAI is stopped.
-  # For optional NVIDIA GPU acceleration, compose with:
-  #   docker compose -f docker-compose.yml -f docker-compose.localai-gpu.yml up -d
+  # Optional legacy LocalAI container (disabled by default now that OpenRouter is used).
+  # Enable only if you explicitly want local CPU inference: docker compose --profile localai up -d
   localai:
+    profiles: ["localai"]
     image: ${LOCALAI_IMAGE:-localai/localai:v3.12.1}
     restart: unless-stopped
     cpus: ${LOCALAI_CPU_LIMIT:-4}

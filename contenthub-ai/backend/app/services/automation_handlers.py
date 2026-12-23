@@ -863,7 +863,7 @@ class HandlerRegistry:
             (
                 provider
                 for provider in self.ai_repo.list_providers()
-                if provider.provider_type == "localai"
+                if provider.provider_type in {"openrouter", "localai"}
                 and provider.is_active
                 and provider.generation_enabled
             ),
