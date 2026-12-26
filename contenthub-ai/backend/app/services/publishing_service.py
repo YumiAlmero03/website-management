@@ -423,6 +423,13 @@ class PublishingService:
         first_asset_id = rows[0].media_asset_id if rows else None
         if post.featured_media_id != first_asset_id:
             patch: dict[str, Any] = {"featured_media_id": first_asset_id}
+            if first_asset_id is not None:
+                patch["validation_warnings_json"] = [
+                    w
+                    for w in (post.validation_warnings_json or [])
+                    if "image generation failed" not in w.lower()
+                    and "no featured image was available" not in w.lower()
+                ]
             if post.status == "approved":
                 patch["status"] = "pending_review"
                 patch["approved_by"] = None

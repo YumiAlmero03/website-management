@@ -11,7 +11,7 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-vue-next'
-import type { SocialPostItem, SocialPostListResponse, Website, WebsiteListResponse } from '~/types/api'
+import type { MediaAsset, SocialPostItem, SocialPostListResponse, Website, WebsiteListResponse } from '~/types/api'
 import type { ManualPostingTask, Medium, MediumCategory } from '~/types/mediums'
 import { extractErrorMessage, formatDateTime } from '~/utils/format'
 import { articleRouteForScope } from '~/utils/articleScope'
@@ -491,6 +491,60 @@ function approveSocialTopics(cards: WeeklyPlannerCard[]) {
     method: 'POST',
     body: { slots: cards.map(({ slot }) => ({ slot_id: slot!.id, job_id: slot!.job_id })) },
   })
+}
+
+const generatingSocialImage = ref(false)
+
+async function generateSocialPostImage(postId: number) {
+  const card = selectedSocialCard.value
+  const post = card?.socialPost
+  if (!post || post.id !== postId || generatingSocialImage.value) return
+  const prompt = [post.title?.trim(), post.caption?.trim()]
+    .filter(Boolean)
+    .join('\n')
+    .slice(0, 1500)
+  if (prompt.length < 5) {
+    toast.add({
+      title: 'Cannot generate image',
+      description: 'This social post needs a title or caption first.',
+      color: 'warning',
+    })
+    return
+  }
+  generatingSocialImage.value = true
+  try {
+    const asset = await request<MediaAsset>(
+      `/api/v1/social-posts/${post.id}/generate-image`,
+      { method: 'POST', body: { prompt } },
+    )
+    const updated = await request<SocialPostItem>(
+      `/api/v1/social-posts/${post.id}`,
+      { method: 'PATCH', body: { featured_media_id: asset.id } },
+    )
+    const mapped = mapSocialPostToPlannerCard(updated, websites.value, mediums.value)
+    if (mapped) {
+      mapped.approvedForGeneration = card.approvedForGeneration
+      const idx = allCards.value.findIndex(item => item.uid === mapped.uid)
+      if (idx >= 0) allCards.value.splice(idx, 1, mapped)
+      else allCards.value.push(mapped)
+    }
+    toast.add({
+      title: 'Image generated',
+      description: 'Attached the generated image to this social post.',
+      color: 'success',
+    })
+    await loadWeekData(true)
+  }
+  catch (error) {
+    toast.add({
+      title: 'Image generation failed',
+      description: extractErrorMessage(error, 'Could not generate an image for this social post.'),
+      color: 'error',
+    })
+  }
+  finally {
+    generatingSocialImage.value = false
+  }
 }
 
 async function approveSocialCard() {
@@ -1394,9 +1448,11 @@ onUnmounted(() => {
       v-model:open="socialModalOpen"
       :card="selectedSocialCard"
       :busy="actionBusy || approving || retrying !== null"
+      :generating-image="generatingSocialImage"
       :load-error="socialLoadError"
       @approve="approveSocialCard"
       @retry="retrySlot"
+      @generate-image="generateSocialPostImage"
       @refresh="loadWeekData(true)"
     />
 

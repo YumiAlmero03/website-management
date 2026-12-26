@@ -478,7 +478,16 @@ class SocialPostService:
         char_count = measure_platform_character_count(assembled, platform)
         limit = existing.character_limit
         warnings = [
-            w for w in (existing.validation_warnings_json or []) if "exceeds limit" not in w.lower()
+            w
+            for w in (existing.validation_warnings_json or [])
+            if "exceeds limit" not in w.lower()
+            and not (
+                featured_media_id is not None
+                and (
+                    "image generation failed" in w.lower()
+                    or "no featured image was available" in w.lower()
+                )
+            )
         ]
         if limit is not None and char_count > limit:
             warnings.append(

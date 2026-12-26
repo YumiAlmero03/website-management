@@ -8,11 +8,13 @@ const open = defineModel<boolean>('open', { required: true })
 const props = defineProps<{
   card: WeeklyPlannerCard | null
   busy: boolean
+  generatingImage?: boolean
   loadError: string
 }>()
 const emit = defineEmits<{
   approve: []
   retry: [slotId: number]
+  generateImage: [postId: number]
   refresh: []
 }>()
 
@@ -30,6 +32,17 @@ const media = computed(() => {
   if (items.length || !post.value?.featured_image_url) return items
   return [{ url: post.value.featured_image_url, alt: post.value.title }]
 })
+const imageGenerationFailed = computed(() => {
+  if (!post.value || backlink.value || media.value.length > 0) return false
+  return (post.value.validation_warnings ?? []).some(w =>
+    w.toLowerCase().includes('image generation failed'),
+  )
+})
+const otherWarnings = computed(() =>
+  (post.value?.validation_warnings ?? []).filter(w =>
+    !(imageGenerationFailed.value && w.toLowerCase().includes('image generation failed')),
+  ),
+)
 </script>
 
 <template>
@@ -68,7 +81,26 @@ const media = computed(() => {
             <span>{{ card.websiteName }} · Version {{ post.current_version }}</span>
             <span>{{ post.character_count }}{{ post.character_limit ? ' / ' + post.character_limit : '' }} characters</span>
           </div>
-          <p v-for="warning in post.validation_warnings" :key="warning" class="text-xs text-warning">
+          <div
+            v-if="imageGenerationFailed"
+            class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300/80 bg-amber-50/70 px-3 py-2 text-xs dark:border-amber-700/60 dark:bg-amber-950/30"
+          >
+            <span class="text-amber-800 dark:text-amber-200">
+              Image generation failed for this post.
+            </span>
+            <UButton
+              size="xs"
+              color="primary"
+              variant="soft"
+              :loading="generatingImage"
+              :disabled="busy || generatingImage"
+              @click="emit('generateImage', post.id)"
+            >
+              <ImagePlus class="size-3.5" />
+              Generate image
+            </UButton>
+          </div>
+          <p v-for="warning in otherWarnings" :key="warning" class="text-xs text-warning">
             {{ warning }}
           </p>
           <p v-if="post.banned_word_violations?.length" class="text-sm text-error">
