@@ -394,7 +394,7 @@ def test_telegraph_medium_disambiguates_duplicate_profile_names_and_recovers_dns
 def test_sqlalchemy_error_handler_distinguishes_integrity_conflicts() -> None:
     import asyncio
 
-    from sqlalchemy.exc import IntegrityError, OperationalError
+    from sqlalchemy.exc import DataError, IntegrityError, OperationalError
     from starlette.requests import Request
 
     from app.main import create_app
@@ -421,6 +421,12 @@ def test_sqlalchemy_error_handler_distinguishes_integrity_conflicts() -> None:
     )
     assert conflict_resp.status_code == 409
     assert json.loads(conflict_resp.body)["code"] == "DATABASE_CONFLICT"
+
+    data_resp = asyncio.run(
+        handler(req, DataError("UPDATE ...", {}, Exception("Data too long for column")))
+    )
+    assert data_resp.status_code == 422
+    assert json.loads(data_resp.body)["code"] == "DATABASE_DATA_ERROR"
 
     unavailable_resp = asyncio.run(
         handler(req, OperationalError("SELECT 1", {}, Exception("Lost connection")))

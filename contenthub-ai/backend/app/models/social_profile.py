@@ -55,9 +55,9 @@ class SocialProfile(TimestampMixin, Base):
 
     # General information
     profile_name: Mapped[str] = mapped_column(String(150), nullable=False)
-    profile_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    profile_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
     external_account_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    profile_image_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    profile_image_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
     is_active: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=True, server_default=text("1")
     )

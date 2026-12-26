@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.exc import DataError, IntegrityError, SQLAlchemyError
 
 from app.cli import (
     run_daily_indexing,
@@ -375,6 +375,16 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                         "A matching record already exists or is referenced elsewhere."
                     ),
                     "code": "DATABASE_CONFLICT",
+                },
+            )
+        if isinstance(exc, DataError):
+            return JSONResponse(
+                status_code=422,
+                content={
+                    "detail": (
+                        "A field value exceeded the supported database column limit or format."
+                    ),
+                    "code": "DATABASE_DATA_ERROR",
                 },
             )
         return JSONResponse(

@@ -298,3 +298,24 @@ def test_redirect_uri_rejects_untrusted_host_and_non_https_remote() -> None:
         svc._validate_redirect_uri("http://admin.example.com/settings?social_oauth_callback=1")
     with pytest.raises(ValidationAppError, match="Untrusted OAuth redirect host"):
         svc._validate_redirect_uri("https://evil.example.org/settings?social_oauth_callback=1")
+
+
+def test_social_url_and_text_guards_handle_long_meta_cdn_urls() -> None:
+    from app.services.social.service import _safe_page_url, _safe_text, _safe_url
+
+    long_fbcdn_url = (
+        "https://scontent.fmnl17-5.fna.fbcdn.net/v/t39.30808-1/sample.jpg?"
+        + "a="
+        + ("x" * 650)
+        + "&oh=00_AYsignature&oe=67712345"
+    )
+    assert len(long_fbcdn_url) > 500
+    # Preserved intact up to 2048 chars (never truncated mid-signature)
+    assert _safe_url(long_fbcdn_url) == long_fbcdn_url
+    # Dropped cleanly to None if exceeding DB column width (2048)
+    assert _safe_url("https://scontent.fbcdn.net/" + ("y" * 2100)) is None
+    assert (
+        _safe_page_url("https://www.facebook.com/" + ("z" * 2100), "facebook", "123456789")
+        == "https://www.facebook.com/123456789"
+    )
+    assert _safe_text("  " + ("A" * 300), 150) == "A" * 150

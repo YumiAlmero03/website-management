@@ -56,7 +56,7 @@ class SocialProfileConnection(TimestampMixin, Base):
     external_account_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     external_username: Mapped[str | None] = mapped_column(String(255), nullable=True)
     external_display_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    profile_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    profile_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
     target_resource_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     target_resource_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
     available_targets_json: Mapped[list[dict[str, Any]]] = mapped_column(

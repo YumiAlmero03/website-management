@@ -58,6 +58,7 @@ from app.services.social.registry import SocialIntegrationRegistry
 FB_APP_ID_SETTING_KEY = "social.facebook.app_id"
 FB_APP_SECRET_SETTING_KEY = "social.facebook.app_secret"
 EXPIRING_SOON_DAYS = 7
+MAX_URL_COLUMN_LENGTH = 2048
 
 ACCOUNT_STATUS_LABELS: dict[str, str] = {
     "publishing_permitted": "Publishing permitted",
@@ -67,6 +68,39 @@ ACCOUNT_STATUS_LABELS: dict[str, str] = {
     "reauthorization_required": "Reauthorization required",
     "disconnected": "Disconnected",
 }
+
+
+def _safe_text(value: str | None, max_len: int) -> str | None:
+    if value is None:
+        return None
+    cleaned = str(value).strip()
+    if not cleaned:
+        return None
+    return cleaned[:max_len]
+
+
+def _safe_url(value: str | None, max_len: int = MAX_URL_COLUMN_LENGTH) -> str | None:
+    """Keep valid URLs intact up to column capacity; never slice signed CDN URLs mid-query."""
+    if value is None:
+        return None
+    cleaned = str(value).strip()
+    if not cleaned or len(cleaned) > max_len:
+        return None
+    return cleaned
+
+
+def _safe_page_url(
+    value: str | None,
+    platform_key: str,
+    external_account_id: str,
+    max_len: int = MAX_URL_COLUMN_LENGTH,
+) -> str | None:
+    valid = _safe_url(value, max_len=max_len)
+    if valid is not None:
+        return valid
+    if platform_key == "facebook" and external_account_id:
+        return f"https://www.facebook.com/{external_account_id}"[:max_len]
+    return None
 
 
 def _format_medium_frequency(medium: Medium | None, kind: str) -> str:
@@ -648,13 +682,22 @@ class SocialIntegrationService:
                 "Stored Meta App credentials are unavailable for OAuth exchange."
             )
 
+        state_platform_key = state_row.platform_key
+        state_redirect_uri = state_row.redirect_uri
+        state_include_business_pages = bool(state_row.include_business_pages)
+        state_oauth_connection_id = state_row.oauth_connection_id
+
+        # Release the DB transaction before external Meta Graph API calls so pool_pre_ping
+        # guarantees a fresh MySQL connection even if asset discovery takes tens of seconds.
+        self.db.rollback()
+
         try:
             result = adapter.exchange_oauth_code(
                 app_id=app_id,
                 app_secret=app_secret,
                 code=payload.code.strip(),
-                redirect_uri=state_row.redirect_uri,
-                include_business_pages=bool(state_row.include_business_pages),
+                redirect_uri=state_redirect_uri,
+                include_business_pages=state_include_business_pages,
             )
         except PublisherError as exc:
             raise ValidationAppError(redact_text(str(exc))[:500]) from exc
@@ -667,17 +710,18 @@ class SocialIntegrationService:
             else "connected"
         )
         conn = self.repo.upsert_oauth_connection(
-            platform_key=state_row.platform_key,
-            external_user_id=result.user.external_user_id,
-            connection_id=state_row.oauth_connection_id,
+            platform_key=state_platform_key,
+            external_user_id=result.user.external_user_id[:255],
+            connection_id=state_oauth_connection_id,
             data={
-                "account_name": result.user.account_name,
-                "account_email": result.user.account_email,
-                "profile_image_url": result.user.profile_image_url,
-                "auth_method": adapter.metadata.auth_method,
-                "status": oauth_status,
-                "include_business_pages": bool(state_row.include_business_pages),
-                "api_version": result.api_version,
+                "account_name": _safe_text(result.user.account_name, 255)
+                or f"Facebook User {result.user.external_user_id}"[:255],
+                "account_email": _safe_text(result.user.account_email, 255),
+                "profile_image_url": _safe_url(result.user.profile_image_url),
+                "auth_method": adapter.metadata.auth_method[:32],
+                "status": oauth_status[:32],
+                "include_business_pages": state_include_business_pages,
+                "api_version": _safe_text(result.api_version, 32),
                 "granted_permissions_json": result.granted_permissions,
                 "missing_permissions_json": result.missing_permissions,
                 "encrypted_app_id": encrypt_secret(app_id, self.settings.app_encryption_key),
@@ -745,8 +789,8 @@ class SocialIntegrationService:
         for biz in businesses:
             biz_row = self.repo.upsert_business(
                 platform_key=conn.platform_key,
-                external_business_id=biz.external_business_id,
-                name=biz.name,
+                external_business_id=biz.external_business_id[:255],
+                name=_safe_text(biz.name, 255) or biz.external_business_id[:255],
                 metadata=biz.metadata,
             )
             biz_by_ext[biz.external_business_id] = biz_row
@@ -756,16 +800,17 @@ class SocialIntegrationService:
         seen_ext_ids: set[str] = set()
 
         for disc in accounts:
-            seen_ext_ids.add(disc.external_account_id)
+            ext_id = disc.external_account_id[:255]
+            seen_ext_ids.add(ext_id)
             existing_acc = self.repo.get_publishing_account_by_external(
-                conn.platform_key, disc.external_account_id
+                conn.platform_key, ext_id
             )
             acc_data: dict[str, Any] = {
-                "account_name": disc.account_name,
-                "account_type": disc.account_type,
-                "profile_url": disc.profile_url,
-                "profile_image_url": disc.profile_image_url,
-                "category": disc.category,
+                "account_name": _safe_text(disc.account_name, 255) or ext_id,
+                "account_type": _safe_text(disc.account_type, 64) or "facebook_page",
+                "profile_url": _safe_page_url(disc.profile_url, conn.platform_key, ext_id),
+                "profile_image_url": _safe_url(disc.profile_image_url),
+                "category": _safe_text(disc.category, 150),
                 "last_synced_at": synced_at,
                 "metadata_json": {
                     **((existing_acc.metadata_json or {}) if existing_acc else {}),
@@ -775,7 +820,7 @@ class SocialIntegrationService:
             if existing_acc is None:
                 acc_data["is_active"] = True
                 acc_data["medium_id"] = default_medium.id if default_medium else None
-                acc_data["status"] = disc.status
+                acc_data["status"] = disc.status[:32]
                 acc_data["publishing_permitted"] = disc.publishing_permitted
                 acc_data["permissions_json"] = disc.granted_permissions
                 acc_data["business_associations_json"] = []
@@ -784,7 +829,7 @@ class SocialIntegrationService:
 
             acc_row = self.repo.upsert_publishing_account(
                 platform_key=conn.platform_key,
-                external_account_id=disc.external_account_id,
+                external_account_id=ext_id,
                 data=acc_data,
             )
             touched_account_ids.add(acc_row.id)
@@ -817,7 +862,7 @@ class SocialIntegrationService:
                 oauth_connection_id=conn.id,
                 data={
                     "business_id": primary_biz_id,
-                    "relationship_type": disc.relationship_type,
+                    "relationship_type": _safe_text(disc.relationship_type, 32) or "direct",
                     "encrypted_page_access_token": (
                         encrypt_secret(disc.page_access_token, self.settings.app_encryption_key)
                         if disc.page_access_token
@@ -827,9 +872,9 @@ class SocialIntegrationService:
                     "tasks_json": disc.tasks,
                     "granted_permissions_json": disc.granted_permissions,
                     "publishing_permitted": disc.publishing_permitted,
-                    "status": disc.status,
+                    "status": disc.status[:32],
                     "last_verified_at": synced_at,
-                    "last_error_message": disc.error_message,
+                    "last_error_message": _safe_text(disc.error_message, 500),
                 },
             )
 
@@ -934,10 +979,11 @@ class SocialIntegrationService:
             if account.status in {"missing_permissions", "discovered"}
             else "ineligible"
         )
-        elig_notes = (
+        elig_notes = _safe_text(
             best_auth.last_error_message
             if best_auth
-            else ACCOUNT_STATUS_LABELS.get(account.status, account.status)
+            else ACCOUNT_STATUS_LABELS.get(account.status, account.status),
+            500,
         )
 
         assignments = self.repo.list_assignments_for_account(account.id)
@@ -948,9 +994,11 @@ class SocialIntegrationService:
             if prof is None:
                 continue
             prof.profile_name = account.account_name[:150]
-            prof.profile_url = account.profile_url
-            prof.external_account_id = account.external_account_id
-            prof.profile_image_url = account.profile_image_url
+            prof.profile_url = _safe_page_url(
+                account.profile_url, account.platform_key, account.external_account_id
+            )
+            prof.external_account_id = account.external_account_id[:255]
+            prof.profile_image_url = _safe_url(account.profile_image_url)
             prof.publishing_account_id = account.id
             if account.medium_id is not None:
                 prof.medium_id = account.medium_id
@@ -974,11 +1022,13 @@ class SocialIntegrationService:
                 spc.connection_status = conn_status
                 spc.eligibility_status = elig_status
                 spc.eligibility_notes = elig_notes
-                spc.external_account_id = account.external_account_id
-                spc.external_display_name = account.account_name
-                spc.target_resource_id = account.external_account_id
-                spc.target_resource_name = account.account_name
-                spc.profile_url = account.profile_url
+                spc.external_account_id = account.external_account_id[:255]
+                spc.external_display_name = account.account_name[:255]
+                spc.target_resource_id = account.external_account_id[:255]
+                spc.target_resource_name = account.account_name[:255]
+                spc.profile_url = _safe_page_url(
+                    account.profile_url, account.platform_key, account.external_account_id
+                )
                 spc.granted_permissions_json = list(account.permissions_json or [])
                 spc.last_verified_at = account.last_synced_at
         self.db.flush()
@@ -997,11 +1047,16 @@ class SocialIntegrationService:
             raise ConflictError(
                 "This account is disconnected. Click Reconnect Account to authorize it again."
             )
-        adapter = self.registry.get(conn.platform_key)
+        platform_key = conn.platform_key
+        include_business_pages = bool(conn.include_business_pages)
+        adapter = self.registry.get(platform_key)
         user_token = decrypt_secret(
             conn.encrypted_access_token, self.settings.app_encryption_key
         )
         app_id, app_secret = self._resolve_facebook_app_creds(connection=conn)
+        # Release DB connection during external Meta Graph API calls so long paginated
+        # discovery never hits MySQL wait_timeout inside an open transaction.
+        self.db.rollback()
         now = utc_now_naive()
         try:
             (
@@ -1015,16 +1070,19 @@ class SocialIntegrationService:
                 user_access_token=user_token,
                 app_id=app_id,
                 app_secret=app_secret,
-                include_business_pages=bool(conn.include_business_pages),
+                include_business_pages=include_business_pages,
             )
         except PublisherError as exc:
+            conn = self.repo.get_oauth_connection(connection_id)
+            if conn is None:
+                raise NotFoundError(f"OAuth connection #{connection_id} not found.") from exc
             err_status = (
                 "reauthorization_required"
                 if exc.error_category in {"expired_credentials", "invalid_credentials"}
                 else "error"
             )
             conn.status = err_status
-            conn.last_error_code = exc.code
+            conn.last_error_code = _safe_text(exc.code, 64)
             conn.last_error_message = redact_text(str(exc))[:500]
             conn.last_tested_at = now
             self.db.flush()
@@ -1033,6 +1091,9 @@ class SocialIntegrationService:
             self.db.commit()
             raise ValidationAppError(conn.last_error_message) from exc
 
+        conn = self.repo.get_oauth_connection(connection_id)
+        if conn is None:
+            raise NotFoundError(f"OAuth connection #{connection_id} not found.")
         conn.status = (
             "missing_permissions"
             if any(s in missing for s in adapter.metadata.required_scopes)
@@ -1060,7 +1121,7 @@ class SocialIntegrationService:
             message=(
                 f"Refreshed {conn.account_name}: {len(businesses)} business(es) and "
                 f"{len(accounts)} page(s)."
-            ),
+            )[:500],
             metadata={"oauth_connection_id": conn.id},
             ip_address=ip_address,
         )
@@ -1080,31 +1141,37 @@ class SocialIntegrationService:
             raise NotFoundError(f"OAuth connection #{connection_id} not found.")
         if not conn.encrypted_access_token:
             raise ConflictError("No OAuth token is stored for this account. Reconnect Account.")
-        adapter = self.registry.get(conn.platform_key)
+        platform_key = conn.platform_key
+        include_business_pages = bool(conn.include_business_pages)
+        adapter = self.registry.get(platform_key)
         user_token = decrypt_secret(
             conn.encrypted_access_token, self.settings.app_encryption_key
         )
         app_id, app_secret = self._resolve_facebook_app_creds(connection=conn)
+        self.db.rollback()
         result = adapter.test_connection(
             user_access_token=user_token,
             app_id=app_id,
             app_secret=app_secret,
-            include_business_pages=bool(conn.include_business_pages),
+            include_business_pages=include_business_pages,
         )
+        conn = self.repo.get_oauth_connection(connection_id)
+        if conn is None:
+            raise NotFoundError(f"OAuth connection #{connection_id} not found.")
         now = utc_now_naive()
-        conn.status = result.status
+        conn.status = result.status[:32]
         if result.user is not None:
-            conn.account_name = result.user.account_name
-            conn.account_email = result.user.account_email
-            conn.profile_image_url = result.user.profile_image_url
+            conn.account_name = _safe_text(result.user.account_name, 255) or conn.account_name
+            conn.account_email = _safe_text(result.user.account_email, 255)
+            conn.profile_image_url = _safe_url(result.user.profile_image_url)
         if result.granted_permissions:
             conn.granted_permissions_json = result.granted_permissions
             conn.missing_permissions_json = result.missing_permissions
         if result.token_expires_at is not None:
             conn.token_expires_at = result.token_expires_at
         conn.last_tested_at = now
-        conn.last_error_code = result.error_code
-        conn.last_error_message = result.error_message
+        conn.last_error_code = _safe_text(result.error_code, 64)
+        conn.last_error_message = _safe_text(result.error_message, 500)
         self.db.flush()
         for auth in self.repo.list_authorizations_for_oauth(conn.id):
             self._recompute_account_status_and_sync_profiles(auth.publishing_account_id)
@@ -1115,7 +1182,7 @@ class SocialIntegrationService:
             category="social_integrations",
             action="social_oauth.tested",
             level="info" if result.valid else "warning",
-            message=f"Tested OAuth connection '{conn.account_name}': {conn.status}.",
+            message=f"Tested OAuth connection '{conn.account_name}': {conn.status}."[:500],
             metadata={"oauth_connection_id": conn.id, "status": conn.status},
             ip_address=ip_address,
         )
@@ -1393,6 +1460,10 @@ class SocialIntegrationService:
                     SocialProfile.external_account_id == account.external_account_id,
                 )
             )
+        safe_profile_url = _safe_page_url(
+            account.profile_url, account.platform_key, account.external_account_id
+        )
+        safe_image_url = _safe_url(account.profile_image_url)
         if profile is None:
             profile = SocialProfile(
                 website_id=website.id,
@@ -1400,9 +1471,9 @@ class SocialIntegrationService:
                 medium_id=medium.id if medium else None,
                 publishing_account_id=account.id,
                 profile_name=account.account_name[:150],
-                profile_url=account.profile_url,
-                external_account_id=account.external_account_id,
-                profile_image_url=account.profile_image_url,
+                profile_url=safe_profile_url,
+                external_account_id=account.external_account_id[:255],
+                profile_image_url=safe_image_url,
                 is_active=bool(account.is_active),
                 publishing_method="api",
                 credential_status=(
@@ -1422,9 +1493,9 @@ class SocialIntegrationService:
             profile.publishing_account_id = account.id
             profile.medium_id = medium.id if medium else profile.medium_id
             profile.profile_name = account.account_name[:150]
-            profile.profile_url = account.profile_url
-            profile.external_account_id = account.external_account_id
-            profile.profile_image_url = account.profile_image_url
+            profile.profile_url = safe_profile_url
+            profile.external_account_id = account.external_account_id[:255]
+            profile.profile_image_url = safe_image_url
             profile.publishing_method = "api"
             profile.is_active = bool(account.is_active)
             profile.generation_enabled = True
@@ -1450,17 +1521,19 @@ class SocialIntegrationService:
                 connection_status=(
                     "connected" if account.publishing_permitted else "configured"
                 ),
-                account_type=account.account_type,
-                external_account_id=account.external_account_id,
-                external_display_name=account.account_name,
-                profile_url=account.profile_url,
-                target_resource_id=account.external_account_id,
-                target_resource_name=account.account_name,
+                account_type=account.account_type[:64],
+                external_account_id=account.external_account_id[:255],
+                external_display_name=account.account_name[:255],
+                profile_url=safe_profile_url,
+                target_resource_id=account.external_account_id[:255],
+                target_resource_name=account.account_name[:255],
                 granted_scopes_json=list(account.permissions_json or []),
                 eligibility_status=(
                     "eligible" if account.publishing_permitted else "restricted"
                 ),
-                eligibility_notes=ACCOUNT_STATUS_LABELS.get(account.status, account.status),
+                eligibility_notes=_safe_text(
+                    ACCOUNT_STATUS_LABELS.get(account.status, account.status), 500
+                ),
                 api_version="v27.0" if account.platform_key == "facebook" else None,
                 last_verified_at=account.last_synced_at,
                 metadata_json={"centralized_publishing_account_id": account.id},

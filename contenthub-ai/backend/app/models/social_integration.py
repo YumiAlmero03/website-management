@@ -37,7 +37,7 @@ class SocialOAuthConnection(TimestampMixin, Base):
     external_user_id: Mapped[str] = mapped_column(String(255), nullable=False)
     account_name: Mapped[str] = mapped_column(String(255), nullable=False)
     account_email: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    profile_image_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    profile_image_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
     auth_method: Mapped[str] = mapped_column(
         String(32), nullable=False, default="oauth2", server_default="oauth2"
     )
@@ -158,8 +158,8 @@ class SocialPublishingAccount(TimestampMixin, Base):
     account_type: Mapped[str] = mapped_column(
         String(64), nullable=False, default="facebook_page", server_default="facebook_page"
     )
-    profile_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
-    profile_image_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    profile_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
+    profile_image_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
     category: Mapped[str | None] = mapped_column(String(150), nullable=True)
     medium_id: Mapped[int | None] = mapped_column(
         BigInteger,
