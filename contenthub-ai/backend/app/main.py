@@ -107,72 +107,36 @@ async def _daily_indexing_scheduler_loop(app: FastAPI, cfg: Settings) -> None:
 
 async def _deferred_ai_jobs_loop(app: FastAPI, cfg: Settings) -> None:
     """Pick up queued/deferred AI generation jobs once their retry time arrives."""
-    from sqlalchemy import or_, select
+    from sqlalchemy import text
 
-    from app.core.dependencies import (
-        get_activity_log_repo,
-        get_ai_generation_service,
-        get_ai_provider_client,
-        get_ai_repo,
-        get_content_repo,
-        get_editorial_repo,
-        get_keyword_approval_repo,
-        get_media_repo,
-        get_publishing_repo,
-        get_social_image_generation_service,
-        get_social_profile_repo,
-        get_website_repo,
-    )
+    from app.cli import _build_ai_generation_service
     from app.database import get_session_factory
-    from app.models.ai_generation_job import AiGenerationJob
-    from app.models.base import utc_now_naive
+    from app.repositories.ai_repo import SQLAlchemyAiRepository
 
     def _run_due() -> int:
-        now = utc_now_naive()
         with get_session_factory()() as db:
-            due_ids = list(
-                db.scalars(
-                    select(AiGenerationJob.id)
-                    .where(
-                        AiGenerationJob.status.in_(("deferred", "queued")),
-                        or_(
-                            AiGenerationJob.next_retry_at.is_(None),
-                            AiGenerationJob.next_retry_at <= now,
-                        ),
-                    )
-                    .order_by(AiGenerationJob.id.asc())
-                    .limit(3)
-                )
+            ai_repo = SQLAlchemyAiRepository(db)
+            due = ai_repo.list_due_jobs(
+                limit=1, manual_only=cfg.automation_managed_schedules
             )
-            if not due_ids:
+            if not due:
                 return 0
-            ai_repo = get_ai_repo(db)
-            media_repo = get_media_repo(db)
-            provider_client = get_ai_provider_client()
-            image_svc = get_social_image_generation_service(
-                settings=cfg,
-                ai_repo=ai_repo,
-                media_repo=media_repo,
-                provider_client=provider_client,
-            )
-            svc = get_ai_generation_service(
-                settings=cfg,
-                ai_repo=ai_repo,
-                website_repo=get_website_repo(db),
-                content_repo=get_content_repo(db),
-                keyword_repo=get_keyword_approval_repo(db),
-                social_profile_repo=get_social_profile_repo(db),
-                editorial_repo=get_editorial_repo(db),
-                publishing_repo=get_publishing_repo(db),
-                activity_repo=get_activity_log_repo(db),
-                provider_client=provider_client,
-                image_generation_service=image_svc,
-            )
-            ran = 0
-            for job_id in due_ids:
-                svc.execute_job(job_id)
-                ran += 1
-            return ran
+            got = db.execute(
+                text("SELECT GET_LOCK(:name, 0)"),
+                {"name": "contenthub_ai_jobs_lock"},
+            ).scalar()
+            if got != 1:
+                return 0
+            try:
+                svc = _build_ai_generation_service(db, cfg)
+                results = svc.run_pending_jobs(limit=3)
+                return len(results)
+            finally:
+                with contextlib.suppress(SQLAlchemyError):
+                    db.execute(
+                        text("SELECT RELEASE_LOCK(:name)"),
+                        {"name": "contenthub_ai_jobs_lock"},
+                    )
 
     logger.info("Deferred AI generation job loop started (poll=5s)")
     while True:

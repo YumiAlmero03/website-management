@@ -124,6 +124,9 @@ class AiRepositoryProtocol(Protocol):
     def list_due_jobs(
         self, *, now: datetime | None = None, limit: int = 20, manual_only: bool = False
     ) -> list[AiGenerationJob]: ...
+    def get_next_queued_article_job(
+        self, *, now: datetime | None = None, exclude_job_id: int | None = None
+    ) -> AiGenerationJob | None: ...
     def claim_job(self, job_id: int, *, worker_id: str) -> AiGenerationJob | None: ...
     def count_processing_jobs(self) -> int: ...
     def recover_stale_jobs(self, *, stale_minutes: int) -> list[AiGenerationJob]: ...
@@ -701,6 +704,33 @@ class SQLAlchemyAiRepository:
         if manual_only:
             stmt = stmt.where(AiGenerationJob.trigger_type != "auto_scan")
         return list(self.db.execute(stmt).scalars().all())
+
+    def get_next_queued_article_job(
+        self, *, now: datetime | None = None, exclude_job_id: int | None = None
+    ) -> AiGenerationJob | None:
+        current = (now or utc_now_naive()).replace(tzinfo=None)
+        stmt = (
+            select(AiGenerationJob)
+            .where(
+                AiGenerationJob.job_type == "article_generation",
+                AiGenerationJob.job_payload_json["automation_run_id"].as_integer().is_(None),
+                or_(
+                    AiGenerationJob.status == "queued",
+                    (AiGenerationJob.status == "deferred")
+                    & or_(
+                        AiGenerationJob.next_retry_at.is_(None),
+                        AiGenerationJob.next_retry_at <= current,
+                        AiGenerationJob.defer_reason.ilike("%waiting for the current AI job%"),
+                        AiGenerationJob.defer_reason.ilike("%Concurrent AI generation limit%"),
+                    ),
+                ),
+            )
+            .order_by(AiGenerationJob.id.asc())
+            .limit(1)
+        )
+        if exclude_job_id is not None:
+            stmt = stmt.where(AiGenerationJob.id != exclude_job_id)
+        return self.db.execute(stmt).scalar_one_or_none()
 
     def claim_job(self, job_id: int, *, worker_id: str) -> AiGenerationJob | None:
         stmt = (

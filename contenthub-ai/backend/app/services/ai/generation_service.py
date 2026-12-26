@@ -2992,20 +2992,31 @@ class AiGenerationService:
         *,
         worker_id: str | None = None,
         automation_run_id: int | None = None,
+        trigger_next: bool = True,
     ) -> AiGenerationJobResponse:
         current = self.ai_repo.get_job_by_id(job_id)
         if current is None:
             raise NotFoundError(f"AI job #{job_id} not found.")
         if (current.job_payload_json or {}).get("automation_run_id") != automation_run_id:
             raise ConflictError(f"Manage AI job #{job_id} from the Automation page.")
+        terminal_statuses = {"completed", "partially_completed", "failed", "verification_required"}
+        is_article_job = current.job_type == "article_generation"
         if not self.settings.automation_managed_schedules:
-            return self._execute_job(job_id, worker_id=worker_id)
+            result = self._execute_job(job_id, worker_id=worker_id)
+            if trigger_next and is_article_job and result.status in terminal_statuses:
+                self.dispatch_next_queued_article_job(exclude_job_id=job_id)
+            return result
         limit = min(
             self.settings.automation_max_ai_jobs, self.settings.resource_max_concurrent_generation
         )
+        result: AiGenerationJobResponse | None = None
         with resource_slot(self.settings.resolved_storage_root, "ai", limit) as acquired:
             if acquired:
-                return self._execute_job(job_id, worker_id=worker_id)
+                result = self._execute_job(job_id, worker_id=worker_id)
+        if result is not None:
+            if trigger_next and is_article_job and result.status in terminal_statuses:
+                self.dispatch_next_queued_article_job(exclude_job_id=job_id)
+            return result
         current = self.ai_repo.get_job_by_id(job_id, for_update=True)
         if current is None:
             self.ai_repo.rollback()
@@ -3058,7 +3069,7 @@ class AiGenerationService:
                         "defer_reason": (
                             "Queued — waiting for the current AI job to finish."
                         ),
-                        "next_retry_at": utc_now_naive() + timedelta(seconds=30),
+                        "next_retry_at": utc_now_naive() + timedelta(seconds=5),
                     },
                 )
                 assert deferred is not None
@@ -4058,17 +4069,83 @@ class AiGenerationService:
             notes=f"Generation failed in job #{claimed.id}",
         )
 
+    def dispatch_next_queued_article_job(
+        self, *, exclude_job_id: int | None = None
+    ) -> int | None:
+        """Check the AI generation queue for the next waiting article and start it immediately."""
+        get_next = getattr(self.ai_repo, "get_next_queued_article_job", None)
+        if get_next is None:
+            return None
+        ok_rg, _ = self._guardian_allows()
+        if not ok_rg:
+            return None
+        limit = (
+            min(
+                self.settings.automation_max_ai_jobs,
+                self.settings.resource_max_concurrent_generation,
+            )
+            if self.settings.automation_managed_schedules
+            else self.settings.resource_max_concurrent_generation
+        )
+        if self.ai_repo.count_processing_jobs() >= limit:
+            return None
+        next_job = get_next(exclude_job_id=exclude_job_id)
+        if next_job is None:
+            return None
+        if next_job.status == "deferred" or next_job.next_retry_at is not None:
+            self.ai_repo.update_job(
+                next_job.id,
+                {
+                    "status": "queued",
+                    "defer_reason": None,
+                    "next_retry_at": None,
+                },
+            )
+        logger.info(
+            "Starting next queued article generation job #%s after previous job finished",
+            next_job.id,
+            extra={
+                "structured_extra": {
+                    "next_job_id": next_job.id,
+                    "exclude_job_id": exclude_job_id,
+                    "website_id": next_job.website_id,
+                }
+            },
+        )
+        try:
+            self.dispatcher(next_job.id)
+        except Exception as exc:
+            logger.warning(
+                "Could not dispatch next queued article job #%s (%s): %s",
+                next_job.id,
+                type(exc).__name__,
+                exc,
+            )
+            return None
+        return next_job.id
+
     def run_pending_jobs(self, *, limit: int = 10) -> list[AiGenerationJobResponse]:
         self.ai_repo.recover_stale_jobs(stale_minutes=self.settings.ai_job_stale_timeout_minutes)
         due = self.ai_repo.list_due_jobs(
             limit=limit, manual_only=self.settings.automation_managed_schedules
         )
         results: list[AiGenerationJobResponse] = []
+        finished_article_job = False
         for job in due:
             ok_rg, _ = self._guardian_allows()
             if not ok_rg:
                 break
-            results.append(self.execute_job(job.id))
+            res = self.execute_job(job.id, trigger_next=False)
+            results.append(res)
+            if job.job_type == "article_generation" and res.status in {
+                "completed",
+                "partially_completed",
+                "failed",
+                "verification_required",
+            }:
+                finished_article_job = True
+        if finished_article_job:
+            self.dispatch_next_queued_article_job()
         return results
 
     def list_jobs(

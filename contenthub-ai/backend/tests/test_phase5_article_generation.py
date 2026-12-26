@@ -828,3 +828,41 @@ def test_article_regeneration_replaces_existing_draft_bypasses_cache_and_blocks_
                 dispatch=False,
                 force_regenerate=True,
             )
+
+
+def test_completed_article_generation_immediately_dispatches_next_queued_article() -> None:
+    from datetime import timedelta
+
+    service, ai_repo, _editorial_repo, _provider = _service()
+    dispatched: list[int] = []
+    service.dispatcher = dispatched.append
+
+    first = _enqueue(service)
+    # Add a second waiting article job that was previously deferred for concurrency
+    second = SimpleNamespace(
+        id=99,
+        website_id=7,
+        job_type="article_generation",
+        status="deferred",
+        defer_reason="Queued — waiting for the current AI job to finish.",
+        next_retry_at=utc_now_naive() + timedelta(seconds=25),
+        job_payload_json={"article_id": 4},
+    )
+    ai_repo.jobs[second.id] = second
+    ai_repo.get_next_queued_article_job = lambda *, now=None, exclude_job_id=None: (
+        second if exclude_job_id != second.id and second.status in {"queued", "deferred"} else None
+    )
+
+    result = service.execute_job(first.id)
+
+    assert result.status == "completed"
+    assert dispatched == [99]
+    assert second.status == "queued"
+    assert second.defer_reason is None
+    assert second.next_retry_at is None
+
+    # When Resource Guardian blocks, no next queued article is dispatched.
+    dispatched.clear()
+    service._guardian_allows = lambda: (False, "High CPU")
+    assert service.dispatch_next_queued_article_job(exclude_job_id=first.id) is None
+    assert dispatched == []
