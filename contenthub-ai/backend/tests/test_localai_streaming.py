@@ -68,6 +68,24 @@ def test_slow_generation_stream_preserves_usage_and_json(monkeypatch: pytest.Mon
     assert result.total_measured_tokens == 3012
 
 
+def test_openrouter_transport_uses_remote_timeout_and_no_local_template(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def send(request: httpx.Request) -> httpx.Response:
+        assert request.extensions["timeout"]["connect"] == 10
+        assert request.extensions["timeout"]["read"] == 150
+        assert "chat_template_kwargs" not in json.loads(request.content)
+        assert request.headers["X-Title"] == "ContentHub AI"
+        return httpx.Response(200, json={"choices": [{"message": {"content": '{"ok":true}'}}]})
+
+    client = httpx.Client
+    monkeypatch.setattr(
+        httpx, "Client", lambda **kw: client(transport=httpx.MockTransport(send), **kw)
+    )
+    target = {**TARGET, "base_url": "https://openrouter.ai/api/v1"}
+    assert LocalAiProvider().evaluate_blog_context(**target).raw_text == '{"ok":true}'
+
+
 @pytest.mark.parametrize("mode", ["reject", "ignore"])
 def test_stream_compatibility_with_json_only_servers(
     monkeypatch: pytest.MonkeyPatch,

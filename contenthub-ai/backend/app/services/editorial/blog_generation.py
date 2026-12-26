@@ -28,6 +28,7 @@ from app.services.ai.prompt_log import (
     redact_ai_log_text,
     start_ai_prompt_log,
 )
+from app.services.ai.provider_runtime import PROVIDER_NAMES, generate_structured
 from app.services.ai.token_tracker import estimate_tokens_from_text, resolve_usage_fields
 from app.services.editorial.blog_article import (
     BLOG_SYSTEM_PROMPT,
@@ -409,7 +410,8 @@ class BlogGenerationWorkflow:
         state = dict(getattr(article, "blog_generation_json", None) or {})
         ending = payload.get("ending_section") or state.get("ending_section") or "conclusion"
         state.update({"attempted": True, "ending_section": ending})
-        requests = (job.result_summary_json or {}).get("gemini_requests", 0)
+        summary = job.result_summary_json or {}
+        requests = summary.get("generation_requests", summary.get("gemini_requests", 0))
         if requests:
             return self._finish(
                 job,
@@ -417,9 +419,10 @@ class BlogGenerationWorkflow:
                 topic,
                 state,
                 [
-                    "The Gemini request was interrupted. Review the draft or use Fix with AI.",
+                    "The generation request was interrupted. Review the draft or use Fix with AI.",
                 ],
                 requests=requests,
+                provider_type=summary.get("provider_type", "gemini"),
             )
 
         seo_title, title, primary, supporting = selected_blog_titles(article, topic)
@@ -496,10 +499,6 @@ class BlogGenerationWorkflow:
 
         try:
             provider, api_key = self.service._resolve_provider_and_key(job.ai_provider_id)
-            if getattr(provider, "provider_type", "gemini") != "gemini":
-                provider, api_key = self.service._resolve_provider_and_key(
-                    self.service._pick_blog_provider(None).id
-                )
         except AiError as exc:
             return self._finish(job, article, topic, state, [str(exc)])
 
@@ -620,6 +619,11 @@ class BlogGenerationWorkflow:
             or not self._matches(job, current_article, current_topic)
         ):
             return self._changed(job)
+        request_info = {
+            "provider_type": provider.provider_type,
+            "generation_requests": 1,
+            "gemini_requests": int(provider.provider_type == "gemini"),
+        }
         self.ai_repo.update_job(
             job.id,
             {
@@ -627,7 +631,7 @@ class BlogGenerationWorkflow:
                 "result_summary_json": {
                     "stage": "generating",
                     "progress": 35,
-                    "gemini_requests": 1,
+                    **request_info,
                 },
             },
         )
@@ -658,18 +662,17 @@ class BlogGenerationWorkflow:
         try:
             log_session.step(
                 "request_sent",
-                f"Sending article generation request to Gemini "
+                f"Sending article generation request to {provider.selected_model} "
                 f"(timeout {provider.request_timeout_seconds}s).",
             )
-            result = self.service.provider_client.generate_structured(
+            result = generate_structured(
+                self.settings, provider, self.service.provider_client,
                 api_key=api_key,
-                model_name=provider.selected_model,
                 system_instruction=system_prompt,
                 user_prompt=user_prompt,
                 response_schema=output_model.model_json_schema(),
                 temperature=provider.default_temperature,
                 max_output_tokens=output_tokens,
-                timeout_seconds=provider.request_timeout_seconds,
                 allow_retries=False,
             )
             log_session.step(
@@ -679,7 +682,8 @@ class BlogGenerationWorkflow:
             generated, issues = self._parse(result.raw_text, output_model)
             if result.completion_status not in {None, "completed"}:
                 issues.append(
-                    f"Gemini returned an incomplete article ({result.completion_status})."
+                    f"{PROVIDER_NAMES[provider.provider_type]} returned an incomplete "
+                    f"article ({result.completion_status})."
                 )
             if generated is not None:
                 issues.extend(
@@ -706,7 +710,7 @@ class BlogGenerationWorkflow:
                         "result_summary_json": {
                             "stage": "generating_images",
                             "progress": 80,
-                            "gemini_requests": 1,
+                            **request_info,
                             "image_requests": image_requests,
                         },
                     },
@@ -726,6 +730,7 @@ class BlogGenerationWorkflow:
                                 "accurate to the topic, and free of logos or watermarks."
                             ),
                             image_context="inline editorial article image",
+                            task_type="blog_image_generation",
                             alt_text=alt_text,
                         )
                         generated = generated.model_copy(
@@ -747,7 +752,7 @@ class BlogGenerationWorkflow:
                                 "result_summary_json": {
                                     "stage": "generating_images",
                                     "progress": 80 + image_requests * 5,
-                                    "gemini_requests": 1,
+                                    **request_info,
                                     "image_requests": image_requests,
                                 },
                             },
@@ -790,6 +795,7 @@ class BlogGenerationWorkflow:
             issues,
             generated=generated,
             requests=1,
+            provider_type=provider.provider_type,
             usage=usage,
             seo_title=seo_title,
             blog_title=title,
@@ -903,14 +909,14 @@ class BlogGenerationWorkflow:
             cleaned = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", raw_text.strip())
             output = json.loads(cleaned)
         except json.JSONDecodeError:
-            return None, ["Gemini returned incomplete or invalid structured JSON."]
+            return None, ["The model returned incomplete or invalid structured JSON."]
         if not isinstance(output, dict):
-            return None, ["Gemini did not return the required article JSON object."]
+            return None, ["The model did not return the required article JSON object."]
         try:
             return output_model.model_validate(output), []
         except ValidationError as exc:
             issues = [
-                f"Gemini response field {'.'.join(map(str, issue['loc']))}: {issue['msg']}."
+                f"Model response field {'.'.join(map(str, issue['loc']))}: {issue['msg']}."
                 for issue in exc.errors()
             ]
             fields = {
@@ -973,7 +979,7 @@ class BlogGenerationWorkflow:
         invalid_refs = set(generated.references_used) - set(reference_urls)
         if invalid_refs:
             issues.append(
-                f"Gemini listed unverified research URLs: {', '.join(sorted(invalid_refs))}."
+                f"The model listed unverified research URLs: {', '.join(sorted(invalid_refs))}."
             )
         if reference_urls and not generated.references_used:
             issues.append(
@@ -1072,6 +1078,7 @@ class BlogGenerationWorkflow:
         preflight: bool = False,
         awaiting_source_update: bool = False,
         requests: int = 0,
+        provider_type: str | None = None,
         generated: BlogArticleOutput | None = None,
         usage: dict[str, Any] | None = None,
         seo_title: str | None = None,
@@ -1224,7 +1231,9 @@ class BlogGenerationWorkflow:
                 "result_summary_json": {
                     "stage": review_status if review_messages else "completed",
                     "progress": 100,
-                    "gemini_requests": requests,
+                    "provider_type": provider_type,
+                    "generation_requests": requests,
+                    "gemini_requests": requests if provider_type == "gemini" else 0,
                     "image_requests": image_requests,
                     "validation_issues": issues,
                     "banned_word_violations": violations or [],

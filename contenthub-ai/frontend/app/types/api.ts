@@ -754,6 +754,24 @@ export interface SocialProfileItem {
   updated_at: string
 }
 
+export interface AiFunctionOption {
+  provider_id: number
+  name: string
+  provider_type: string
+  model: string
+}
+
+export interface AiFunction {
+  key: string
+  group: string
+  label: string
+  description: string
+  automatic: string
+  provider_types: string[]
+  provider_id: number | null
+  options: AiFunctionOption[]
+}
+
 export interface AiProviderModelInfo {
   name: string
   display_name: string
@@ -816,6 +834,7 @@ export interface AiProviderModelsResponse {
 
 export interface LocalAiHealthResponse {
   enabled: boolean
+  provider_type?: 'localai' | 'openrouter'
   source: 'database' | 'environment' | 'unconfigured'
   reachable: boolean
   ready: boolean

@@ -14,14 +14,22 @@ from app.models.ai_provider import AiProvider
 from app.models.ai_response_cache import AiResponseCache
 from app.models.base import utc_now_naive
 from app.models.prompt_template import PromptTemplate, PromptTemplateRevision
+from app.models.setting import ApplicationSetting
 from app.models.website_knowledge_profile import (
     WebsiteKnowledgeProfile,
     WebsiteKnowledgeProfileRevision,
 )
+from app.repositories.settings_repo import SQLAlchemySettingsRepository
+
+FUNCTION_ASSIGNMENTS_KEY = "ai.function_providers"
 
 
 class AiRepositoryProtocol(Protocol):
     # Providers
+    def get_function_assignments(self) -> dict[str, int]: ...
+    def save_function_assignments(
+        self, assignments: dict[str, int], *, user_id: int | None
+    ) -> None: ...
     def list_providers(self) -> list[AiProvider]: ...
     def get_provider_by_id(self, provider_id: int) -> AiProvider | None: ...
     def get_provider_by_name(self, name: str) -> AiProvider | None: ...
@@ -147,6 +155,44 @@ class AiRepositoryProtocol(Protocol):
 class SQLAlchemyAiRepository:
     def __init__(self, db: Session) -> None:
         self.db = db
+
+    def get_function_assignments(self) -> dict[str, int]:
+        value = self.db.scalar(
+            select(ApplicationSetting.value_json).where(
+                ApplicationSetting.setting_key == FUNCTION_ASSIGNMENTS_KEY
+            )
+        )
+        return dict(value) if isinstance(value, dict) else {}
+
+    def save_function_assignments(
+        self, assignments: dict[str, int], *, user_id: int | None
+    ) -> None:
+        SQLAlchemySettingsRepository(self.db).upsert(
+            key=FUNCTION_ASSIGNMENTS_KEY,
+            category="ai",
+            value_json=assignments,
+            encrypted_value=None,
+            is_secret=False,
+            description="AI configuration IDs selected for individual functions.",
+            updated_by=user_id,
+        )
+
+    def default_research_provider(self) -> AiProvider | None:
+        return self.db.scalar(
+            select(AiProvider)
+            .where(
+                AiProvider.provider_type.in_(("openrouter", "localai")),
+                AiProvider.is_active.is_(True),
+                AiProvider.generation_enabled.is_(True),
+                AiProvider.selected_model != "",
+            )
+            .order_by(
+                (AiProvider.provider_type == "openrouter").desc(),
+                AiProvider.is_default.desc(),
+                AiProvider.id.asc(),
+            )
+            .limit(1)
+        )
 
     # --------------------------------------------------------------------------
     # Providers
@@ -700,7 +746,10 @@ class SQLAlchemyAiRepository:
             summary = job.result_summary_json or {}
             article_request_started = (
                 job.job_type == "article_generation"
-                and (summary.get("gemini_requests") or summary.get("correction_request_started"))
+                and (
+                    summary.get("generation_requests") or summary.get("gemini_requests")
+                    or summary.get("correction_request_started")
+                )
             )
             if article_request_started or job.attempt_count < job.max_attempts:
                 job.status = "deferred"

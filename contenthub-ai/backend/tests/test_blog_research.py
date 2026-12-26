@@ -16,6 +16,7 @@ from app.services.editorial.blog_research import BlogResearchResult, BlogResearc
 NOW = datetime(2026, 12, 7, 2, tzinfo=UTC)
 LOCALAI = SimpleNamespace(
     id=9,
+    provider_type="localai",
     base_url="http://localhost:8081/v1",
     selected_model="local-research",
     encrypted_api_key=None,

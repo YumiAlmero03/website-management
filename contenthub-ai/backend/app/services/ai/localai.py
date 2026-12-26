@@ -376,13 +376,15 @@ class LocalAiProvider:
         root = normalize_localai_base_url(base_url)
         url = f"{root}/v1{path}"
         timeout = kwargs.pop("timeout_seconds", 60)
+        # Preserve the short LocalAI connection check while allowing remote OpenRouter TLS.
+        openrouter = "openrouter.ai" in root.lower()
         client_timeout = (
             timeout
             if isinstance(timeout, httpx.Timeout)
-            else httpx.Timeout(timeout, connect=min(float(timeout), 10.0))
+            else httpx.Timeout(timeout, connect=min(float(timeout), 10.0 if openrouter else 3.0))
         )
         headers = dict(kwargs.get("headers") or {})
-        if "openrouter.ai" in root.lower():
+        if openrouter:
             headers.setdefault("X-Title", "ContentHub AI")
             kwargs["headers"] = headers
         with httpx.Client(

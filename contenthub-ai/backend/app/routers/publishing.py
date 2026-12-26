@@ -127,6 +127,25 @@ def complete_profile_oauth(
 
 
 @router.post(
+    "/social-profiles/{profile_id}/refresh-targets",
+    response_model=SocialProfileConnectionResponse,
+)
+def refresh_profile_targets(
+    profile_id: int,
+    request: Request,
+    response: Response,
+    admin: Annotated[AuthenticatedSession, Depends(require_csrf)],
+    service: Annotated[
+        PublishingConnectionService, Depends(get_publishing_connection_service)
+    ],
+) -> SocialProfileConnectionResponse:
+    response.headers["Cache-Control"] = "no-store"
+    return service.refresh_facebook_pages(
+        profile_id, user_id=admin.user.id, ip_address=extract_client_ip(request),
+    )
+
+
+@router.post(
     "/social-profiles/{profile_id}/select-target",
     response_model=SocialProfileConnectionResponse,
 )

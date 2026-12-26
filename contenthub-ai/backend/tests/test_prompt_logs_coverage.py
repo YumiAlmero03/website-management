@@ -459,7 +459,7 @@ def test_content_source_blog_category_keyword_research_and_editorial_log(
         "blog_category_classification",
         "blog_keyword_research",
         "blog_topic_similarity",
-        "planned_keyword_generation",
+        "planned_keyword_preparation",
     }.issubset(logged_tasks)
     for entry in captured:
         stages = [ev["stage"] for ev in (entry.get("events") or [])]
@@ -531,6 +531,10 @@ def test_resolve_prompt_log_source_page_maps_all_ai_routes() -> None:
         == "/content-library/99"
     )
     assert resolve_prompt_log_source_page("keyword_refinement", website_id=4) == "/websites/4"
+    assert resolve_prompt_log_source_page("blog_image_generation") == "/website-blogs"
+    assert resolve_prompt_log_source_page("planned_keyword_preparation", website_id=4) == (
+        "/websites/4"
+    )
     assert resolve_prompt_log_source_page("content_source_extraction") == "/content-sources"
     assert resolve_prompt_log_source_page("blog_keyword_research", website_id=4) == (
         "/blog-generation"

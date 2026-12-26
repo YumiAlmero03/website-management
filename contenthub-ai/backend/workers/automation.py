@@ -14,7 +14,12 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.config import Settings, get_settings
 from app.core.logging import configure_logging, get_logger
 from app.database import get_session_factory, reset_engine
-from app.services.automation import dispatch_maintenance, dispatch_once, run_worker_once
+from app.services.automation import (
+    dispatch_due_article_publications,
+    dispatch_maintenance,
+    dispatch_once,
+    run_worker_once,
+)
 from app.services.monitoring.cron import CronOutcome, track_run
 
 logger = get_logger("automation.worker")
@@ -34,6 +39,8 @@ def serve_worker(settings: Settings) -> None:
         delay = settings.automation_worker_poll_seconds
         while not stop.is_set():
             try:
+                if publishing:
+                    dispatch_due_article_publications(settings, get_session_factory())
                 worked = run_worker_once(
                     settings,
                     get_session_factory(),

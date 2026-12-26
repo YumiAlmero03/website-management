@@ -204,7 +204,7 @@ export const SIDEBAR_MODULES: readonly NavModuleItem[] = [
     phase: 3,
     implemented: true,
     section: 'system',
-    description: 'Google Gemini API settings, prompt templates, token optimization, and cache.',
+    description: 'Choose Gemini, OpenRouter or LocalAI for each AI function and manage prompts and usage.',
     plannedCapabilities: [
       'Official Google Gen AI SDK with dynamic model selection (free-tier Flash/Flash-Lite preferred)',
       'Daily request and token quota protection (never auto-switches to paid tiers)',

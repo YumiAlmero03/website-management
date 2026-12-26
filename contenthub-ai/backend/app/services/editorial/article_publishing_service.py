@@ -983,6 +983,10 @@ class ArticlePublishingService:
             if available_at is not None
             else now
         )
+        if not managed and available_at is None and requested_status == "publish":
+            reserved_at = self._reserved_medium_publish_at(article, profile)
+            if reserved_at is not None and reserved_at > now:
+                target_available = reserved_at
         scheduling_later = target_available > now
         native_schedule = requested_status == "schedule"
         if native_schedule and not scheduling_later:
@@ -1012,7 +1016,7 @@ class ArticlePublishingService:
         if native_schedule and match_schedule:
             native_schedule = False
             requested_status = "publish"
-        scheduled = native_schedule or managed or match_schedule
+        scheduled = native_schedule or managed or match_schedule or scheduling_later
         records = self.editorial_repo.list_publication_records(article_id)
         if any(
             record.profile_id == profile_id and record.status == "reconciliation_required"
@@ -1165,11 +1169,52 @@ class ArticlePublishingService:
             notice=(
                 "WordPress.com will schedule this approved article at the selected time."
                 if native_schedule
+                else "Queued for automatic publication at its planned post date."
+                if scheduling_later and not managed
                 else "Publication scheduled for the approved revision."
                 if scheduling_later
                 else "Publication queued; the background worker will use the selected CMS API."
             ),
         )
+
+    def _reserved_medium_publish_at(self, article: Any, profile: Any) -> datetime | None:
+        get_topic = getattr(self.editorial_repo, "get_topic", None)
+        topic = (
+            get_topic(article.website_id, article.topic_id)
+            if get_topic and getattr(article, "topic_id", None)
+            else getattr(article, "topic", None)
+        )
+        medium_id = getattr(topic, "medium_id", None) if topic is not None else None
+        if not medium_id:
+            return None
+        if profile.platform == "telegraph" and any(
+            row.profile_id == profile.id and row.status == "published"
+            for row in self.editorial_repo.list_publication_records(article.id)
+        ):
+            return None
+        candidates: list[datetime] = []
+        reservation_id = getattr(topic, "reservation_id", None)
+        medium_repo = getattr(self.medium_service, "repo", None) if self.medium_service else None
+        if reservation_id and medium_repo is not None and hasattr(medium_repo, "reservation"):
+            reservation = medium_repo.reservation(medium_id, reservation_id)
+            if (
+                reservation is not None
+                and getattr(reservation, "status", None) in {"planned", "reserved"}
+                and getattr(reservation, "scheduled_at", None) is not None
+            ):
+                candidates.append(reservation.scheduled_at)
+        target_publish_at = getattr(topic, "target_publish_at", None)
+        if target_publish_at is not None:
+            candidates.append(target_publish_at)
+        normalized = [
+            (
+                ts.astimezone(UTC).replace(tzinfo=None)
+                if getattr(ts, "tzinfo", None)
+                else ts
+            ).replace(microsecond=0)
+            for ts in candidates
+        ]
+        return max(normalized) if normalized else None
 
     @staticmethod
     def _revision(article: Any, *, website_blog: bool = False) -> str:

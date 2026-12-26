@@ -25,6 +25,7 @@ import {
   getEligibilityStatusMeta,
 } from '~/utils/ai'
 import { extractErrorMessage, formatDateTime } from '~/utils/format'
+import { facebookNames, filterFacebookPages } from '~/utils/facebookPages'
 
 const route = useRoute()
 const router = useRouter()
@@ -52,6 +53,7 @@ const oauthForm = ref({
   app_id: '',
   app_secret: '',
   redirect_uri: '',
+  includeBusinessPages: false,
 })
 const startingOauth = ref(false)
 const showOauthSecret = ref(false)
@@ -74,6 +76,19 @@ const targetModalOpen = ref(false)
 const targetConn = ref<SocialProfileConnectionItem | null>(null)
 const selectedTargetId = ref('')
 const savingTarget = ref(false)
+const refreshingPages = ref(false)
+const pageSearch = ref('')
+const portfolioFilter = ref('')
+const targetError = ref('')
+const portfolios = computed(() => facebookNames(targetConn.value?.metadata.facebook_portfolios))
+const targetWarnings = computed(() => facebookNames(targetConn.value?.metadata.facebook_page_warnings))
+const visibleTargets = computed(() => {
+  const conn = targetConn.value
+  if (!conn) return []
+  if (conn.platform_key !== 'facebook') return conn.available_targets
+  return filterFacebookPages(conn.available_targets, portfolioFilter.value, pageSearch.value)
+})
+const selectedTarget = computed(() => visibleTargets.value.find(t => t.target_id === selectedTargetId.value))
 
 const platformOptions = computed(() => {
   const seen = new Map<string, string>()
@@ -191,13 +206,16 @@ async function handleOAuthCallbackIfPresent() {
     if (import.meta.client) {
       sessionStorage.removeItem(OAUTH_STORAGE_KEY)
     }
+    const choosePage = updated.platform_key === 'facebook' && updated.connection_status === 'configured'
     toast.add({
       title: updated.connection_status === 'error' ? 'OAuth authorization failed' : 'OAuth connected',
-      description: updated.last_error_message || `${updated.platform_display_name} connected successfully.`,
+      description: updated.last_error_message || (choosePage ? 'Choose a Facebook Page to finish connecting.' : `${updated.platform_display_name} connected successfully.`),
       color: updated.connection_status === 'error' ? 'error' : 'success',
     })
     await router.replace({ path: '/connected-accounts', query: {} })
-    await loadAll()
+    if (choosePage || (updated.connection_status === 'connected' && updated.metadata.include_business_pages)) {
+      openTargetModal(updated)
+    }
   }
   catch (err) {
     toast.add({
@@ -208,13 +226,14 @@ async function handleOAuthCallbackIfPresent() {
   }
 }
 
-function openOauthModal(conn: SocialProfileConnectionItem) {
+function openOauthModal(conn: SocialProfileConnectionItem, includeBusinessPages = conn.metadata.include_business_pages === true) {
   oauthTarget.value = conn
   const origin = import.meta.client ? window.location.origin : 'http://127.0.0.1:3100'
   oauthForm.value = {
     app_id: '',
     app_secret: '',
     redirect_uri: `${origin}/connected-accounts?oauth_callback=1`,
+    includeBusinessPages,
   }
   showOauthSecret.value = false
   oauthModalOpen.value = true
@@ -235,6 +254,9 @@ async function startOauthFlow() {
           app_id: oauthForm.value.app_id.trim() || null,
           app_secret: oauthForm.value.app_secret.trim() || null,
           redirect_uri: oauthForm.value.redirect_uri.trim() || null,
+          scopes: oauthTarget.value.platform_key === 'facebook' && oauthForm.value.includeBusinessPages
+            ? ['business_management']
+            : [],
         },
       },
     )
@@ -318,39 +340,75 @@ async function saveCredentials() {
 
 function openTargetModal(conn: SocialProfileConnectionItem) {
   targetConn.value = conn
-  selectedTargetId.value = conn.target_resource_id || conn.available_targets[0]?.target_id || ''
+  pageSearch.value = ''
+  portfolioFilter.value = ''
+  targetError.value = ''
+  selectedTargetId.value = conn.target_resource_id || (conn.platform_key === 'facebook' ? '' : conn.available_targets[0]?.target_id || '')
   targetModalOpen.value = true
 }
 
+function connectPortfolios() {
+  if (!targetConn.value) return
+  targetModalOpen.value = false
+  openOauthModal(targetConn.value, true)
+}
+
+async function refreshPages() {
+  const conn = targetConn.value
+  if (!conn || refreshingPages.value) return
+  refreshingPages.value = true
+  targetError.value = ''
+  try {
+    const updated = await request<SocialProfileConnectionItem>(
+      `/api/v1/social-profiles/${conn.social_profile_id}/refresh-targets`,
+      { method: 'POST' },
+    )
+    connections.value = connections.value.map(row => row.social_profile_id === updated.social_profile_id ? updated : row)
+    if (targetConn.value === conn) {
+      targetConn.value = updated
+      if (!portfolios.value.includes(portfolioFilter.value)) portfolioFilter.value = ''
+      if (!updated.available_targets.some(page => page.target_id === selectedTargetId.value)) selectedTargetId.value = ''
+    }
+    toast.add({ title: `Facebook returned ${updated.available_targets.length} Pages`, color: 'success' })
+  }
+  catch (err) {
+    if (targetConn.value === conn) targetError.value = extractErrorMessage(err, 'Could not refresh Pages. Reconnect with Facebook.')
+  }
+  finally {
+    refreshingPages.value = false
+  }
+}
+
 async function saveSelectedTarget() {
-  if (!targetConn.value || !selectedTargetId.value.trim()) {
+  if (!targetConn.value || !selectedTarget.value || refreshingPages.value) {
     return
   }
   savingTarget.value = true
-  const opt: TargetResourceOption | undefined = targetConn.value.available_targets.find(
-    (t) => t.target_id === selectedTargetId.value,
-  )
+  targetError.value = ''
+  const opt: TargetResourceOption = selectedTarget.value
   try {
-    await request<SocialProfileConnectionItem>(
+    const updated = await request<SocialProfileConnectionItem>(
       `/api/v1/social-profiles/${targetConn.value.social_profile_id}/select-target`,
       {
         method: 'POST',
         body: {
           target_resource_id: selectedTargetId.value.trim(),
-          target_resource_name: opt?.name || null,
+          target_resource_name: opt.name,
         },
       },
     )
-    toast.add({ title: 'Destination target updated', color: 'success' })
-    targetModalOpen.value = false
+    if (updated.platform_key === 'facebook' && updated.connection_status !== 'connected') {
+      targetConn.value = updated
+      targetError.value = updated.last_error_message || updated.eligibility_notes || 'Check your Page permissions in Meta Business Suite.'
+    }
+    else {
+      toast.add({ title: 'Destination target updated', color: 'success' })
+      targetModalOpen.value = false
+    }
     await loadAll()
   }
   catch (err) {
-    toast.add({
-      title: 'Target selection failed',
-      description: extractErrorMessage(err, 'Could not select destination resource.'),
-      color: 'error',
-    })
+    targetError.value = extractErrorMessage(err, 'Could not select destination resource.')
   }
   finally {
     savingTarget.value = false
@@ -711,7 +769,7 @@ onMounted(async () => {
               Credentials
             </UButton>
             <UButton
-              v-if="conn.available_targets.length > 0"
+              v-if="conn.available_targets.length > 0 || conn.metadata.can_refresh_facebook_pages"
               color="neutral"
               variant="outline"
               size="xs"
@@ -785,6 +843,16 @@ onMounted(async () => {
           <p class="text-slate-600 dark:text-slate-300">
             Enter your developer App/Client credentials (optional if already saved encrypted) and verify the callback URI matches your developer console allowlist.
           </p>
+          <label v-if="oauthTarget?.platform_key === 'facebook'" class="flex items-start gap-2 rounded-lg border border-slate-200 p-3 dark:border-slate-700">
+            <input v-model="oauthForm.includeBusinessPages" type="checkbox" class="mt-0.5">
+            <span>
+              <span class="block font-semibold">Include business portfolios</span>
+              <span class="mt-1 block leading-relaxed text-slate-600 dark:text-slate-300">
+                Requests Meta’s <code>business_management</code> permission to list owned and shared Pages.
+                Enable it in your Meta app first. When Facebook asks, allow each portfolio and the Pages you want.
+              </span>
+            </span>
+          </label>
           <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
               <label class="mb-1 block font-medium">App ID / Client ID</label>
@@ -938,24 +1006,54 @@ onMounted(async () => {
     <UModal v-model:open="targetModalOpen" :title="`Select Destination Target — ${targetConn?.platform_display_name || ''}`">
       <template #body>
         <form class="space-y-3 text-xs" @submit.prevent="saveSelectedTarget">
-          <div v-if="targetConn" class="space-y-2">
+          <div v-if="targetConn?.platform_key === 'facebook'" class="space-y-3">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="font-medium">{{ visibleTargets.length }} of {{ targetConn.available_targets.length }} Pages</span>
+              <UButton v-if="targetConn.metadata.can_refresh_facebook_pages" type="button" size="xs" color="neutral" variant="outline" :loading="refreshingPages" :disabled="savingTarget" @click="refreshPages">
+                <RefreshCw class="size-3.5" /> Refresh Pages
+              </UButton>
+            </div>
+            <div class="rounded-lg bg-slate-50 p-3 leading-relaxed dark:bg-slate-800">
+              <p v-if="!targetConn.metadata.include_business_pages">To see Pages owned by or shared with your businesses, authorize access to each portfolio.</p>
+              <p v-else>Missing a Page? Check your Page access in each business portfolio, then authorize the Page in Facebook.</p>
+              <button type="button" class="mt-1 font-medium text-teal-700 underline dark:text-teal-300" :disabled="refreshingPages || savingTarget" @click="connectPortfolios">
+                {{ targetConn.metadata.include_business_pages ? 'Review access with Connect OAuth' : 'Connect business portfolios' }}
+              </button>
+            </div>
+            <ul v-if="targetWarnings.length" role="alert" class="space-y-1 text-amber-700 dark:text-amber-300">
+              <li v-for="warning in targetWarnings" :key="warning">{{ warning }}</li>
+            </ul>
+            <div v-if="targetConn.available_targets.length" class="flex flex-col gap-2 sm:flex-row">
+              <UInput v-model="pageSearch" type="search" aria-label="Search Facebook Pages" placeholder="Search by Page, ID or portfolio" size="sm" class="min-w-0 flex-1" />
+              <select v-if="portfolios.length" v-model="portfolioFilter" aria-label="Business portfolio" class="h-8 rounded-md border border-slate-200 bg-white px-2 sm:max-w-[46%] dark:border-slate-700 dark:bg-slate-900">
+                <option value="">All portfolios and Pages</option>
+                <option v-for="name in portfolios" :key="name" :value="name">{{ name }}</option>
+              </select>
+            </div>
+            <p v-if="!visibleTargets.length" class="text-slate-500">{{ targetConn.available_targets.length ? 'No matching Pages. Try a different search or portfolio.' : 'Facebook returned no Pages for this account.' }}</p>
+          </div>
+          <div v-if="targetConn" class="max-h-[40vh] space-y-2 overflow-y-auto">
             <label
-              v-for="opt in targetConn.available_targets"
+              v-for="opt in visibleTargets"
               :key="opt.target_id"
               class="flex cursor-pointer items-start gap-2 rounded border border-slate-200 p-2.5 hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800/50"
             >
               <input v-model="selectedTargetId" type="radio" :value="opt.target_id" class="mt-0.5">
               <div class="min-w-0">
-                <p class="font-semibold text-slate-900 dark:text-slate-100">{{ opt.name }}</p>
-                <p class="font-mono text-[10px] text-slate-500">{{ opt.account_type }} · {{ opt.target_id }}</p>
+                <p class="break-words font-semibold text-slate-900 dark:text-slate-100">{{ opt.name }}</p>
+                <p class="font-mono text-[10px] text-slate-500">{{ opt.account_type === 'facebook_page' ? 'Page ID' : opt.account_type }} · {{ opt.target_id }}</p>
+                <p v-if="opt.account_type === 'facebook_page'" class="mt-0.5 break-words text-teal-700 dark:text-teal-300">
+                  {{ facebookNames(opt.metadata.business_portfolios).join(' · ') }}
+                </p>
               </div>
             </label>
           </div>
+          <p v-if="targetError" role="alert" class="text-rose-700 dark:text-rose-300">{{ targetError }}</p>
           <div class="flex justify-end gap-2 pt-2">
             <UButton type="button" color="neutral" variant="outline" size="xs" @click="targetModalOpen = false">
               Cancel
             </UButton>
-            <UButton type="submit" color="primary" size="xs" :loading="savingTarget">
+            <UButton type="submit" color="primary" size="xs" :loading="savingTarget" :disabled="!selectedTarget || refreshingPages">
               Confirm Target
             </UButton>
           </div>

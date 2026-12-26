@@ -162,7 +162,7 @@ async function generateKnowledgeProfile() {
   catch (err) {
     toast.add({
       title: 'Knowledge synthesis failed',
-      description: extractErrorMessage(err, 'Ensure a default Gemini API provider is configured.'),
+      description: extractErrorMessage(err, 'Check the website knowledge provider in AI Management.'),
       color: 'error',
     })
   }
@@ -262,7 +262,7 @@ onMounted(() => {
             Automated Social Draft Generation Rules
           </h2>
           <p class="mt-0.5 text-slate-500 dark:text-slate-400">
-            Controls whether incremental scans automatically queue Gemini draft jobs for newly discovered blog posts. Historical baseline imports never auto-trigger Gemini.
+            Automatically queue social drafts for newly discovered blog posts during incremental scans. Historical baseline imports never trigger generation.
           </p>
         </div>
         <UButton
@@ -377,7 +377,7 @@ onMounted(() => {
             @click="generateKnowledgeProfile"
           >
             <Sparkles class="mr-1 h-3.5 w-3.5 text-teal-600" />
-            Generate with Gemini
+            Generate with AI
           </UButton>
         </div>
       </div>
@@ -388,7 +388,7 @@ onMounted(() => {
       >
         <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0" />
         <span>
-          Core homepage, product, or policy pages changed since this profile was synthesized. Click <strong>Generate with Gemini</strong> manually when ready to update.
+          Core homepage, product, or policy pages changed since this profile was synthesized. Click <strong>Generate with AI</strong> when ready to update.
         </span>
       </div>
 

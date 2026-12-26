@@ -78,8 +78,8 @@ DEFAULT_PLATFORMS: tuple[dict[str, Any], ...] = (
             "requires_paid_api_ack": False,
             "rate_limit_summary": "Meta BUC Graph API dynamic quota; ~25-100 posts/day per Page.",
             "limitations_summary": (
-                "Facebook Pages only (personal profiles unsupported). Requires Page Access Token "
-                "from /me/accounts. App Review needed outside Admin/Dev/Tester roles."
+                "Publishing requires a Page access token. To find Pages owned by or shared "
+                "with a business portfolio, enable portfolio access in Connect OAuth."
             ),
             "notes": "Eligible Facebook Pages via official Meta Graph API.",
             "phase3_drafting": True,

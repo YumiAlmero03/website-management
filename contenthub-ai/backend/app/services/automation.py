@@ -453,6 +453,59 @@ class AutomationService:
                     count += 1
         return count
 
+    def _enqueue_due_article_publications(
+        self,
+        now: datetime,
+        *,
+        actor: str | None = None,
+        due_sites: list[int] | None = None,
+    ) -> int:
+        sites = (
+            due_sites
+            if due_sites is not None
+            else self.repo.article_publish_due_websites(now)
+        )
+        if not sites:
+            return 0
+        rule = self.repo.rule("article_publish")
+        if rule is None or not rule.enabled or rule.review_reason:
+            return 0
+        cooldown_since = now - timedelta(seconds=60)
+        count = 0
+        for site_id in sites:
+            if self.repo.recent_article_publish_failure(site_id, cooldown_since):
+                continue
+            if self._enqueue(
+                rule,
+                site_id,
+                now,
+                actor=actor or "schedule:due-article",
+                domain_action=True,
+            ):
+                count += 1
+        return count
+
+    def dispatch_due_article_publications(
+        self, *, actor: str | None = "schedule:due-article"
+    ) -> int:
+        if not self.settings.automation_managed_schedules:
+            return 0
+        now = utc_now_naive()
+        due_sites = self.repo.article_publish_due_websites(now)
+        if not due_sites:
+            return 0
+        control = self.repo.control(lock=True)
+        if control.paused:
+            self.repo.db.rollback()
+            return 0
+        now = utc_now_naive()
+        count = self._enqueue_due_article_publications(now, actor=actor, due_sites=due_sites)
+        if count:
+            self.repo.db.commit()
+        else:
+            self.repo.db.rollback()
+        return count
+
     def dispatch(self, *, actor: str | None = None, maintenance_only: bool = False) -> int:
         if not self.settings.automation_managed_schedules:
             return 0
@@ -470,6 +523,8 @@ class AutomationService:
                 rules = [rule for rule in rules if rule.kind in PUBLISH_KINDS]
             if rules:
                 count = self._prepare(rules, now, scheduled=True, actor=actor)
+            if not maintenance_only:
+                count += self._enqueue_due_article_publications(now, actor=actor)
         self.repo.db.commit()
         return count
 
@@ -607,6 +662,15 @@ class AutomationService:
 def dispatch_once(settings: Settings, session_factory: SessionFactory) -> int:
     with session_factory() as db:
         return AutomationService(settings, db).dispatch()
+
+
+def dispatch_due_article_publications(
+    settings: Settings, session_factory: SessionFactory
+) -> int:
+    if not settings.automation_managed_schedules:
+        return 0
+    with session_factory() as db:
+        return AutomationService(settings, db).dispatch_due_article_publications()
 
 
 def _retry_delay(attempt: int, retry_after: int | None = None) -> timedelta:

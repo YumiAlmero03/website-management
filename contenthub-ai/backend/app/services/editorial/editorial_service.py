@@ -65,12 +65,14 @@ from app.services.ai.banned_word_policy import (
     check_article,
 )
 from app.services.ai.exceptions import AiProviderNotConfiguredError
+from app.services.ai.function_routing import assigned_provider
 from app.services.ai.localai import (
     LocalAiProvider,
     LocalAiTopicSuggestion,
     normalize_localai_base_url,
 )
 from app.services.ai.prompt_log import classify_ai_log_status, start_ai_prompt_log
+from app.services.ai.provider_runtime import chat_config
 from app.services.content_approval_service import KeywordReuseService
 from app.services.editorial.blog_article import render_blog_body
 from app.services.editorial.blog_generation import BlogGenerationWorkflow
@@ -1395,6 +1397,16 @@ class EditorialService:
         eligible.sort(key=lambda entry: 0 if self._is_homepage_content(entry[0]) else 1)
         return eligible
 
+    def _providers_for(self, function: str) -> list[dict[str, Any]]:
+        selected = assigned_provider(self._ai_repository(), function)
+        if selected is None:
+            return self._localai_providers()
+        config = chat_config(self.settings, selected)
+        key = (normalize_localai_base_url(config["base_url"]), config["model_name"])
+        if key in getattr(self, "_dead_localai_keys", set()):
+            return []
+        return [config]
+
     def _localai_providers(self) -> list[dict[str, Any]]:
         ai_repo = self._ai_repository()
         configs: list[dict[str, Any]] = []
@@ -1507,7 +1519,7 @@ class EditorialService:
         dead_keys: set[tuple[str, str]] | None = getattr(self, "_dead_localai_keys", None)
         ai_repo = self._ai_repository()
         enc_key = getattr(self.settings, "app_encryption_key", "")
-        for cfg in self._localai_providers():
+        for cfg in self._providers_for(task_type):
             started = time.monotonic()
             log_session = start_ai_prompt_log(
                 ai_repo=ai_repo,
@@ -1523,7 +1535,7 @@ class EditorialService:
             )
             log_session.step(
                 "request_sent",
-                f"Sending prompt to LocalAI (timeout {cfg['timeout_seconds']}s).",
+                f"Sending prompt to {cfg['model_name']} (timeout {cfg['timeout_seconds']}s).",
                 detail=f"Endpoint: {cfg['base_url']}",
             )
             items = client.generate_topics(
@@ -1590,7 +1602,7 @@ class EditorialService:
         existing_terms: set[str],
         restricted: set[str],
     ) -> tuple[list[LocalAiTopicSuggestion], str | None]:
-        if needed <= 0 or not self._localai_providers():
+        if needed <= 0:
             return [], None
         seeds = [
             *(getattr(site, "planned_keyword_bank", None) or []),
@@ -1632,7 +1644,7 @@ class EditorialService:
         *,
         suggested_keyphrases: list[str] | None = None,
     ) -> dict[int, LocalAiTopicSuggestion]:
-        if not targets or not self._localai_providers():
+        if not targets:
             return {}
         is_editorial = getattr(medium, "category", "editorial") == "editorial"
         schema = (
@@ -1641,8 +1653,6 @@ class EditorialService:
         results: dict[int, LocalAiTopicSuggestion] = {}
         chunk_size = 3
         for start_idx in range(0, min(len(targets), 9), chunk_size):
-            if not self._localai_providers():
-                break
             chunk = targets[start_idx : start_idx + chunk_size]
             chunk_kps = (
                 suggested_keyphrases[start_idx : start_idx + chunk_size]
@@ -1681,7 +1691,7 @@ class EditorialService:
         source_items: list[Any] | None = None,
         seed_offset: int = 0,
     ) -> list[dict[str, Any]]:
-        if count <= 0 or not self._localai_providers():
+        if count <= 0:
             return []
         instructions = (medium.ai_instructions or medium.notes or "").strip()
         source_map = {src.id: src for src in (sources or [])}
@@ -1710,7 +1720,7 @@ class EditorialService:
         collected: list[dict[str, Any]] = []
         chunk_size = 3
         for chunk_start in range(0, len(entries), chunk_size):
-            providers = self._localai_providers()
+            providers = self._providers_for("editorial_random_ideas")
             if not providers:
                 break
             chunk = entries[chunk_start : chunk_start + chunk_size]
@@ -1741,7 +1751,7 @@ class EditorialService:
                 )
                 log_session.step(
                     "request_sent",
-                    f"Sending prompt to LocalAI (timeout {cfg['timeout_seconds']}s).",
+                    f"Sending prompt to {cfg['model_name']} (timeout {cfg['timeout_seconds']}s).",
                     detail=f"Endpoint: {cfg['base_url']}",
                 )
                 chunk_out = client.generate_random_topics(
@@ -4193,6 +4203,7 @@ class EditorialService:
                     topic.reservation_id,
                     new_publish_at,
                 )
+                self._sync_queued_publication_schedule(website_id, topic_id, new_publish_at)
             if data.get("status") in {"rejected", "archived"}:
                 self._mediums().transition_reservation(
                     topic.medium_id,
@@ -4812,6 +4823,47 @@ class EditorialService:
         except (AiProviderNotConfiguredError, ConflictError, ValidationAppError):
             return
 
+    def _sync_queued_publication_schedule(
+        self, website_id: int, topic_id: int, new_publish_at: datetime
+    ) -> None:
+        list_jobs = getattr(self.editorial_repo, "list_publication_jobs_for_article", None)
+        update_job = getattr(self.editorial_repo, "update_publication_job", None)
+        if list_jobs is None or update_job is None:
+            return
+        article = self.editorial_repo.get_article_for_topic(website_id, topic_id)
+        if article is None:
+            return
+        target = new_publish_at.replace(microsecond=0)
+        is_future = target > utc_now_naive()
+        get_record = getattr(
+            self.editorial_repo, "get_publication_record_by_idempotency_key", None
+        )
+        update_record = getattr(self.editorial_repo, "update_publication_record", None)
+        for job in list_jobs(article.id):
+            if job.status != "queued" or job.requested_status != "publish":
+                continue
+            result_json = dict(job.result_json or {})
+            if result_json.get("website_blog"):
+                continue
+            result_json["stage"] = "scheduled" if is_future else "queued"
+            result_json["scheduled_at"] = target.isoformat() if is_future else None
+            update_job(
+                job,
+                {"available_at": target, "result_json": result_json},
+                commit=False,
+            )
+            if get_record is not None and update_record is not None:
+                record = get_record(job.idempotency_key)
+                if record is not None and record.status == "queued":
+                    update_record(
+                        record,
+                        {
+                            "publication_type": "scheduled" if is_future else "immediate",
+                            "scheduled_at": target if is_future else None,
+                        },
+                        commit=False,
+                    )
+
     def _maybe_enqueue_article_auto_publish(
         self,
         article: EditorialArticle,
@@ -4878,7 +4930,7 @@ class EditorialService:
         generation = getattr(article, "blog_generation_json", None)
         if generation and self.ai_generation_service is not None:
             topic = self.editorial_repo.get_topic(website_id, article.topic_id)
-            if topic is not None:
+            if topic is not None and getattr(topic, "medium_id", None) is None:
                 if topic.status == "needs_review":
                     raise ValidationAppError("Resolve the Blog Planner issues before approval.")
                 issues = BlogGenerationWorkflow(self.ai_generation_service).validate_saved(
@@ -4890,6 +4942,8 @@ class EditorialService:
                         "blog_generation_json": {**generation, "issues": issues},
                     }, user_id=user_id)
                     raise ValidationAppError(" ".join(issues))
+                updates["blog_generation_json"] = {**generation, "issues": []}
+            elif topic is not None:
                 updates["blog_generation_json"] = {**generation, "issues": []}
         saved = self.editorial_repo.save_article(
             article,

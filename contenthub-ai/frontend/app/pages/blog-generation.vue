@@ -17,6 +17,7 @@ import type {
   BlogGenerationRow,
   BlogGenerationWeek,
 } from '~/types/blogGeneration'
+import { providerName } from '~/utils/aiFunctions'
 import { automationStatuses } from '~/utils/automation'
 import { buildCategoryFilterOptions, filterBlogRowsByCategory } from '~/utils/blogGeneration'
 import { extractErrorMessage, humanizeCategory } from '~/utils/format'
@@ -549,7 +550,7 @@ onBeforeUnmount(() => {
             </div>
             <div>
               <p class="text-xs text-muted">Research Provider</p>
-              <p>{{ auditRow.research_audit?.research_provider || 'localai' }} (Gemini not used for keyword research)</p>
+              <p>{{ providerName(auditRow.research_audit?.research_provider || '—') }}</p>
             </div>
           </div>
 
@@ -615,7 +616,7 @@ onBeforeUnmount(() => {
       <template #body>
         <div class="space-y-3 text-xs">
           <p class="text-muted">
-            Candidates returned by LocalAI that were rejected to prevent duplicate primary keywords,
+            Candidates rejected to prevent duplicate primary keywords,
             overlapping topics, banned words, or title rule violations.
           </p>
           <ul

@@ -13,7 +13,7 @@ from app.models.ai_provider import AiProvider
 from app.models.automation import AutomationJob
 from app.models.backlink_indexing import IndexingProviderConfiguration
 from app.models.base import ensure_utc, utc_now_naive
-from app.models.editorial import is_website_blog_topic
+from app.models.editorial import is_blog_planner_topic, is_website_blog_topic
 from app.models.website import Website
 from app.models.website_content import WebsiteContent
 from app.repositories.activity_log_repo import SQLAlchemyActivityLogRepository
@@ -31,6 +31,7 @@ from app.schemas.backlink_indexing import RunBacklinkIndexingRequest
 from app.schemas.keyword_approval import AiKeywordRefineRequest
 from app.schemas.medium import ManualTaskCreate, MediumResponse
 from app.services.ai.exceptions import AiProviderNotConfiguredError
+from app.services.ai.function_routing import assigned_provider, is_image_model
 from app.services.automation_plan import GLOBAL_KINDS, MEDIUM_KINDS, SOURCE_KINDS
 from app.services.backlink_indexing.backlink_bank_sync import (
     sync_backlink_bank_from_publications,
@@ -124,7 +125,7 @@ HANDLER_CATALOG = {
     ),
     "article_generate": HandlerDefinition(
         "Article generation",
-        "Generate drafts for approved editorial topics with Gemini.",
+        "Generate drafts for approved editorial topics using AI Management.",
     ),
     "article_seo": HandlerDefinition(
         "Article SEO checks",
@@ -279,6 +280,7 @@ class HandlerRegistry:
                 provider
                 for provider in self.ai_repo.list_providers()
                 if provider.provider_type == "gemini"
+                and not is_image_model(provider.selected_model)
                 and provider.is_active
                 and provider.generation_enabled
                 and provider.last_test_status == "connected"
@@ -287,6 +289,17 @@ class HandlerRegistry:
             ),
             None,
         )
+
+    def _writer(self, function: str) -> AiProvider | None:
+        try:
+            selected = assigned_provider(self.ai_repo, function)
+        except AiProviderNotConfiguredError:
+            return None
+        if selected is None:
+            return self._gemini()
+        if selected.last_test_status != "connected":
+            return None
+        return selected
 
     def readiness(self, kind: str, website_id: int | None) -> dict[str, Any]:
         handler = HANDLER_CATALOG.get(kind)
@@ -299,10 +312,10 @@ class HandlerRegistry:
         site = self.website_repo.get_by_id(website_id) if website_id else None
         if site is None or site.status != "active":
             return {"ready": False, "reason": "Select an active website."}
-        if kind == "article_generate" and not self._gemini():
+        if kind == "article_generate" and not self._writer("article_generation"):
             return {
                 "ready": False,
-                "reason": "Test and enable a free-first Gemini provider.",
+                "reason": "Test and enable the provider in AI Management.",
             }
         if kind == "article_publish":
             profiles = [
@@ -318,8 +331,8 @@ class HandlerRegistry:
         if kind == "social_drafts":
             if not site.initial_scan_completed:
                 return {"ready": False, "reason": "Complete the initial website scan first."}
-            if self._gemini() is None:
-                return {"ready": False, "reason": "Test and enable a free-first Gemini provider."}
+            if self._writer("social_generation") is None:
+                return {"ready": False, "reason": "Test and enable the provider in AI Management."}
             profiles = self.profile_repo.list_for_website(
                 website_id,
                 active_only=True,
@@ -387,8 +400,8 @@ class HandlerRegistry:
                     "ready": False,
                     "reason": "Verify a Google Search Console property integration first.",
                 }
-        if kind == "website_blog_prepare" and not self._gemini():
-            return {"ready": False, "reason": "Test and enable a free-first Gemini provider."}
+        if kind == "website_blog_prepare" and not self._writer("website_blog_generation"):
+            return {"ready": False, "reason": "Test and enable the provider in AI Management."}
         if kind in {"planned_keywords_generate", "website_blog_prepare"}:
             from app.services.editorial.blog_category_service import BlogCategoryService
             from app.services.editorial.blog_keyword_research import BlogKeywordResearchService
@@ -401,10 +414,18 @@ class HandlerRegistry:
                         "Websites > Settings & Brand Profile > Blog Generation."
                     ),
                 }
-            if BlogKeywordResearchService(self.db, self.settings)._resolve_localai_config() is None:
+            function = (
+                "planned_keyword_generation" if kind == "planned_keywords_generate"
+                else "blog_keyword_research"
+            )
+            try:
+                config = BlogKeywordResearchService(self.db, self.settings).config_for(function)
+            except AiProviderNotConfiguredError as exc:
+                return {"ready": False, "reason": str(exc)}
+            if config is None:
                 return {
                     "ready": False,
-                    "reason": "Configure and enable a LocalAI provider in AI Management.",
+                    "reason": "Configure OpenRouter or LocalAI in AI Management.",
                 }
         return {"ready": True, "reason": None}
 
@@ -859,7 +880,7 @@ class HandlerRegistry:
     def _keywords(self, site: Website) -> dict[str, Any]:
         candidates = self.integration_repo.keyword_candidates(site.id, _BULK_PREPARATION_LIMIT)
         knowledge = self.ai_repo.get_knowledge_profile(site.id)
-        local_provider = next(
+        local_provider = assigned_provider(self.ai_repo, "keyword_refinement") or next(
             (
                 provider
                 for provider in self.ai_repo.list_providers()
@@ -975,9 +996,9 @@ class HandlerRegistry:
     def _social(self, site: Website, run_id: int) -> dict[str, Any]:
         from app.cli import _build_ai_generation_service
 
-        provider = self._gemini()
+        provider = self._writer("social_generation")
         if provider is None:
-            raise HandlerError("An active verified Gemini profile is required.")
+            raise HandlerError("Test and enable the selected configuration in AI Management.")
         self.ai_repo.recover_stale_jobs(stale_minutes=self.settings.ai_job_stale_timeout_minutes)
         service = _build_ai_generation_service(self.db, self.settings)
         native = self.integration_repo.social_job_for_run(site.id, run_id)
@@ -1115,9 +1136,9 @@ class HandlerRegistry:
         from app.cli import _build_ai_generation_service, _build_article_publishing_service
         from app.services.ai.generation_service import AiGenerationService
 
-        provider = self._gemini()
+        provider = self._writer("article_generation")
         if provider is None:
-            raise HandlerError("An active verified Gemini profile is required.")
+            raise HandlerError("Test and enable the selected configuration in AI Management.")
         editorial_repo = SQLAlchemyEditorialRepository(self.db)
         fetcher = SafeHttpFetcher(settings=self.settings)
         mediums = MediumService(self.db)
@@ -1144,6 +1165,12 @@ class HandlerRegistry:
             for topic in topics:
                 if is_website_blog_topic(topic):
                     continue
+                writer = (
+                    self._writer("website_blog_generation") if is_blog_planner_topic(topic)
+                    else provider
+                )
+                if writer is None:
+                    raise HandlerError("Test the website blog provider in AI Management.")
                 article = editorial.create_article(site.id, topic.id, user_id=None)
                 if AiGenerationService._article_has_body(article):
                     continue
@@ -1165,7 +1192,7 @@ class HandlerRegistry:
                     queued = ai_service.enqueue_article_generation(
                         site.id,
                         article.id,
-                        provider_id=provider.id,
+                        provider_id=writer.id,
                         user_id=None,
                         ip_address=None,
                         dispatch=False,
@@ -1379,7 +1406,6 @@ class HandlerRegistry:
             profile = editorial_repo.get_profile_for_medium(medium_id)
             if (
                 profile is None
-                or profile.website_id != site.id
                 or profile.platform != "telegraph"
                 or not profile.enabled
                 or profile.connection_status != "connected"

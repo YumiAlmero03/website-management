@@ -108,7 +108,7 @@ All Phase 2.1 endpoints require an authenticated administrator session (`401` ot
 | `GET` | `/api/v1/media/{media_id}` | Admin | No | Single media asset metadata. |
 | `GET` | `/api/v1/media/{media_id}/file` | Admin | No | Streams locally stored image asset with validated `Content-Type` and strict path confinement. |
 
-## 4. Phase 3 Endpoints — Social Profiles, Gemini AI Engine & Draft Management
+## 4. Phase 3 Endpoints — Social Profiles, AI Engine & Draft Management
 
 All Phase 3 endpoints require an authenticated administrator session (`401` otherwise) and CSRF validation on mutations (`403` otherwise).
 
@@ -124,15 +124,25 @@ All Phase 3 endpoints require an authenticated administrator session (`401` othe
 | `PATCH` | `/api/v1/social-profiles/{profile_id}` | Admin | **Yes** | Update profile rules, language, hashtags/CTA/instructions, or selectively update/clear Fernet credentials. |
 | `DELETE` | `/api/v1/social-profiles/{profile_id}` | Admin | **Yes** | Delete a social profile (`409` if blocked or cascades cleanup per constraints). |
 
-### Gemini Provider Configuration, Testing & Models
+### AI Functions
 
 | Method | Path | Auth | CSRF | Description |
 |---|---|---|---|---|
-| `GET` | `/api/v1/ai/providers` | Admin | No | Lists saved Gemini configurations with masked API keys (`Cache-Control: no-store`) and billing disclaimer. |
-| `POST` | `/api/v1/ai/providers` | Admin | **Yes** | Create Gemini provider config (`201 Created`); API key encrypted at rest via Fernet; `allow_paid_fallback` locked `false`. |
+| `GET` | `/api/v1/ai/functions` | Admin | No | List functions by group with their purpose, automatic behavior, current provider ID and compatible configurations. Each option includes the effective model. |
+| `PATCH` | `/api/v1/ai/functions` | Admin | **Yes** | Update the supplied assignments across all websites and return the refreshed list. Unknown keys and incompatible providers reject the whole change with `422`. |
+
+For example, `{"assignments":{"social_generation":7,"blog_research":null}}` selects saved configuration 7 for social drafts and restores Automatic for research verification. Omitted keys keep their previous choices. Requests that accept a one-time `provider_id` give it priority over the saved assignment. Article corrections and social draft regeneration inherit the corresponding writer when set to Automatic. Both endpoints return `Cache-Control: no-store`.
+
+### AI Provider Configuration, Testing & Models
+
+| Method | Path | Auth | CSRF | Description |
+|---|---|---|---|---|
+| `GET` | `/api/v1/ai/providers` | Admin | No | List saved Gemini, OpenRouter and LocalAI configurations with masked API keys (`Cache-Control: no-store`). |
+| `POST` | `/api/v1/ai/providers` | Admin | **Yes** | Create a configuration (`201 Created`). Fernet encrypts stored keys. The API enforces `allow_paid_fallback=false`. |
 | `PATCH` | `/api/v1/ai/providers/{provider_id}` | Admin | **Yes** | Update selected model, temperature, quotas, toggles, default status, or replace/clear API key. |
-| `POST` | `/api/v1/ai/providers/{provider_id}/test` | Admin | **Yes** | Tests Gemini connectivity (and optional live probe if `verify_generation=true`), sanitizing any API errors. |
-| `GET` | `/api/v1/ai/providers/{provider_id}/models` | Admin | No | Lists/refreshes (`refresh=true`) compatible Gemini models ranked Flash-Lite / Flash first. |
+| `DELETE` | `/api/v1/ai/providers/{provider_id}` | Admin | **Yes** | Remove a configuration. Reassign any functions using it first or the API returns `409`. |
+| `POST` | `/api/v1/ai/providers/{provider_id}/test` | Admin | **Yes** | Test connectivity for this configuration and run an optional live probe if `verify_generation=true`. |
+| `GET` | `/api/v1/ai/providers/{provider_id}/models` | Admin | No | List or refresh (`refresh=true`) the provider’s models. Gemini lists Flash-Lite and Flash first. |
 
 ### Website Knowledge Profiles & Sandboxed Prompt Manager
 
@@ -140,7 +150,7 @@ All Phase 3 endpoints require an authenticated administrator session (`401` othe
 |---|---|---|---|---|
 | `GET` | `/api/v1/websites/{website_id}/knowledge-profile` | Admin | No | Retrieve website knowledge profile, per-field provenance, manual overrides, and live `is_outdated` status. |
 | `PATCH` | `/api/v1/websites/{website_id}/knowledge-profile` | Admin | **Yes** | Save manual overrides (`admin` provenance) and optionally approve (`approve=true`), creating a version snapshot. |
-| `POST` | `/api/v1/websites/{website_id}/knowledge-profile/generate` | Admin | **Yes** | Synthesize compact knowledge profile via Gemini (`preserve_manual_overrides=true` default). |
+| `POST` | `/api/v1/websites/{website_id}/knowledge-profile/generate` | Admin | **Yes** | Synthesize a compact knowledge profile using the selected provider (`preserve_manual_overrides=true` by default). |
 | `GET` | `/api/v1/websites/{website_id}/knowledge-profile/revisions` | Admin | No | Version history snapshots for a website knowledge profile. |
 | `GET` | `/api/v1/ai/prompts` | Admin | No | List Jinja2 prompt templates (filterable by `task_type`, `website_id`, `social_profile_id`). |
 | `POST` | `/api/v1/ai/prompts` | Admin | **Yes** | Create custom scoped prompt template (`201 Created`; validates against `ALLOWED_PROMPT_VARIABLES` & dunder rules). |
@@ -175,7 +185,7 @@ All Phase 3 endpoints require an authenticated administrator session (`401` othe
 | `GET` | `/api/v1/content-approvals/stats` | Admin | No | Queue totals (website/category filterable) used for Dashboard & Sidebar live notification badge. |
 | `GET` | `/api/v1/content-approvals/{content_id}` | Admin | No | Full review detail with extracted content, YAKE terms, cannibalization warnings, keyword revisions & approval audit history. |
 | `PATCH` | `/api/v1/content-approvals/{content_id}/keywords` | Admin | **Yes** | Edit focus keyphrase, secondary keywords, anchor variations, image alt suggestions & content classification; increments keyword version & locks from scan overwrite. |
-| `POST` | `/api/v1/content-approvals/{content_id}/keywords/suggest-ai` | Admin | **Yes** | Optional admin-triggered LocalAI secondary-keyword refinement using only the canonical page link and main-keyword exclusion; Python removes duplicate main keywords (never auto-called during scans or fabricates volume/CPC/KD/ranking). |
+| `POST` | `/api/v1/content-approvals/{content_id}/keywords/suggest-ai` | Admin | **Yes** | Refine secondary keywords with OpenRouter or LocalAI using the canonical page link and main-keyword exclusion. Python removes duplicate main keywords. Full scans have a separate assignment. |
 | `POST` | `/api/v1/content-approvals/{content_id}/approve` | Admin | **Yes** | Approve extracted content + keywords, accepting inline keyword & content-type edits in the same action; triggers auto social draft generation **once** for newly published non-baseline blog posts. |
 | `POST` | `/api/v1/content-approvals/bulk-approve` | Admin | **Yes** | Bulk approve selected extracted records with optional per-item inline overrides. |
 | `POST` | `/api/v1/content-approvals/{content_id}/reject` | Admin | **Yes** | Reject content cleanly (blocks AI generation and prevents repeated approval prompts on unchanged rescans). |
@@ -206,7 +216,7 @@ All routes below require an administrator session. Mutating requests require `X-
 | `GET`, `POST` | `/api/v1/editorial/websites/{website_id}/publishing-profiles` | List or create encrypted WordPress/Blogger profiles. |
 | `PATCH` | `/api/v1/editorial/websites/{website_id}/publishing-profiles/{profile_id}` | Update an article publishing profile. |
 | `POST` | `/api/v1/editorial/websites/{website_id}/publishing-profiles/{profile_id}/test` | Test the configured CMS credentials without publishing an article. |
-| `POST` | `/api/v1/editorial/websites/{website_id}/articles/{article_id}/generate` | Queue Gemini article generation through the existing AI generation jobs and quota protections; the linked topic must be approved. |
+| `POST` | `/api/v1/editorial/websites/{website_id}/articles/{article_id}/generate` | Queue article generation with the selected writer through the existing AI generation jobs. The linked topic must be approved. |
 | `POST` | `/api/v1/editorial/websites/{website_id}/articles/{article_id}/publish/{profile_id}` | Queue an approval-gated WordPress/Blogger publication job. |
 | `GET` | `/api/v1/editorial/publication-jobs/{job_id}` | Read article publication job status. |
 | `POST` | `/api/v1/editorial/publication-jobs/{job_id}/retry` | Retry an eligible failed publication job. |
@@ -234,6 +244,7 @@ All mutating endpoints require an authenticated session cookie plus `X-CSRF-Toke
 - `GET /api/v1/social-profiles/{profile_id}/connection-status` — Inspect single profile connection state & API restrictions.
 - `POST /api/v1/social-profiles/{profile_id}/connect` — Start OAuth (`mode="oauth"`), validate direct tokens (`mode="credentials"`), or activate `mode="manual"`.
 - `POST /api/v1/social-profiles/{profile_id}/oauth/complete` — Exchange OAuth authorization `code` + verify single-use hashed `state` & PKCE verifier.
+- `POST /api/v1/social-profiles/{profile_id}/refresh-targets` — Reload the Facebook Page picker using the encrypted OAuth user token. Requires administrator authentication and CSRF. The existing destination stays selected. For portfolio discovery pass `"scopes": ["business_management"]` when starting Facebook OAuth. The adapter also requests its base Page permissions. The response includes portfolio names and any partial discovery warnings in `metadata` and each Page’s portfolio names in `available_targets[].metadata.business_portfolios`.
 - `POST /api/v1/social-profiles/{profile_id}/select-target` — Select discovered Facebook Page, Instagram Business account, GBP Location, LinkedIn Org, or Pinterest Board.
 - `POST /api/v1/social-profiles/{profile_id}/verify` — Run live read-only verification against platform API.
 - `POST /api/v1/social-profiles/{profile_id}/refresh` — Refresh OAuth access token when supported (`Google`, `Threads`, `LinkedIn`, `Pinterest`, `X`).

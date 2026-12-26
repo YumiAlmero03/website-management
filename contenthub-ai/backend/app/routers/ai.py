@@ -21,6 +21,8 @@ from app.core.dependencies import (
 from app.repositories.ai_repo import AiRepositoryProtocol
 from app.repositories.settings_repo import SettingsRepositoryProtocol
 from app.schemas.ai import (
+    AiFunctionResponse,
+    AiFunctionUpdateRequest,
     AiGenerationJobListResponse,
     AiGenerationJobResponse,
     AiGenerationLogListResponse,
@@ -67,7 +69,31 @@ from app.services.web_fetch_service import (
     resolve_localai_runtime_config,
 )
 
-router = APIRouter(tags=["Gemini AI Engine"])
+router = APIRouter(tags=["AI Management"])
+
+
+@router.get("/ai/functions", response_model=list[AiFunctionResponse])
+def list_ai_functions(
+    response: Response,
+    _admin: Annotated[AuthenticatedSession, Depends(require_admin)],
+    service: Annotated[AiManagementService, Depends(get_ai_management_service)],
+) -> list[AiFunctionResponse]:
+    response.headers["Cache-Control"] = "no-store"
+    return service.list_functions()
+
+
+@router.patch("/ai/functions", response_model=list[AiFunctionResponse])
+def update_ai_functions(
+    payload: AiFunctionUpdateRequest,
+    request: Request,
+    response: Response,
+    admin: Annotated[AuthenticatedSession, Depends(require_csrf)],
+    service: Annotated[AiManagementService, Depends(get_ai_management_service)],
+) -> list[AiFunctionResponse]:
+    response.headers["Cache-Control"] = "no-store"
+    return service.update_functions(
+        payload, user_id=admin.user.id, ip_address=extract_client_ip(request)
+    )
 
 
 # ==============================================================================
@@ -474,6 +500,7 @@ def get_localai_health(
     )
     return LocalAiHealthResponse(
         enabled=True,
+        provider_type=cfg["provider_type"],
         source=cfg["source"],
         reachable=bool(health["reachable"]),
         ready=bool(health["ready"]),

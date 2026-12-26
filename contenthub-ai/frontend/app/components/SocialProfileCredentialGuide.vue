@@ -18,7 +18,9 @@ const guides: Record<string, CredentialGuide | undefined> = {
     steps: [
       'Create a Meta app with the Manage everything on your Page use case. Copy the App ID and App Secret from App Settings → Basic.',
       'Enable the Page permissions below and register the callback under Facebook Login settings.',
-      'In ContentHub, authorize with a Facebook account that manages the Page and select the Page as the target.',
+      'For business portfolios, enable business_management in the Meta app. In each portfolio’s Meta Business Suite settings, assign your Facebook account access to create content on the Pages you need.',
+      'In Connected Accounts, choose Connect OAuth. For business Pages, check Include business portfolios and grant access to each portfolio and Page in Facebook.',
+      'Open Target to filter by portfolio, choose a Page and confirm it. Use Refresh Pages when the assigned Pages change.',
     ],
     scopes: ['pages_show_list', 'pages_manage_posts', 'pages_read_engagement'],
   },

@@ -3,10 +3,25 @@
 ## Current Phase
 - **Active Phase:** Phase 6.1 — Medium Management, Content Sources, Docker LocalAI & Centralized Web Fetch
 - **Status:** Docker LocalAI integration and centralized Web Fetch implemented and locally verified; production aaPanel deployment remains pending administrator setup.
-- **Last Updated:** 2026-12-23
+- **Last Updated:** 2026-12-26
 - **Phase 3 Formal QA Audit:** **PASS** — see [docs/PHASE_3_VERIFICATION.md](./PHASE_3_VERIFICATION.md) (verified live Gemini `gemini-3.5-flash-lite`, live LocalAI `:8081` reasoning-model keyword refinement fix + offline fallback, isolated MySQL `8.0.45` E2E cache/draft/Resource Guardian flow, `86` backend tests + `22` Vitest tests + authenticated headless Chrome walkthrough).
 
 ## Completed Tasks
+### Facebook Pages in multiple business portfolios (2026-12-26)
+
+- In **Connected Accounts → Connect OAuth**, **Include business portfolios** requests the optional `business_management` permission. Existing connections need a new Facebook authorization to grant it. The picker merges direct Pages with Pages owned by or shared with each authorized portfolio, follows pagination, and lists each Page ID once. Portfolio names, search and filtering help identify the Page. A warning indicates incomplete results.
+- **Refresh Pages** uses the encrypted OAuth user token and keeps the current publishing destination. Selecting a Page requires a fresh Page token. Missing access leaves the previous target intact. The existing connection JSON stores Page details and portfolio labels. Tokens stay out of picker responses. No schema change is required.
+- Ruff, 586 backend tests, 106 frontend tests, Nuxt type checking and the production build passed. The local Chrome walkthrough used simulated Graph responses to verify both portfolios, shared Pages, refresh, target selection, the OAuth checkbox and the mobile layout. No live Meta authorization, publication or deployment occurred.
+- The 33 live MySQL tests skipped without an isolated database URL. The separate sidebar task count returned 503 in the in-memory walkthrough. The current migration produced offline SQL successfully. Full offline migration history still stops at the database query in `20261127_0003`.
+
+### AI configuration by function (2026-12-26)
+
+- In **AI Management → AI Functions**, search 25 functions grouped by website and content, blog planning, editorial planning, articles, social media and images. Choose a saved configuration for each function, then use **Save changes**. **Automatic** restores the existing selection rules. Choices apply to all websites.
+- The API and workers share the function catalog. The existing application settings table stores the configuration IDs, so no migration is required. One-time provider choices take precedence. Queued article and social jobs keep their chosen provider ID. An unavailable assignment is flagged and a configuration must be unassigned before deletion.
+- Research and planning support OpenRouter and LocalAI. Knowledge profiles, article writing and social captions also support Gemini. Social images, Blog Planner illustrations and Medium images each have a separate Gemini selection. The dropdown shows the effective image model. Changing services requires clearing or replacing an existing stored key. Weekly keyword audits record the provider for each new AI-prepared candidate.
+- Ruff, 583 backend tests, 104 frontend tests, Nuxt type checking and the production build passed. In a local Chrome walkthrough with sample configurations, admin access controls, all 25 selectors, filtered batch saves, reload, independent image settings, Discard, Automatic, switching services and mobile width passed. Provider responses were simulated. No live AI calls or production changes were made.
+- The 33 live MySQL tests skipped because no isolated test database URL was configured. In the in-memory walkthrough, the separate sidebar request to `/api/v1/tasks/stats` returned 503 without a database. All authenticated AI Management requests succeeded. Offline SQL generation passed for the current migration from `20261222_0039` to `20261222_0040`. The existing query in migration `20261127_0003` still blocks offline generation of the entire migration history.
+
 ### Social post review in Editorial Planner (2026-12-23)
 
 - The weekly worker prepares a social topic for review. **Approve & generate** and **Approve Weekly Plan** queue generation for the reviewed sources. If a source changes, the planner asks for a new review. **Clear Plan** preserves approved social topics, their drafts and approved posts.

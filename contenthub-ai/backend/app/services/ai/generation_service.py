@@ -74,6 +74,7 @@ from app.services.ai.exceptions import (
     AiQuotaExhaustedError,
     AiTransientError,
 )
+from app.services.ai.function_routing import assigned_provider, is_image_model
 from app.services.ai.localai import LocalAiProvider
 from app.services.ai.prompt_builder import render_sandboxed_prompt
 from app.services.ai.prompt_log import (
@@ -83,6 +84,7 @@ from app.services.ai.prompt_log import (
     start_ai_prompt_log,
 )
 from app.services.ai.provider import AiProviderClientProtocol, ProviderGenerationResult
+from app.services.ai.provider_runtime import PROVIDER_NAMES, generate_structured, provider_key
 from app.services.ai.quota_manager import QuotaManager
 from app.services.ai.response_validator import (
     GeneratedArticleOutput,
@@ -345,39 +347,16 @@ class AiGenerationService:
         return site
 
     def _resolve_provider_and_key(self, provider_id: int | None) -> tuple[Any, str]:
-        provider = (
-            self.ai_repo.get_provider_by_id(provider_id)
-            if provider_id is not None
-            else self.ai_repo.get_default_provider()
-        )
-        if provider is None:
+        # The job has already been routed. Never change a queued job to a new default.
+        provider = self.ai_repo.get_provider_by_id(provider_id) if provider_id else None
+        if (
+            provider is None or not provider.is_active or not provider.generation_enabled
+            or is_image_model(provider.selected_model)
+        ):
             raise AiProviderNotConfiguredError(
-                "No active Gemini configuration found. Configure Gemini under AI Management first."
+                "The queued AI configuration is unavailable. Check AI Management."
             )
-        if not provider.is_active or not provider.generation_enabled:
-            raise AiProviderNotConfiguredError(
-                f"AI configuration '{provider.name}' is inactive or generation is disabled."
-            )
-        if getattr(provider, "provider_type", "gemini") in {"openrouter", "localai"}:
-            api_key = (
-                decrypt_secret(provider.encrypted_api_key, self.settings.app_encryption_key)
-                if getattr(provider, "encrypted_api_key", None)
-                else (
-                    self.settings.openrouter_api_key.strip()
-                    if getattr(provider, "provider_type", "") == "openrouter"
-                    else ""
-                )
-            )
-            return provider, api_key
-        if provider.encrypted_api_key:
-            api_key = decrypt_secret(provider.encrypted_api_key, self.settings.app_encryption_key)
-        elif self.settings.gemini_api_key and self.settings.gemini_api_key.strip():
-            api_key = self.settings.gemini_api_key.strip()
-        else:
-            raise AiProviderNotConfiguredError(
-                f"Gemini configuration '{provider.name}' has no API key configured."
-            )
-        return provider, api_key
+        return provider, provider_key(self.settings, provider)
 
     def _localai_fallback_provider(self) -> Any | None:
         candidates = [
@@ -386,6 +365,7 @@ class AiGenerationService:
             if getattr(item, "provider_type", None) in {"openrouter", "localai"}
             and item.is_active
             and item.generation_enabled
+            and not is_image_model(getattr(item, "selected_model", None))
         ]
         if not candidates:
             return None
@@ -398,26 +378,13 @@ class AiGenerationService:
         )
         return candidates[0]
 
-    def _pick_article_provider(self, provider_id: int | None) -> Any:
-        if provider_id is not None:
-            provider = self.ai_repo.get_provider_by_id(provider_id)
-            if (
-                provider is None
-                or getattr(provider, "provider_type", None)
-                not in {"gemini", "openrouter", "localai"}
-                or not provider.is_active
-                or not provider.generation_enabled
-            ):
-                raise AiProviderNotConfiguredError(
-                    "Select an active Gemini or LocalAI provider with generation enabled."
-                )
-            return provider
-
+    def _pick_article_provider(self) -> Any:
         providers = list(self.ai_repo.list_providers())
         geminis = [
             item
             for item in providers
             if item.provider_type == "gemini" and item.is_active and item.generation_enabled
+            and not is_image_model(getattr(item, "selected_model", None))
         ]
         localais = [
             item
@@ -426,6 +393,7 @@ class AiGenerationService:
                 item.provider_type in {"openrouter", "localai"}
                 and item.is_active
                 and item.generation_enabled
+                and not is_image_model(getattr(item, "selected_model", None))
             )
         ]
         has_env_gemini = bool((getattr(self.settings, "gemini_api_key", "") or "").strip())
@@ -456,19 +424,19 @@ class AiGenerationService:
             )
             return localais[0]
         raise AiProviderNotConfiguredError(
-            "Configure an active Gemini or LocalAI provider with generation enabled."
+            "Choose an active article provider in AI Management."
         )
 
-    def _pick_blog_provider(self, provider_id: int | None) -> Any:
+    def _pick_blog_provider(self) -> Any:
         providers = [
             provider
             for provider in self.ai_repo.list_providers()
             if provider.provider_type == "gemini" and provider.is_active
-            and provider.generation_enabled and (provider_id is None or provider.id == provider_id)
+            and provider.generation_enabled and not is_image_model(provider.selected_model)
         ]
         if not providers:
             raise AiProviderNotConfiguredError(
-                "Configure an active Gemini provider with generation enabled for Blog Planner."
+                "Choose a website blog provider in AI Management or enable a Gemini text model."
             )
         return min(providers, key=lambda provider: (
             not bool(getattr(provider, "encrypted_api_key", None)),
@@ -922,13 +890,14 @@ class AiGenerationService:
                 code="NO_ELIGIBLE_SOCIAL_PROFILES",
             )
 
-        provider = (
-            self.ai_repo.get_provider_by_id(payload.provider_id)
-            if payload.provider_id is not None
-            else self.ai_repo.get_default_provider()
-        )
-        if provider is None:
-            raise AiProviderNotConfiguredError()
+        provider = assigned_provider(
+            self.ai_repo, "social_generation", provider_id=payload.provider_id
+        ) or self.ai_repo.get_default_provider()
+        if (
+            provider is None or not provider.generation_enabled
+            or is_image_model(provider.selected_model)
+        ):
+            raise AiProviderNotConfiguredError("Choose a social draft provider in AI Management.")
 
         target_ids = [p.id for p in profiles]
         idem = (
@@ -1100,13 +1069,15 @@ class AiGenerationService:
             and topic.status == "needs_review"
         ):
             raise ConflictError("Approve the editorial topic before generating an article.")
-        provider = (
-            self._pick_blog_provider(provider_id) if blog_planner
-            else self._pick_article_provider(provider_id)
+        writer = "website_blog_generation" if blog_planner else "article_generation"
+        selected = assigned_provider(
+            self.ai_repo, "article_correction" if fix_with_ai else writer,
+            provider_id=provider_id, inherit=writer if fix_with_ai else None,
         )
-        use_fallback = (
-            (provider_id is None) if allow_localai_fallback is None else allow_localai_fallback
+        provider = selected or (
+            self._pick_blog_provider() if blog_planner else self._pick_article_provider()
         )
+        use_fallback = selected is None and allow_localai_fallback is not False
         article_snapshot = self._article_generation_snapshot(article)
         fingerprint = compute_sha256_json(article_snapshot)
         idempotency_key = f"article:{article.id}:{fingerprint[:48]}"
@@ -1189,9 +1160,7 @@ class AiGenerationService:
                 },
             }
         )
-        engine_label = (
-            "LocalAI" if getattr(provider, "provider_type", "gemini") == "localai" else "Gemini"
-        )
+        engine_label = PROVIDER_NAMES[provider.provider_type]
         action_word = "regeneration" if force_regenerate else "generation"
         logger.info(
             "Queued %s article %s job #%s for article #%s (website #%s)",
@@ -1322,15 +1291,9 @@ class AiGenerationService:
             return None
 
         try:
-            provider = (
-                self.ai_repo.get_default_provider()
-            )
-            if provider is None or not provider.is_active or not provider.generation_enabled:
-                return None
             return self.enqueue_social_generation(
                 content.id,
                 GenerateSocialRequest(
-                    provider_id=provider.id,
                     context_mode=website.auto_generate_context_mode or "optimized",
                     force_regenerate=False,
                     trigger_type="auto_scan",
@@ -1367,13 +1330,15 @@ class AiGenerationService:
             raise NotFoundError("Source content for this draft no longer exists.")
         self._validate_content_eligible(content, automatic=False)
 
-        provider = (
-            self.ai_repo.get_provider_by_id(payload.provider_id)
-            if payload.provider_id is not None
-            else self.ai_repo.get_default_provider()
-        )
-        if provider is None:
-            raise AiProviderNotConfiguredError()
+        provider = assigned_provider(
+            self.ai_repo, "social_regeneration", provider_id=payload.provider_id,
+            inherit="social_generation",
+        ) or self.ai_repo.get_default_provider()
+        if (
+            provider is None or not provider.generation_enabled
+            or is_image_model(provider.selected_model)
+        ):
+            raise AiProviderNotConfiguredError("Choose a social draft provider in AI Management.")
 
         mode = (
             payload.context_mode
@@ -1829,13 +1794,82 @@ class AiGenerationService:
                 },
             }
             if post_type == "backlink_post":
+                from urllib.parse import urlparse
+
+                def _is_homepage_url(url_value: str) -> bool:
+                    return (urlparse(url_value).path or "/").strip("/") == ""
+
                 approved_anchor = (topic.brief_json or {}).get("approved_anchor_text") or []
-                generation_context["approved_internal_links"] = [{
-                    "url": topic.target_url,
-                    "anchor": sanitize_untrusted_text(
-                        approved_anchor[0] if approved_anchor else topic.focus_keyphrase,
-                    ),
-                }]
+                primary_url = (topic.target_url or "").strip()
+                primary_anchor = sanitize_untrusted_text(
+                    approved_anchor[0] if approved_anchor else topic.focus_keyphrase,
+                ).strip()
+                medium_links: list[dict[str, Any]] = []
+                seen_urls: set[str] = set()
+                seen_anchors: set[str] = set()
+
+                def _add_link(url_val: str, anchor_val: str, *, role: str) -> bool:
+                    clean_url = url_val.strip()
+                    clean_anchor = sanitize_untrusted_text(anchor_val).strip()
+                    url_key = clean_url.rstrip("/").lower()
+                    anchor_key = clean_anchor.lower()
+                    if not clean_url or not clean_anchor:
+                        return False
+                    if url_key in seen_urls or anchor_key in seen_anchors:
+                        return False
+                    medium_links.append({"url": clean_url, "anchor": clean_anchor, "role": role})
+                    seen_urls.add(url_key)
+                    seen_anchors.add(anchor_key)
+                    return True
+
+                def _cand_anchor(cand: dict[str, Any]) -> str:
+                    cand_anchors = cand.get("anchor_texts") or []
+                    return str(
+                        (
+                            cand_anchors[0]
+                            if isinstance(cand_anchors, list) and cand_anchors
+                            else None
+                        )
+                        or cand.get("anchor")
+                        or cand.get("focus_keyphrase")
+                        or cand.get("title")
+                        or ""
+                    )
+
+                # 1. Always include 1 homepage link
+                homepage_added = False
+                if primary_url and _is_homepage_url(primary_url):
+                    homepage_added = _add_link(primary_url, primary_anchor, role="homepage")
+                if not homepage_added:
+                    for cand in internal_links:
+                        cand_url = str(cand.get("url") or "").strip()
+                        if cand_url and (
+                            cand.get("content_type") == "homepage" or _is_homepage_url(cand_url)
+                        ):
+                            homepage_added = _add_link(
+                                cand_url, _cand_anchor(cand), role="homepage"
+                            )
+                            if homepage_added:
+                                break
+                if not homepage_added and (site.domain or "").strip():
+                    domain = site.domain.strip().removeprefix("https://").removeprefix("http://")
+                    _add_link(
+                        f"https://{domain.rstrip('/')}/",
+                        site.brand_name or site.name,
+                        role="homepage",
+                    )
+
+                # 2. Include 1 to 3 different non-homepage pages from the target website
+                if primary_url and not _is_homepage_url(primary_url):
+                    _add_link(primary_url, primary_anchor, role="target_page")
+                for cand in internal_links:
+                    if len(medium_links) >= 4:
+                        break
+                    cand_url = str(cand.get("url") or "").strip()
+                    if not cand_url or _is_homepage_url(cand_url):
+                        continue
+                    _add_link(cand_url, _cand_anchor(cand), role="internal_page")
+                generation_context["approved_internal_links"] = medium_links
             else:
                 item = (
                     self.editorial_repo.get_source_item(topic.source_item_id)
@@ -1932,7 +1966,11 @@ class AiGenerationService:
                     "preferences from general to specific: editorial guidelines, website "
                     "instructions, medium AI instructions, medium notes, source instructions, "
                     "destination instructions. Accuracy and approval requirements stay in force. "
-                    "A backlink should read naturally and use only its approved destination."
+                    "A backlink should read naturally and use only its approved destination. "
+                    "Include 2 to 4 natural hyperlinks using different approved URLs and distinct "
+                    "anchor texts from approved_internal_links: include 1 homepage link and "
+                    "1 to 3 other internal pages from the target website (never repeat the same "
+                    "URL or anchor text, and never exceed 4 links)."
                 )
         elif is_random_post:
             system_prompt += (
@@ -2127,6 +2165,30 @@ class AiGenerationService:
                     website_domain=site.domain,
                 )
                 cleaned = sanitize_article_html(with_anchor)
+                if destination_context is not None and not is_random_post:
+                    link_soup = BeautifulSoup(cleaned, "html.parser")
+                    kept = 0
+                    seen_hrefs: set[str] = set()
+                    seen_texts: set[str] = set()
+                    changed_links = False
+                    for anchor_tag in link_soup.find_all("a", href=True):
+                        href_key = str(anchor_tag.get("href") or "").strip().rstrip("/").lower()
+                        text_key = anchor_tag.get_text(" ", strip=True).lower()
+                        if (
+                            kept >= 4
+                            or (href_key and href_key in seen_hrefs)
+                            or (text_key and text_key in seen_texts)
+                        ):
+                            anchor_tag.unwrap()
+                            changed_links = True
+                        else:
+                            kept += 1
+                            if href_key:
+                                seen_hrefs.add(href_key)
+                            if text_key:
+                                seen_texts.add(text_key)
+                    if changed_links:
+                        cleaned = str(link_soup)
                 words = len(BeautifulSoup(cleaned, "html.parser").get_text(" ").split())
                 return cleaned, words
 
@@ -2598,9 +2660,7 @@ class AiGenerationService:
                         **existing_bg,
                         "issues": [],
                     }
-            engine_label = (
-                "LocalAI" if getattr(provider, "provider_type", "gemini") == "localai" else "Gemini"
-            )
+            engine_label = PROVIDER_NAMES[provider.provider_type]
             self.editorial_repo.save_article(
                 current,
                 article_updates,
@@ -2954,14 +3014,14 @@ class AiGenerationService:
             response = self._to_job_response(current)
             self.ai_repo.rollback()
             return response
-        retry_at = utc_now_naive() + timedelta(seconds=30)
+        retry_at = utc_now_naive() + timedelta(seconds=5)
         if current.next_retry_at is not None:
             retry_at = max(retry_at, current.next_retry_at)
         deferred = self.ai_repo.update_job(
             job_id,
             {
                 "status": "deferred",
-                "defer_reason": "Concurrent AI generation limit reached.",
+                "defer_reason": "Queued — waiting for the current AI job to finish.",
                 "next_retry_at": retry_at,
             },
         )
@@ -2996,7 +3056,7 @@ class AiGenerationService:
                     {
                         "status": "deferred",
                         "defer_reason": (
-                            "Concurrent AI generation limit reached; queued for next slot."
+                            "Queued — waiting for the current AI job to finish."
                         ),
                         "next_retry_at": utc_now_naive() + timedelta(seconds=30),
                     },
@@ -3511,18 +3571,17 @@ class AiGenerationService:
                     )
                     social_log_session.step(
                         "request_sent",
-                        f"Sending social draft prompt to Gemini "
+                        f"Sending social draft prompt to {provider.selected_model} "
                         f"(timeout {provider.request_timeout_seconds}s).",
                     )
-                    gen_res = self.provider_client.generate_structured(
+                    gen_res = generate_structured(
+                        self.settings, provider, self.provider_client,
                         api_key=api_key,
-                        model_name=provider.selected_model,
                         system_instruction=system_prompt,
                         user_prompt=user_prompt,
                         response_schema=MultiProfileSocialBatchOutput.model_json_schema(),
                         temperature=provider.default_temperature,
                         max_output_tokens=provider.max_output_tokens,
-                        timeout_seconds=provider.request_timeout_seconds,
                     )
                     exchange_result = gen_res
                     api_calls += 1
@@ -4055,7 +4114,10 @@ class AiGenerationService:
         summary = existing.result_summary_json or {}
         if existing.error_code in {"BLOG_NEEDS_REVIEW", "ARTICLE_BANNED_WORDS"} or (
             existing.job_type == "article_generation"
-            and (summary.get("gemini_requests") or summary.get("correction_request_started"))
+            and (
+                summary.get("generation_requests") or summary.get("gemini_requests")
+                or summary.get("correction_request_started")
+            )
         ):
             raise ConflictError("Open the draft in Articles and use Fix with AI to retry.")
 
@@ -4106,7 +4168,10 @@ class AiGenerationService:
         summary = existing.result_summary_json or {}
         if (
             existing.job_type == "article_generation"
-            and (summary.get("gemini_requests") or summary.get("correction_request_started"))
+            and (
+                summary.get("generation_requests") or summary.get("gemini_requests")
+                or summary.get("correction_request_started")
+            )
         ):
             raise ConflictError("The AI request has started. Review its result in Articles.")
         updated = self.ai_repo.update_job(

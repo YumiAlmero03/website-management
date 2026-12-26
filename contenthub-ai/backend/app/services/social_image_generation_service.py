@@ -12,14 +12,13 @@ from app.models.media_asset import MediaAsset
 from app.repositories.ai_repo import AiRepositoryProtocol
 from app.repositories.media_repo import MediaRepositoryProtocol
 from app.services.ai.exceptions import AiProviderNotConfiguredError, AiResponseValidationError
+from app.services.ai.function_routing import assigned_provider, image_model, is_image_model
 from app.services.ai.prompt_log import classify_ai_log_status, start_ai_prompt_log
 from app.services.content.media import (
     ALLOWED_IMAGE_MIMES,
     MediaValidationError,
     validate_image_bytes,
 )
-
-IMAGEN_MODEL = "imagen-4.0-generate-001"
 
 
 class ImageGenerationProvider(Protocol):
@@ -31,11 +30,6 @@ class ImageGenerationProvider(Protocol):
         prompt: str,
         timeout_seconds: int = 45,
     ) -> bytes: ...
-
-
-def _is_image_model_name(model_name: str | None) -> bool:
-    low = (model_name or "").strip().lower()
-    return any(token in low for token in ("imagen", "image", "nano-banana"))
 
 
 class SocialImageGenerationService:
@@ -52,10 +46,12 @@ class SocialImageGenerationService:
         self.media_repo = media_repo
         self.provider_client = provider_client
 
-    def _provider_and_api_key(self) -> tuple[Any, str, str]:
-        provider = None
+    def _provider_and_api_key(
+        self, task_type: str = "social_image_generation",
+    ) -> tuple[Any, str, str]:
+        provider = assigned_provider(self.ai_repo, task_type)
         list_fn = getattr(self.ai_repo, "list_providers", None)
-        if callable(list_fn):
+        if provider is None and callable(list_fn):
             candidates = [
                 p
                 for p in list_fn()
@@ -68,7 +64,7 @@ class SocialImageGenerationService:
                 (
                     p
                     for p in candidates
-                    if _is_image_model_name(getattr(p, "selected_model", None))
+                    if is_image_model(getattr(p, "selected_model", None))
                     or "image" in (getattr(p, "name", None) or "").lower()
                 ),
                 None,
@@ -84,7 +80,7 @@ class SocialImageGenerationService:
                 "Image generation is disabled for the default Gemini provider."
             )
         selected = (getattr(provider, "selected_model", None) or "").strip()
-        model_name = selected if _is_image_model_name(selected) else IMAGEN_MODEL
+        model_name = image_model(selected)
         if provider.encrypted_api_key:
             return (
                 provider,
@@ -114,13 +110,13 @@ class SocialImageGenerationService:
         if len(cleaned_prompt) < 5 or len(cleaned_prompt) > 1500:
             raise AiResponseValidationError("Image prompt must be between 5 and 1500 characters.")
 
-        provider, api_key, model_name = self._provider_and_api_key()
+        provider, api_key, model_name = self._provider_and_api_key(task_type)
         full_prompt = (
             f"Create a polished, editorial-quality {image_context} that visually "
             "represents the supplied context. Do not include text, logos, or watermarks.\n\n"
             f"Post context: {cleaned_prompt}"
         )
-        is_editorial = task_type == "editorial_image_generation"
+        is_editorial = task_type in {"editorial_image_generation", "blog_image_generation"}
         started = time.monotonic()
         log_session = start_ai_prompt_log(
             ai_repo=self.ai_repo,

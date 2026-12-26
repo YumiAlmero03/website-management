@@ -26,11 +26,27 @@ from app.schemas.publishing import (
     SocialProfileConnectionResponse,
     TargetResourceResponse,
 )
+from app.services.publishers.base import TargetResourceOption
 from app.services.publishers.exceptions import PublisherError
+from app.services.publishers.facebook import FacebookPagesAdapter
 from app.services.publishers.registry import PublisherAdapterRegistry
 from app.services.social_profile_service import CREDENTIAL_COLUMN_MAP
 
 EXPIRING_SOON_DAYS = 7
+
+
+def _safe_targets(targets: list[TargetResourceOption]) -> list[dict[str, Any]]:
+    # Per-Page tokens stay inside the adapter. Persist only fields used by the picker.
+    return [
+        {
+            "target_id": t.target_id,
+            "name": t.name,
+            "account_type": t.account_type,
+            "profile_url": t.profile_url,
+            "metadata": dict(t.metadata),
+        }
+        for t in targets
+    ]
 
 
 class PublishingConnectionService:
@@ -182,6 +198,16 @@ class PublishingConnectionService:
             for item in (conn.available_targets_json or [])
             if isinstance(item, dict) and item.get("target_id")
         ]
+        metadata = dict(conn.metadata_json or {})
+        capabilities = dict(platform.capabilities_json or {})
+        if platform.platform_key == "facebook":
+            metadata["can_refresh_facebook_pages"] = bool(
+                profile.encrypted_refresh_token and profile.publishing_method == "api"
+                and conn.connection_status != "disconnected"
+            )
+            capabilities["limitations_summary"] = (
+                FacebookPagesAdapter.capabilities.limitations_summary
+            )
         return SocialProfileConnectionResponse(
             social_profile_id=profile.id,
             website_id=profile.website_id,
@@ -215,8 +241,8 @@ class PublishingConnectionService:
             last_published_at=ensure_utc(last_pub),
             last_error_code=conn.last_error_code,
             last_error_message=conn.last_error_message,
-            metadata=dict(conn.metadata_json or {}),
-            capabilities=dict(platform.capabilities_json or {}),
+            metadata=metadata,
+            capabilities=capabilities,
         )
 
     def get_connection_status(self, profile_id: int) -> SocialProfileConnectionResponse:
@@ -450,12 +476,22 @@ class PublishingConnectionService:
             if state_row.encrypted_code_verifier
             else None
         )
+        existing_conn = self.pub_repo.get_connection_by_profile_id(profile.id)
+        facebook_options: dict[str, Any] = {}
+        if isinstance(adapter, FacebookPagesAdapter):
+            facebook_options = {
+                "include_business_pages": "business_management" in (
+                    state_row.requested_scopes_json or []
+                ),
+                "previous_page_id": existing_conn.target_resource_id if existing_conn else None,
+            }
         try:
             cb_res = adapter.exchange_oauth_code(
                 credentials=decrypted,
                 code=payload.code.strip(),
                 redirect_uri=state_row.redirect_uri,
                 code_verifier=verifier,
+                **facebook_options,
             )
         except PublisherError as exc:
             self.pub_repo.update_oauth_state(state_row.id, {"status": "failed"})
@@ -491,28 +527,24 @@ class PublishingConnectionService:
             "last_verified_at": now,
             "last_connection_error": None,
         }
+        if isinstance(adapter, FacebookPagesAdapter) and not cb_res.target_resource_id:
+            # The stored token is still a user token until a Page has been selected.
+            prof_update.update(
+                external_account_id=None, credential_status="configured",
+                publishing_eligibility_status="unverified", last_verified_at=None,
+            )
         if cb_res.external_account_id:
             prof_update["external_account_id"] = cb_res.external_account_id
         if cb_res.profile_url:
             prof_update["profile_url"] = cb_res.profile_url
         profile = self.profile_repo.update(profile.id, prof_update) or profile
 
-        safe_targets = [
-            {
-                "target_id": t.target_id,
-                "name": t.name,
-                "account_type": t.account_type,
-                "profile_url": t.profile_url,
-                "metadata": dict(t.metadata),
-            }
-            for t in cb_res.available_targets
-        ]
+        safe_targets = _safe_targets(cb_res.available_targets)
         conn_status = (
             "connected"
             if (cb_res.target_resource_id or not adapter.capabilities.supports_target_selection)
             else "configured"
         )
-        existing_conn = self.pub_repo.get_connection_by_profile_id(profile.id)
         needs_paid_opt_in = adapter.capabilities.requires_paid_api_ack and not (
             existing_conn.allow_paid_publishing if existing_conn else False
         )
@@ -555,7 +587,7 @@ class PublishingConnectionService:
                 "api_version": adapter.api_version,
                 "token_expires_at": cb_res.token_expires_at,
                 "refresh_token_expires_at": cb_res.refresh_token_expires_at,
-                "last_verified_at": now,
+                "last_verified_at": prof_update["last_verified_at"],
                 "last_tested_at": now,
                 "last_error_code": None,
                 "last_error_message": None,
@@ -574,6 +606,55 @@ class PublishingConnectionService:
         )
         return self.to_response(profile, platform, conn)
 
+    def refresh_facebook_pages(
+        self, profile_id: int, *, user_id: int | None, ip_address: str | None,
+    ) -> SocialProfileConnectionResponse:
+        """Reload the picker without changing the selected destination or rotating tokens."""
+        profile, platform = self._load_profile_and_platform(profile_id)
+        self._require_external_medium(profile)
+        adapter = self.registry.get(
+            platform.platform_key, publishing_method=profile.publishing_method,
+        )
+        if not isinstance(adapter, FacebookPagesAdapter) or not profile.encrypted_refresh_token:
+            raise ValidationAppError("Connect this Facebook profile with Connect OAuth first.")
+        conn = self.get_or_init_connection(profile, platform)
+        if conn.connection_status == "disconnected":
+            raise ValidationAppError("Reconnect Facebook with Connect OAuth first.")
+        metadata = dict(conn.metadata_json or {})
+        include_business = bool(
+            metadata.get("include_business_pages")
+            or "business_management" in (conn.granted_scopes_json or [])
+        )
+        user_token = decrypt_secret(
+            profile.encrypted_refresh_token, self.settings.app_encryption_key
+        )
+        try:
+            targets, discovery = adapter.discover_pages(
+                user_token, include_business_pages=include_business,
+            )
+        except PublisherError as exc:
+            raise ValidationAppError(exc.message, code=exc.code) from exc
+        if not targets and discovery["facebook_page_warnings"] and conn.available_targets_json:
+            raise ValidationAppError(
+                discovery["facebook_page_warnings"][0], code="FB_PAGES_UNAVAILABLE",
+            )
+        updated = self.pub_repo.upsert_connection(
+            social_profile_id=profile.id, website_id=profile.website_id,
+            platform_id=platform.id,
+            data={
+                "available_targets_json": _safe_targets(targets),
+                "metadata_json": {**metadata, **discovery},
+            },
+        )
+        self.activity_repo.create(
+            user_id=user_id, actor_type="admin", category="social_profiles",
+            action="social_profile.pages_refreshed", level="info",
+            message=f"Refreshed Facebook Pages for '{profile.profile_name}'.",
+            metadata={"social_profile_id": profile.id, "page_count": len(targets)},
+            ip_address=ip_address,
+        )
+        return self.to_response(profile, platform, updated)
+
     def select_target(
         self,
         profile_id: int,
@@ -586,40 +667,35 @@ class PublishingConnectionService:
         self._require_external_medium(profile)
         conn = self.get_or_init_connection(profile, platform)
         chosen_id = payload.target_resource_id.strip()
-        chosen_name = (payload.target_resource_name or "").strip() or None
-        chosen_url = conn.profile_url
-        for t in conn.available_targets_json or []:
-            if isinstance(t, dict) and str(t.get("target_id")) == chosen_id:
-                chosen_name = chosen_name or t.get("name")
-                chosen_url = t.get("profile_url") or chosen_url
-                break
-
-        # If Facebook Page selected with user token stored in encrypted_refresh_token, exchange
-        # safely via /me/accounts for that Page's dedicated Page Access Token.
-        if platform.platform_key == "facebook" and profile.encrypted_refresh_token:
+        target = next(
+            (
+                t for t in conn.available_targets_json or []
+                if isinstance(t, dict) and str(t.get("target_id")) == chosen_id
+            ),
+            {},
+        )
+        chosen_name = (payload.target_resource_name or "").strip() or target.get("name")
+        chosen_url = target.get("profile_url") or conn.profile_url
+        if platform.platform_key == "facebook":
+            if not target or target.get("account_type") != "facebook_page":
+                raise ValidationAppError("Refresh Pages and select a listed Facebook Page.")
+            if (
+                not profile.encrypted_refresh_token or profile.publishing_method != "api"
+                or conn.connection_status == "disconnected"
+            ):
+                raise ValidationAppError("Reconnect this Facebook profile with Connect OAuth.")
             user_token = decrypt_secret(
                 profile.encrypted_refresh_token, self.settings.app_encryption_key
             )
             adapter = self.registry.get("facebook", publishing_method="api")
-            pages_resp = adapter.http.request(
-                "GET",
-                f"https://graph.facebook.com/{adapter.api_version}/me/accounts",
-                params={
-                    "fields": "id,name,link,access_token",
-                    "limit": "100",
-                    "access_token": user_token,
-                },
-            )
-            if pages_resp.status_code == 200:
-                for page in pages_resp.json().get("data") or []:
-                    if str(page.get("id")) == chosen_id and page.get("access_token"):
-                        profile = self._store_encrypted_credentials(
-                            profile,
-                            {"access_token": str(page["access_token"])},
-                        )
-                        chosen_name = chosen_name or page.get("name")
-                        chosen_url = page.get("link") or chosen_url
-                        break
+            assert isinstance(adapter, FacebookPagesAdapter)
+            try:
+                page_token = adapter.page_token_for_selection(chosen_id, user_token)
+            except PublisherError as exc:
+                raise ValidationAppError(exc.message, code=exc.code) from exc
+            chosen_name = target.get("name") or chosen_id
+            chosen_url = target.get("profile_url") or f"https://www.facebook.com/{chosen_id}"
+            profile = self._store_encrypted_credentials(profile, {"access_token": page_token})
 
         self.profile_repo.update(
             profile.id,
@@ -728,16 +804,7 @@ class PublishingConnectionService:
             )
             return self.to_response(profile, platform, updated_conn)
 
-        safe_targets = [
-            {
-                "target_id": t.target_id,
-                "name": t.name,
-                "account_type": t.account_type,
-                "profile_url": t.profile_url,
-                "metadata": dict(t.metadata),
-            }
-            for t in res.available_targets
-        ]
+        safe_targets = _safe_targets(res.available_targets)
         prof_updates: dict[str, Any] = {
             "credential_status": "verified" if res.connected else "configured",
             "granted_permissions_json": res.granted_scopes,
@@ -817,6 +884,13 @@ class PublishingConnectionService:
         decrypted = self._decrypt_profile_credentials(profile)
         try:
             refreshed = adapter.refresh_credentials(credentials=decrypted)
+            access_token = refreshed.access_token
+            if isinstance(adapter, FacebookPagesAdapter):
+                current = self.pub_repo.get_connection_by_profile_id(profile.id)
+                if current and current.target_resource_id:
+                    access_token = adapter.page_token_for_selection(
+                        current.target_resource_id, refreshed.access_token,
+                    )
         except PublisherError as exc:
             self.pub_repo.upsert_connection(
                 social_profile_id=profile.id,
@@ -835,7 +909,7 @@ class PublishingConnectionService:
         profile = self._store_encrypted_credentials(
             profile,
             {
-                "access_token": refreshed.access_token,
+                "access_token": access_token,
                 "refresh_token": refreshed.refresh_token,
             },
             token_expires_at=refreshed.token_expires_at,
@@ -894,6 +968,7 @@ class PublishingConnectionService:
             platform_id=platform.id,
             data={
                 "connection_status": "configured" if payload.switch_to_manual else "disconnected",
+                **({"metadata_json": {}} if platform.platform_key == "facebook" else {}),
                 "eligibility_status": "manual_only" if payload.switch_to_manual else "unknown",
                 "eligibility_notes": (
                     "Switched to Manual Publishing."

@@ -26,9 +26,11 @@ from app.services import social_trends
 from app.services.ai.banned_word_policy import banned_words_for_repository, check_social_caption
 from app.services.ai.context_builder import sanitize_untrusted_text
 from app.services.ai.exceptions import AiResponseValidationError
+from app.services.ai.function_routing import assigned_provider
 from app.services.ai.gemini import GeminiSdkProvider
 from app.services.ai.localai import LocalAiProvider
 from app.services.ai.prompt_log import classify_ai_log_status, start_ai_prompt_log
+from app.services.ai.provider_runtime import chat_config
 from app.services.ai.quota_manager import QuotaManager
 from app.services.ai.response_validator import (
     GeneratedProfileDraftItem,
@@ -177,8 +179,22 @@ class SocialWriter:
         self.profile, self.platform = self.connection()
         self.limit = self.profile.character_limit or self.platform.default_max_chars or 2200
         self.bans = banned_words_for_repository(ed.editorial_repo)
-        self.gemini = registry._gemini()
-        self.local = next(iter(ed._localai_providers()), None)
+        self.local = None
+        self.gemini = None
+        if self.generating:
+            selected = assigned_provider(registry.ai_repo, "weekly_social_batch")
+            if selected and selected.provider_type == "gemini":
+                if selected.last_test_status != "connected":
+                    raise HandlerError("Test the weekly caption provider in AI Management.")
+                self.gemini = selected
+            elif selected:
+                self.local = chat_config(self.settings, selected)
+            else:
+                self.local = next(iter(ed._localai_providers()), None)
+                if not self.local:
+                    self.gemini = registry._gemini()
+        elif self.params["content_type"] == "backlink_post":
+            self.local = next(iter(ed._providers_for("weekly_relevance")), None)
         self.context = self.settings.localai_context_size
         self.output = 1500
         if self.local:
@@ -216,7 +232,7 @@ class SocialWriter:
 
     def local_call(self, system, prompt, schema, task):
         if not self.local:
-            raise HandlerError("Enable OpenRouter in AI Management to prepare this batch.")
+            raise HandlerError("Enable OpenRouter or LocalAI for weekly planning in AI Management.")
         cfg = dict(self.local)
         pid = cfg.pop("provider_id")
         cfg["max_output_tokens"] = min(cfg["max_output_tokens"], 1500)

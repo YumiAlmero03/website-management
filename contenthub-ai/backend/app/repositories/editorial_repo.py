@@ -1146,8 +1146,11 @@ class SQLAlchemyEditorialRepository:
             statement = statement.join(
                 EditorialArticle, EditorialArticle.id == ArticlePublicationJob.article_id
             ).where(
-                ArticlePublishingProfile.website_id == website_id,
                 EditorialArticle.website_id == website_id,
+                or_(
+                    ArticlePublishingProfile.website_id == website_id,
+                    ArticlePublishingProfile.medium_id.is_not(None),
+                ),
             )
         if website_blog_id is None:
             statement = statement.where(

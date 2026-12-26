@@ -7,7 +7,12 @@ from sqlalchemy.orm import Session
 
 from app.models.ai_generation_job import AiGenerationJob
 from app.models.automation import AutomationControl, AutomationEvent, AutomationJob, AutomationRule
-from app.models.editorial import EditorialPlan
+from app.models.editorial import (
+    ArticlePublicationJob,
+    ArticlePublishingProfile,
+    EditorialArticle,
+    EditorialPlan,
+)
 from app.models.medium import Medium, MediumPlatform, WebsiteMediumAssignment
 from app.models.publishing import PublishingJob
 from app.models.website import Website
@@ -100,6 +105,48 @@ class AutomationRepository:
                 )
                 .order_by(PublishingJob.priority, PublishingJob.id)
                 .limit(10)
+            )
+        )
+
+    def article_publish_due_websites(self, now: datetime) -> list[int]:
+        website_blog = ArticlePublicationJob.result_json["website_blog"].as_boolean()
+        return list(
+            self.db.scalars(
+                select(EditorialArticle.website_id)
+                .distinct()
+                .join(
+                    ArticlePublicationJob,
+                    ArticlePublicationJob.article_id == EditorialArticle.id,
+                )
+                .join(
+                    ArticlePublishingProfile,
+                    ArticlePublishingProfile.id == ArticlePublicationJob.profile_id,
+                )
+                .join(Website, Website.id == EditorialArticle.website_id)
+                .where(
+                    Website.status == "active",
+                    ArticlePublicationJob.status == "queued",
+                    ArticlePublicationJob.available_at <= now,
+                    ArticlePublishingProfile.enabled.is_(True),
+                    ArticlePublishingProfile.connection_status == "connected",
+                    or_(website_blog.is_(None), website_blog.is_(False)),
+                )
+                .order_by(EditorialArticle.website_id.asc())
+            )
+        )
+
+    def recent_article_publish_failure(self, website_id: int, since: datetime) -> bool:
+        return bool(
+            self.db.scalar(
+                select(
+                    exists().where(
+                        AutomationJob.website_id == website_id,
+                        AutomationJob.kind == "article_publish",
+                        AutomationJob.dry_run.is_(False),
+                        AutomationJob.status.in_(("failed", "skipped", "blocked")),
+                        AutomationJob.finished_at >= since,
+                    )
+                )
             )
         )
 

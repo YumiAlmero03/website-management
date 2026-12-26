@@ -112,7 +112,7 @@ def _localai_config(db: Session, settings: Settings) -> dict[str, Any] | None:
     """Resolve active LocalAI configuration (DB overrides .env; never falls back to Gemini)."""
     try:
         resolved = resolve_localai_runtime_config(
-            db, settings, ai_repo=SQLAlchemyAiRepository(db)
+            db, settings, ai_repo=SQLAlchemyAiRepository(db), function="content_source_extraction"
         )
     except WebFetchError as exc:
         if exc.code == "LOCALAI_NOT_CONFIGURED":
@@ -434,7 +434,7 @@ def extract_with_localai(
         config = _localai_config(db, settings)
         if not config:
             return SourceExtraction(
-                error="Enable a LocalAI model in AI Management to extract records."
+                error="Enable OpenRouter or LocalAI in AI Management to extract records."
             )
         provider_id = config.pop("provider_id", None)
         sports = source_type == "sports_schedule"
@@ -482,7 +482,7 @@ def extract_with_localai(
             )
             log_session.step(
                 "request_sent",
-                f"Sending extraction prompt to LocalAI (timeout {config.get('timeout_seconds')}s).",
+                f"Sending extraction prompt (timeout {config.get('timeout_seconds')}s).",
                 detail=f"Endpoint: {config.get('base_url')}",
             )
             raw, gen_result = LocalAiProvider()._chat_json_with_result(

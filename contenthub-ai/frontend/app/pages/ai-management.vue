@@ -41,10 +41,12 @@ import {
   PROMPT_TASK_TYPE_OPTIONS,
   getJobStatusMeta,
   getQuotaStatusMeta,
+  localAiDefaults,
 } from '~/utils/ai'
 import { extractErrorMessage, formatDateTime } from '~/utils/format'
+import { providerName } from '~/utils/aiFunctions'
 
-type AiTab = 'overview' | 'providers' | 'prompts' | 'history' | 'usage' | 'cache'
+type AiTab = 'overview' | 'functions' | 'providers' | 'prompts' | 'history' | 'usage' | 'cache'
 
 const { request } = useApiClient()
 const uiStore = useUiStore()
@@ -165,7 +167,7 @@ const deleteProviderDescription = computed(() => {
   if (!target) {
     return ''
   }
-  const typeLabel = target.provider_type === 'openrouter' ? 'OpenRouter' : target.provider_type === 'localai' ? 'LocalAI' : 'Gemini'
+  const typeLabel = providerName(target.provider_type)
   const hasOtherActive = providers.value.some(p => p.id !== target.id && p.is_active)
   const defaultNote = target.is_default && hasOtherActive
     ? ' Another active AI configuration will automatically become the default.'
@@ -265,41 +267,28 @@ function openCreateProvider() {
 }
 
 function handleProviderTypeChange() {
-  if (editingProvider.value) {
-    return
+  const form = providerForm.value
+  const defaultName = !editingProvider.value && (
+    form.name.startsWith('Primary Gemini') || form.name.startsWith('AI Provider')
+    || ['OpenRouter Assistant', 'LocalAI Keyword Assistant'].includes(form.name)
+  )
+  form.api_key = ''
+  form.clear_api_key = false
+  if (form.provider_type === 'openrouter') {
+    form.request_timeout_seconds = 60
+    form.base_url = 'https://openrouter.ai/api/v1'
+    form.selected_model = 'openai/gpt-4o-mini'
+    if (defaultName) form.name = 'OpenRouter Assistant'
   }
-  if (providerForm.value.provider_type === 'openrouter') {
-    providerForm.value.request_timeout_seconds = 60
-    if (!providerForm.value.base_url.trim() || providerForm.value.base_url.includes('localai')) {
-      providerForm.value.base_url = 'https://openrouter.ai/api/v1'
-    }
-    if (!providerForm.value.selected_model || providerForm.value.selected_model.startsWith('gemini-3.5')) {
-      providerForm.value.selected_model = 'openai/gpt-4o-mini'
-    }
-    if (providerForm.value.name.startsWith('Primary Gemini') || providerForm.value.name.startsWith('AI Provider') || providerForm.value.name === 'LocalAI Keyword Assistant') {
-      providerForm.value.name = 'OpenRouter Assistant'
-    }
-  }
-  else if (providerForm.value.provider_type === 'localai') {
-    providerForm.value.request_timeout_seconds = localAiHealth.value?.request_timeout_seconds ?? 300
-    if (!providerForm.value.base_url.trim()) {
-      providerForm.value.base_url = localAiHealth.value?.base_url || 'http://localai:8080/v1'
-    }
-    if (providerForm.value.selected_model === 'gemini-3.5-flash-lite') {
-      providerForm.value.selected_model = localAiHealth.value?.selected_model || 'qwen2.5-3b-instruct'
-    }
-    if (providerForm.value.name.startsWith('Primary Gemini') || providerForm.value.name.startsWith('AI Provider')) {
-      providerForm.value.name = 'LocalAI Keyword Assistant'
-    }
+  else if (form.provider_type === 'localai') {
+    Object.assign(form, localAiDefaults(localAiHealth.value))
+    if (defaultName) form.name = 'LocalAI Keyword Assistant'
   }
   else {
-    providerForm.value.request_timeout_seconds = 45
-    if (providerForm.value.selected_model === 'openai/gpt-4o-mini' || providerForm.value.selected_model === (localAiHealth.value?.selected_model || 'qwen2.5-3b-instruct')) {
-      providerForm.value.selected_model = 'gemini-3.5-flash-lite'
-    }
-    if (providerForm.value.name === 'OpenRouter Assistant' || providerForm.value.name === 'LocalAI Keyword Assistant') {
-      providerForm.value.name = providers.value.length === 0 ? 'Primary Gemini Free' : `AI Provider ${providers.value.length + 1}`
-    }
+    form.request_timeout_seconds = 45
+    form.base_url = ''
+    form.selected_model = 'gemini-3.5-flash-lite'
+    if (defaultName) form.name = providers.value.length === 0 ? 'Primary Gemini Free' : `AI Provider ${providers.value.length + 1}`
   }
 }
 
@@ -421,7 +410,7 @@ async function runConnectionTest(prov: AiProviderItem, forceVerifyGeneration?: b
         body: { verify_generation: verifyGen },
       },
     )
-    const svcLabel = prov.provider_type === 'openrouter' ? 'OpenRouter' : prov.provider_type === 'localai' ? 'LocalAI' : 'Gemini'
+    const svcLabel = providerName(prov.provider_type)
     const actionLabel = verifyGen ? 'model inference' : 'connection'
     toast.add({
       title: testResult.value.connected ? `${svcLabel} ${actionLabel} verified` : `${svcLabel} test failed`,
@@ -435,7 +424,7 @@ async function runConnectionTest(prov: AiProviderItem, forceVerifyGeneration?: b
   catch (err) {
     toast.add({
       title: 'Test failed',
-      description: extractErrorMessage(err, `Could not contact ${prov.provider_type === 'localai' ? 'LocalAI' : 'Gemini'} API.`),
+      description: extractErrorMessage(err, `Could not contact the ${providerName(prov.provider_type)} API.`),
       color: 'error',
     })
   }
@@ -462,7 +451,7 @@ async function refreshLocalAiHealth() {
       latency_ms: null,
       models: [],
       error_code: 'LOCALAI_HEALTH_ERROR',
-      error_detail: extractErrorMessage(err, 'Failed to check LocalAI health.'),
+      error_detail: extractErrorMessage(err, 'Failed to check provider health.'),
     }
   }
   finally {
@@ -539,7 +528,7 @@ async function runWebFetchTest() {
       toast.add({
         title: `Fetched via ${webFetchTestResult.value.fetch_method || 'httpx'} (HTTP ${webFetchTestResult.value.http_status ?? '—'})`,
         description: webFetchTestResult.value.localai_response
-          ? `Analyzed with ${webFetchTestResult.value.model_name || 'LocalAI'} in ${webFetchTestResult.value.total_duration_ms}ms.`
+          ? `Analyzed with ${webFetchTestResult.value.model_name || 'the selected model'} in ${webFetchTestResult.value.total_duration_ms}ms.`
           : `Extracted webpage content in ${webFetchTestResult.value.fetch_duration_ms}ms.`,
         color: 'success',
       })
@@ -547,7 +536,7 @@ async function runWebFetchTest() {
     else {
       toast.add({
         title: webFetchTestResult.value.error_code || 'Web Fetch failed',
-        description: webFetchTestResult.value.error_detail || 'Check the URL, Web Fetch settings, or LocalAI health.',
+        description: webFetchTestResult.value.error_detail || 'Check the URL, Web Fetch settings and selected AI configuration.',
         color: 'error',
       })
     }
@@ -592,7 +581,7 @@ async function refreshProviderModels(prov: AiProviderItem) {
   catch (err) {
     toast.add({
       title: 'Model refresh failed',
-      description: extractErrorMessage(err, 'Could not fetch Gemini models.'),
+      description: extractErrorMessage(err, 'Could not fetch models for this provider.'),
       color: 'error',
     })
   }
@@ -994,7 +983,7 @@ onMounted(() => {
           AI Management Center
         </h1>
         <p class="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-          Free-First Gemini & LocalAI provider configuration, Jinja2 prompt templates, token optimization, usage quotas, and SHA-256 response cache.
+          Choose an AI for each function and manage configurations, prompts, usage and cached responses.
         </p>
       </div>
       <div class="flex items-center gap-2">
@@ -1019,11 +1008,12 @@ onMounted(() => {
       </div>
     </div>
 
-    <!-- 6 Workspace Tabs -->
+    <!-- Workspace tabs -->
     <div class="flex flex-wrap gap-1 border-b border-slate-200 dark:border-slate-800">
       <button
         v-for="tab in [
           { id: 'overview', label: 'Overview' },
+          { id: 'functions', label: 'AI Functions' },
           { id: 'providers', label: `AI Configuration (${providers.length})` },
           { id: 'prompts', label: `Prompt Templates (${prompts.length})` },
           { id: 'history', label: `Jobs & History (${jobs.length})` },
@@ -1067,7 +1057,7 @@ onMounted(() => {
         <div>
           <p class="font-semibold">Free-First Safeguards Active</p>
           <p class="mt-0.5 text-[11px]">
-            Application quotas cap daily requests/tokens locally, silent paid fallback is permanently disabled, and actual billing status depends on your Google Cloud / Gemini API project tier.
+            The app limits daily requests and tokens and disables automatic paid fallback. Your provider sets the price for the model you choose.
           </p>
         </div>
       </div>
@@ -1076,7 +1066,7 @@ onMounted(() => {
         <MetricCard
           title="Active Default Provider"
           :value="usage.active_provider_name || 'Unconfigured'"
-          :subtitle="usage.active_model || 'Configure Gemini or LocalAI'"
+          :subtitle="usage.active_model || 'Add an AI configuration'"
           icon="Sparkles"
           :status="quotaMeta.color"
           :status-label="quotaMeta.label"
@@ -1107,13 +1097,15 @@ onMounted(() => {
       v-else-if="activeTab === 'providers'"
       class="space-y-4 text-xs"
     >
-      <!-- LocalAI Runtime Health Banner -->
+      <!-- Runtime health for the automatic research provider -->
       <div class="rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
         <div class="flex flex-wrap items-start justify-between gap-3">
           <div>
             <div class="flex flex-wrap items-center gap-2">
               <ShieldCheck class="h-4 w-4 text-teal-600" />
-              <span class="text-sm font-semibold">LocalAI Runtime Health</span>
+              <span class="text-sm font-semibold">
+                {{ localAiHealth?.provider_type === 'openrouter' ? 'OpenRouter Runtime Health' : 'LocalAI Runtime Health' }}
+              </span>
               <UBadge
                 :color="localAiHealth?.ready && localAiHealth?.authenticated ? 'success' : (localAiHealth?.reachable ? 'warning' : 'neutral')"
                 variant="subtle"
@@ -1176,7 +1168,7 @@ onMounted(() => {
       <AppEmptyState
         v-if="providers.length === 0"
         title="No AI configuration created yet"
-        description="Add your Gemini API key or a LocalAI endpoint (keys stored Fernet-encrypted), verify connectivity, and choose a model."
+        description="Add Gemini, OpenRouter or LocalAI, verify the connection and choose a model."
       >
         <template #actions>
           <UButton color="primary" size="xs" @click="openCreateProvider">
@@ -1200,7 +1192,7 @@ onMounted(() => {
                 variant="subtle"
                 size="xs"
               >
-                {{ prov.provider_type === 'openrouter' ? 'OpenRouter' : prov.provider_type === 'localai' ? 'LocalAI' : 'Gemini' }}
+                {{ providerName(prov.provider_type) }}
               </UBadge>
               <UBadge v-if="prov.is_default" color="primary" variant="subtle" size="xs">
                 Default
@@ -1365,7 +1357,7 @@ onMounted(() => {
                 Test Web Fetch
               </h2>
               <p class="mt-0.5 text-[11px] text-slate-500">
-                Fetch a real public URL and optionally analyze its extracted content with LocalAI.
+                Fetch a public URL and optionally analyze the page with the AI selected for Web Fetch.
               </p>
             </div>
             <UButton
@@ -1388,11 +1380,11 @@ onMounted(() => {
               />
             </div>
             <div>
-              <label class="mb-1 block font-medium">Optional Extraction Instructions (LocalAI)</label>
+              <label class="mb-1 block font-medium">Optional extraction instructions</label>
               <textarea
                 v-model="webFetchTestForm.instructions"
                 rows="3"
-                placeholder="Leave blank to test HTTPX/Playwright extraction only, or enter extraction instructions for LocalAI..."
+                placeholder="Leave blank to fetch the page only, or enter instructions for AI analysis."
                 class="w-full rounded-md border border-slate-200 bg-white p-2 text-xs dark:border-slate-700 dark:bg-slate-950"
               />
             </div>
@@ -1472,7 +1464,7 @@ onMounted(() => {
             </div>
 
             <div v-else-if="webFetchTestResult.localai_response">
-              <p class="mb-1 font-medium text-slate-600 dark:text-slate-300">LocalAI Response</p>
+              <p class="mb-1 font-medium text-slate-600 dark:text-slate-300">AI response</p>
               <pre class="max-h-56 overflow-auto whitespace-pre-wrap rounded border border-slate-200 bg-white p-2 font-mono text-[10px] dark:border-slate-800 dark:bg-slate-900">{{ webFetchTestResult.localai_response }}</pre>
             </div>
           </div>
@@ -1797,6 +1789,13 @@ onMounted(() => {
       </div>
     </div>
 
+    <AiFunctionAssignments
+      v-show="activeTab === 'functions' && !errorMessage"
+      :active="activeTab === 'functions' && !loading && !errorMessage"
+      :providers="providers"
+      @configure="activeTab = 'providers'"
+    />
+
     <!-- AI Provider Modal -->
     <UModal
       v-model:open="providerModalOpen"
@@ -1814,7 +1813,7 @@ onMounted(() => {
               >
                 <option value="gemini">Gemini</option>
                 <option value="openrouter">OpenRouter</option>
-                <option value="localai">LocalAI (Legacy)</option>
+                <option value="localai">LocalAI</option>
               </select>
             </div>
             <div v-if="providerForm.provider_type === 'openrouter' || providerForm.provider_type === 'localai'">
@@ -1845,8 +1844,11 @@ onMounted(() => {
               type="password"
               size="sm"
               autocomplete="off"
-              :placeholder="editingProvider ? 'Leave blank to keep stored key' : (providerForm.provider_type === 'openrouter' ? 'sk-or-v1-...' : providerForm.provider_type === 'localai' ? 'Optional Bearer token' : 'AIza...')"
+              :placeholder="editingProvider?.provider_type === providerForm.provider_type ? 'Leave blank to keep stored key' : (providerForm.provider_type === 'openrouter' ? 'sk-or-v1-...' : providerForm.provider_type === 'localai' ? 'Optional Bearer token' : 'AIza...')"
             />
+            <p v-if="editingProvider?.has_api_key && editingProvider.provider_type !== providerForm.provider_type" class="mt-1 text-xs text-amber-600">
+              Enter a key for the new service or clear the stored key.
+            </p>
             <label v-if="editingProvider?.has_api_key" class="mt-1 inline-flex items-center gap-1 text-[10px] text-rose-600">
               <input v-model="providerForm.clear_api_key" type="checkbox">
               Clear stored API key

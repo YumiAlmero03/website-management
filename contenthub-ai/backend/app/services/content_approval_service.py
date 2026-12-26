@@ -52,6 +52,7 @@ from app.schemas.keyword_approval import (
     SecondaryKeywordCannibalizationMatchResponse,
 )
 from app.services.ai.exceptions import AiError, AiProviderNotConfiguredError
+from app.services.ai.function_routing import assigned_provider
 from app.services.ai.localai import (
     LocalAiKeywordOutput,
     LocalAiKeywordResponseError,
@@ -59,6 +60,7 @@ from app.services.ai.localai import (
 )
 from app.services.ai.prompt_log import start_ai_prompt_log
 from app.services.ai.provider import AiProviderClientProtocol, ProviderGenerationResult
+from app.services.ai.provider_runtime import chat_base_url, provider_key
 from app.services.ai.token_tracker import estimate_tokens_from_text
 from app.services.content.keyword_suggester import (
     build_synced_anchor_texts,
@@ -1549,6 +1551,7 @@ class ContentApprovalService:
         *,
         require_configured: bool = True,
         allow_settings_fallback: bool = False,
+        function: str = "keyword_refinement",
     ) -> _ResolvedLocalAiTarget | None:
         if self.ai_repo is None and not allow_settings_fallback:
             if require_configured:
@@ -1557,6 +1560,8 @@ class ContentApprovalService:
 
         provider = None
         if self.ai_repo is not None:
+            if provider_id is None:
+                provider = assigned_provider(self.ai_repo, function)
             if provider_id is not None:
                 provider = self.ai_repo.get_provider_by_id(provider_id)
                 if provider is None or provider.provider_type not in {"openrouter", "localai"}:
@@ -1572,7 +1577,7 @@ class ContentApprovalService:
                             "The LocalAI configuration is disabled."
                         )
                     return None
-            else:
+            elif provider is None:
                 localai_rows = sorted(
                     (
                         item
@@ -1601,13 +1606,7 @@ class ContentApprovalService:
                     )
 
         if provider is not None:
-            from app.core.security import decrypt_secret
-
-            api_key = ""
-            if provider.encrypted_api_key:
-                api_key = decrypt_secret(
-                    provider.encrypted_api_key, self.settings.app_encryption_key
-                )
+            api_key = provider_key(self.settings, provider)
             model_name = (
                 (provider.selected_model or "").strip()
                 or (getattr(self.settings, "localai_model", "") or "").strip()
@@ -1617,7 +1616,7 @@ class ContentApprovalService:
             return _ResolvedLocalAiTarget(
                 provider_id=provider.id,
                 provider_name=provider.name,
-                base_url=provider.base_url or self.settings.localai_base_url,
+                base_url=chat_base_url(self.settings, provider),
                 api_key=api_key,
                 model_name=model_name,
                 temperature=provider.default_temperature,
@@ -1698,7 +1697,7 @@ class ContentApprovalService:
             if log_session is not None:
                 log_session.step(
                     "request_sent",
-                    f"Sending keyword refinement prompt to LocalAI "
+                    f"Sending keywords to {target.model_name} "
                     f"(timeout {target.timeout_seconds}s).",
                     detail=f"Endpoint: {resolved_base_url}",
                 )
@@ -1810,6 +1809,7 @@ class ContentApprovalService:
     ) -> dict[str, Any]:
         """Generate LocalAI keywords sequentially for each unapproved non-game page on full scan."""
         target = self._resolve_localai_keyword_target(
+            function="scan_keywords",
             require_configured=False,
             allow_settings_fallback=True,
         )
@@ -1997,7 +1997,7 @@ class ContentApprovalService:
                 action="scan.localai_keywords_generated",
                 level="warning" if failed > 0 and succeeded == 0 else "info",
                 message=(
-                    f"Full scan LocalAI keyword generation for '{site.name}': "
+                    f"Full scan keyword generation for '{site.name}': "
                     f"{succeeded}/{processed} unapproved page(s) updated "
                     f"(excluded {skipped_game_pages} game page(s), {failed} failed)."
                 ),

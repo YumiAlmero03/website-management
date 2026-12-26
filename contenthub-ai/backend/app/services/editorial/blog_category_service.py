@@ -16,13 +16,12 @@ from sqlalchemy.orm import Session
 from app.config import Settings
 from app.core.exceptions import ConflictError, NotFoundError, ValidationAppError
 from app.core.logging import get_logger
-from app.core.security import decrypt_secret
-from app.models.ai_provider import AiProvider
 from app.models.blog_generation import WebsiteBlogCategory
 from app.models.website import Website
 from app.models.website_content import WebsiteContent
 from app.models.website_discovery_source import WebsiteDiscoverySource
 from app.models.website_scan_item import WebsiteScanItem
+from app.repositories.ai_repo import SQLAlchemyAiRepository
 from app.schemas.blog_generation import (
     BlogCategoryCreateRequest,
     BlogCategoryDiscoveryResponse,
@@ -31,8 +30,10 @@ from app.schemas.blog_generation import (
 )
 from app.services.ai.context_builder import sanitize_untrusted_text
 from app.services.ai.exceptions import AiError
+from app.services.ai.function_routing import assigned_provider
 from app.services.ai.localai import LocalAiProvider
 from app.services.ai.prompt_log import classify_ai_log_status, start_ai_prompt_log
+from app.services.ai.provider_runtime import research_config
 
 logger = get_logger("editorial.blog_categories")
 
@@ -511,82 +512,11 @@ class BlogCategoryService:
         return ranked[:40]
 
     def _resolve_localai_config(self) -> tuple[str, str, str, int] | None:
-        stmt = (
-            select(AiProvider)
-            .where(
-                AiProvider.provider_type.in_(("openrouter", "localai")),
-                AiProvider.is_active.is_(True),
-                AiProvider.generation_enabled.is_(True),
-            )
-            .order_by(AiProvider.is_default.desc(), AiProvider.id.asc())
+        repo = SQLAlchemyAiRepository(self.db)
+        self._last_localai_provider_id, _, config = research_config(
+            repo, self.settings, assigned_provider(repo, "blog_category_classification")
         )
-        if hasattr(self.db, "scalars"):
-            rows = list(self.db.scalars(stmt))
-        else:
-            single = self.db.scalar(stmt)
-            rows = [single] if single is not None else []
-        rows.sort(
-            key=lambda p: (
-                0 if p.provider_type == "openrouter" else 1,
-                not getattr(p, "is_default", False),
-                getattr(p, "id", 0) or 0,
-            )
-        )
-        openrouter_url = getattr(
-            self.settings, "openrouter_base_url", "https://openrouter.ai/api/v1"
-        )
-        openrouter_key = (getattr(self.settings, "openrouter_api_key", "") or "").strip()
-        openrouter_model = (getattr(self.settings, "openrouter_model", "") or "").strip()
-        for provider in rows:
-            default_url = (
-                openrouter_url
-                if provider.provider_type == "openrouter"
-                else self.settings.localai_base_url
-            )
-            base_url = (provider.base_url or default_url or "").strip()
-            if not base_url or not provider.selected_model:
-                continue
-            self._last_localai_provider_id: int | None = getattr(provider, "id", None)
-            api_key = ""
-            if provider.encrypted_api_key:
-                try:
-                    api_key = decrypt_secret(
-                        provider.encrypted_api_key, self.settings.app_encryption_key
-                    )
-                except Exception:
-                    api_key = ""
-            elif provider.provider_type == "openrouter":
-                api_key = openrouter_key
-            return (
-                base_url,
-                api_key,
-                provider.selected_model,
-                provider.request_timeout_seconds,
-            )
-        self._last_localai_provider_id = None
-        if (
-            getattr(self.settings, "openrouter_enabled", False)
-            and openrouter_key
-            and openrouter_model
-        ):
-            return (
-                openrouter_url,
-                openrouter_key,
-                openrouter_model,
-                getattr(self.settings, "openrouter_timeout_seconds", 60),
-            )
-        if (
-            self.settings.localai_enabled
-            and self.settings.localai_base_url
-            and self.settings.localai_model
-        ):
-            return (
-                self.settings.localai_base_url,
-                self.settings.localai_api_key or "",
-                self.settings.localai_model,
-                self.settings.localai_timeout_seconds,
-            )
-        return None
+        return config
 
     def _classify_with_localai(
         self,
@@ -647,7 +577,7 @@ class BlogCategoryService:
         try:
             log_session.step(
                 "request_sent",
-                f"Sending category classification prompt to LocalAI (timeout {timeout}s).",
+                f"Sending categories to {model_name} (timeout {timeout}s).",
                 detail=f"Endpoint: {base_url}",
             )
             result = LocalAiProvider().evaluate_blog_context(

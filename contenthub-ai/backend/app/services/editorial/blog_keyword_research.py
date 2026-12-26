@@ -17,8 +17,6 @@ from sqlalchemy.orm import Session
 from app.config import Settings
 from app.core.exceptions import NotFoundError, ValidationAppError
 from app.core.logging import get_logger
-from app.core.security import decrypt_secret
-from app.models.ai_provider import AiProvider
 from app.models.blog_generation import WebsiteBlogCategory, WebsiteBlogSlot
 from app.models.content_keyword import ContentKeyword
 from app.models.content_source import ContentSource, ContentSourceItem, ContentSourceWebsite
@@ -31,13 +29,16 @@ from app.models.website import Website
 from app.models.website_content import WebsiteContent
 from app.models.website_knowledge_profile import WebsiteKnowledgeProfile
 from app.repositories.activity_log_repo import SQLAlchemyActivityLogRepository
+from app.repositories.ai_repo import SQLAlchemyAiRepository
 from app.repositories.banned_word_repo import SQLAlchemyBannedWordRepository
 from app.repositories.keyword_approval_repo import SQLAlchemyKeywordApprovalRepository
 from app.services.ai.banned_word_matching import BannedWordMatcher
 from app.services.ai.context_builder import sanitize_untrusted_text
 from app.services.ai.exceptions import AiError, AiTransientError
+from app.services.ai.function_routing import assigned_provider
 from app.services.ai.localai import LocalAiProvider
 from app.services.ai.prompt_log import classify_ai_log_status, start_ai_prompt_log
+from app.services.ai.provider_runtime import research_config
 from app.services.ai.token_tracker import estimate_tokens_from_text
 from app.services.editorial.blog_category_service import (
     BlogCategoryService,
@@ -125,6 +126,8 @@ def _url_slug_identity(url: str) -> str:
 
 
 class LocalAiKeywordCandidate(BaseModel):
+    # Private metadata from our client, excluded from the model's response schema.
+    _research_provider: str | None = None
     category_id: int = Field(gt=0)
     primary_keyword: str = Field(min_length=2, max_length=120)
     supporting_keywords: list[str] = Field(default_factory=list, max_length=8)
@@ -211,6 +214,7 @@ class ResearchedBlogCandidate:
     reference_urls: tuple[str, ...]
     selection_reason: str
     from_planned: bool = False
+    research_provider: str | None = None
 
 
 @dataclass(frozen=True)
@@ -602,94 +606,33 @@ def select_balanced_random_category(
 
 
 class BlogKeywordResearchService:
-    """LocalAI-exclusive category-based keyword research & semantic duplicate verification.
+    """Category-based keyword research and duplicate checks via OpenRouter or LocalAI.
 
     Never invokes Gemini. All external/live facts or Search Console metrics are retrieved in
-    Python first and passed into LocalAI as structured evidence.
+    Python first and passed into the model as structured evidence.
     """
 
     def __init__(self, db: Session, settings: Settings) -> None:
         self.db = db
         self.settings = settings
         self._last_localai_provider_id: int | None = None
+        self._last_provider_type: str | None = None
 
     def _resolve_localai_config(self) -> tuple[str, str, str, int] | None:
-        stmt = (
-            select(AiProvider)
-            .where(
-                AiProvider.provider_type.in_(("openrouter", "localai")),
-                AiProvider.is_active.is_(True),
-                AiProvider.generation_enabled.is_(True),
-            )
-            .order_by(AiProvider.is_default.desc(), AiProvider.id.asc())
+        self._last_localai_provider_id, self._last_provider_type, config = research_config(
+            SQLAlchemyAiRepository(self.db), self.settings
         )
-        if hasattr(self.db, "scalars"):
-            rows = list(self.db.scalars(stmt))
-        else:
-            single = self.db.scalar(stmt)
-            rows = [single] if single is not None else []
-        rows.sort(
-            key=lambda p: (
-                0 if p.provider_type == "openrouter" else 1,
-                not getattr(p, "is_default", False),
-                getattr(p, "id", 0) or 0,
-            )
+        return config
+
+    def config_for(self, function: str) -> tuple[str, str, str, int] | None:
+        repo = SQLAlchemyAiRepository(self.db)
+        selected = assigned_provider(repo, function)
+        if selected is None:
+            return self._resolve_localai_config()
+        self._last_localai_provider_id, self._last_provider_type, config = research_config(
+            repo, self.settings, selected
         )
-        openrouter_url = getattr(
-            self.settings, "openrouter_base_url", "https://openrouter.ai/api/v1"
-        )
-        openrouter_key = (getattr(self.settings, "openrouter_api_key", "") or "").strip()
-        openrouter_model = (getattr(self.settings, "openrouter_model", "") or "").strip()
-        for provider in rows:
-            default_url = (
-                openrouter_url
-                if provider.provider_type == "openrouter"
-                else self.settings.localai_base_url
-            )
-            base_url = (provider.base_url or default_url or "").strip()
-            if not base_url or not provider.selected_model:
-                continue
-            self._last_localai_provider_id = getattr(provider, "id", None)
-            api_key = ""
-            if provider.encrypted_api_key:
-                try:
-                    api_key = decrypt_secret(
-                        provider.encrypted_api_key, self.settings.app_encryption_key
-                    )
-                except Exception:
-                    api_key = ""
-            elif provider.provider_type == "openrouter":
-                api_key = openrouter_key
-            return (
-                base_url,
-                api_key,
-                provider.selected_model,
-                provider.request_timeout_seconds,
-            )
-        self._last_localai_provider_id = None
-        if (
-            getattr(self.settings, "openrouter_enabled", False)
-            and openrouter_key
-            and openrouter_model
-        ):
-            return (
-                openrouter_url,
-                openrouter_key,
-                openrouter_model,
-                getattr(self.settings, "openrouter_timeout_seconds", 60),
-            )
-        if (
-            self.settings.localai_enabled
-            and self.settings.localai_base_url
-            and self.settings.localai_model
-        ):
-            return (
-                self.settings.localai_base_url,
-                self.settings.localai_api_key or "",
-                self.settings.localai_model,
-                self.settings.localai_timeout_seconds,
-            )
-        return None
+        return config
 
     def _gather_python_context(
         self,
@@ -817,8 +760,8 @@ class BlogKeywordResearchService:
         already_rejected_keywords: list[str] | None = None,
         task_type: str = "blog_keyword_research",
     ) -> tuple[list[LocalAiKeywordCandidate], str | None]:
-        """Request structured, unused keyword candidates for a single category from LocalAI ONLY."""
-        cfg = self._resolve_localai_config()
+        """Request unused keyword candidates for a single category."""
+        cfg = self.config_for(task_type)
         if cfg is None:
             return (
                 [],
@@ -905,7 +848,7 @@ class BlogKeywordResearchService:
         try:
             log_session.step(
                 "request_sent",
-                f"Sending request to LocalAI (timeout {timeout}s).",
+                f"Sending request to {model_name} (timeout {timeout}s).",
                 detail=f"Endpoint: {base_url}",
             )
             result = LocalAiProvider().evaluate_blog_context(
@@ -952,10 +895,11 @@ class BlogKeywordResearchService:
                 category.id,
                 exc,
             )
-            return [], f"LocalAI keyword research failed for category '{category.name}': {exc}"
+            return [], f"Keyword research failed for category '{category.name}': {exc}"
 
         sanitized: list[LocalAiKeywordCandidate] = []
         for item in parsed.candidates:
+            item._research_provider = self._last_provider_type
             safe_refs = [u for u in item.reference_urls if u in authorized_urls]
             sanitized.append(
                 item.model_copy(
@@ -978,7 +922,7 @@ class BlogKeywordResearchService:
         """Ask LocalAI whether a borderline candidate is a genuinely distinct topic or duplicate."""
         if not borderline_pages:
             return CandidateDecision(accepted=True, reason="No overlapping existing pages.")
-        cfg = self._resolve_localai_config()
+        cfg = self.config_for("blog_topic_similarity")
         if cfg is None:
             return CandidateDecision(
                 accepted=True,
@@ -1033,7 +977,7 @@ class BlogKeywordResearchService:
         try:
             log_session.step(
                 "request_sent",
-                f"Sending similarity check to LocalAI (timeout {timeout}s).",
+                f"Sending similarity check to {model_name} (timeout {timeout}s).",
                 detail=f"Endpoint: {base_url}",
             )
             result = LocalAiProvider().evaluate_blog_context(
@@ -1075,7 +1019,7 @@ class BlogKeywordResearchService:
             return CandidateDecision(
                 accepted=False,
                 reason=(
-                    f"Flagged by LocalAI as duplicate of existing topic"
+                    f"Flagged by {model_name} as duplicate of existing topic"
                     f"{f' ({decision.matched_title})' if decision.matched_title else ''}: "
                     f"{decision.reason or 'Substantially overlapping topic.'}"
                 ),
@@ -1084,7 +1028,7 @@ class BlogKeywordResearchService:
             )
         return CandidateDecision(
             accepted=True,
-            reason=decision.reason or "Verified by LocalAI as distinct from existing pages.",
+            reason=decision.reason or "Verified as distinct from existing pages.",
             verified_by_localai=True,
         )
 
@@ -1131,7 +1075,7 @@ class BlogKeywordResearchService:
         fallback_cat = categories[0]
         prepared_by_id: dict[str, LocalAiKeywordCandidate] = {}
 
-        cfg = self._resolve_localai_config()
+        cfg = self.config_for("planned_keyword_preparation")
         if cfg is not None:
             base_url, api_key, model_name, timeout = cfg
             payload = {
@@ -1171,7 +1115,7 @@ class BlogKeywordResearchService:
             log_session = start_ai_prompt_log(
                 db=self.db,
                 encryption_key=self.settings.app_encryption_key,
-                task_type="planned_keyword_generation",
+                task_type="planned_keyword_preparation",
                 model_name=model_name,
                 ai_provider_id=provider_id,
                 website_id=site.id,
@@ -1184,7 +1128,7 @@ class BlogKeywordResearchService:
             try:
                 log_session.step(
                     "request_sent",
-                    f"Sending planned keyword prompt to LocalAI (timeout {timeout}s).",
+                    f"Sending planned keywords to {model_name} (timeout {timeout}s).",
                     detail=f"Endpoint: {base_url}",
                 )
                 result = LocalAiProvider().evaluate_blog_context(
@@ -1212,6 +1156,7 @@ class BlogKeywordResearchService:
                     if key not in seen_ids or key in prepared_by_id:
                         continue
                     cat_id = item.category_id if item.category_id in cat_by_id else fallback_cat.id
+                    item._research_provider = self._last_provider_type
                     prepared_by_id[key] = item.model_copy(
                         update={"category_id": cat_id, "reference_urls": []}
                     )
@@ -1298,7 +1243,7 @@ class BlogKeywordResearchService:
         )
         result = None
         try:
-            log.step("request_sent", f"Sending keyword request to LocalAI (timeout {timeout}s).")
+            log.step("request_sent", f"Sending keyword request to {model} (timeout {timeout}s).")
             result = LocalAiProvider().evaluate_blog_context(
                 base_url=base_url, api_key=api_key, model_name=model,
                 system_instruction=instruction, user_prompt=prompt,
@@ -1345,10 +1290,10 @@ class BlogKeywordResearchService:
                 "Add or approve at least one active Blog Category under "
                 "Websites > Settings & Brand Profile > Blog Generation first."
             )
-        config = self._resolve_localai_config()
+        config = self.config_for("planned_keyword_generation")
         if config is None:
             raise ValidationAppError(
-                "Configure and enable a LocalAI provider in AI Management before generating "
+                "Configure OpenRouter or LocalAI in AI Management before generating "
                 "planned keywords (Gemini is never used for keyword research)."
             )
 
@@ -1447,7 +1392,7 @@ class BlogKeywordResearchService:
             else:
                 stalled += 1
                 if stalled >= stall_limit:
-                    last_error = f"LocalAI returned no new usable keywords in {stalled} rounds."
+                    last_error = f"The model returned no new usable keywords in {stalled} rounds."
                     break
             # Release the website lock before requesting more phrases.
             self.db.commit()
@@ -1465,7 +1410,7 @@ class BlogKeywordResearchService:
                 level="info",
                 message=(
                     f"Generated {len(added_keywords)} unused planned keyword(s) for "
-                    f"{locked_site.name} via LocalAI."
+                    f"{locked_site.name} via {config[2]}."
                 ),
                 metadata={
                     "website_id": locked_site.id,
@@ -1484,13 +1429,13 @@ class BlogKeywordResearchService:
             msg = (
                 f"Generated {len(added_keywords)} unused planned keyword(s) across "
                 f"{len(categories_used)} active categor"
-                f"{'y' if len(categories_used) == 1 else 'ies'} via LocalAI."
+                f"{'y' if len(categories_used) == 1 else 'ies'} via {config[2]}."
             )
             if last_error:
                 msg += f" {last_error} Still missing {target_count - len(added_keywords)}."
         else:
             msg = last_error or (
-                "LocalAI did not produce any new unused keywords after filtering existing pages "
+                "The model produced no unused keywords after filtering existing pages "
                 "and keyword records."
             )
 

@@ -26,6 +26,7 @@ from app.services.web_fetch_service import (
 def local_settings(test_settings: Settings) -> Settings:
     return test_settings.model_copy(
         update={
+            "openrouter_enabled": False,
             "localai_enabled": True,
             "localai_base_url": "http://localai:8080/v1",
             "localai_model": "local-model",

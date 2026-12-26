@@ -138,6 +138,7 @@ class InMemorySocialProfileRepository:
 class InMemoryAiRepository:
     def __init__(self) -> None:
         self._providers: dict[int, AiProvider] = {}
+        self._function_assignments: dict[str, int] = {}
         self._provider_seq = 0
         self._knowledge: dict[int, WebsiteKnowledgeProfile] = {}
         self._knowledge_seq = 0
@@ -166,6 +167,14 @@ class InMemoryAiRepository:
                 created_at=now,
                 updated_at=now,
             )
+
+    def get_function_assignments(self) -> dict[str, int]:
+        return dict(self._function_assignments)
+
+    def save_function_assignments(
+        self, assignments: dict[str, int], *, user_id: int | None
+    ) -> None:
+        self._function_assignments = dict(assignments)
 
     def list_providers(self) -> list[AiProvider]:
         rows = list(self._providers.values())

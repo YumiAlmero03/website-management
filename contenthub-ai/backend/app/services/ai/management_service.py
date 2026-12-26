@@ -18,6 +18,8 @@ from app.repositories.activity_log_repo import ActivityLogRepositoryProtocol
 from app.repositories.ai_repo import AiRepositoryProtocol
 from app.repositories.website_repo import WebsiteRepositoryProtocol
 from app.schemas.ai import (
+    AiFunctionResponse,
+    AiFunctionUpdateRequest,
     AiGenerationLogListResponse,
     AiGenerationLogResponse,
     AiPromptLogDetailResponse,
@@ -35,6 +37,7 @@ from app.schemas.ai import (
 )
 from app.schemas.common import MessageResponse, PaginationMeta
 from app.services.ai.exceptions import AiProviderNotConfiguredError
+from app.services.ai.function_routing import FUNCTIONS, compatible, list_functions
 from app.services.ai.localai import LocalAiProvider
 from app.services.ai.model_registry import normalize_model_name, sort_models_free_first
 from app.services.ai.prompt_log import (
@@ -48,12 +51,13 @@ from app.services.ai.provider import (
     AiProviderClientProtocol,
     ProviderModelDescriptor,
 )
+from app.services.ai.provider_runtime import provider_key
 from app.services.ai.quota_manager import QuotaManager, utc_day_window_start
 from app.services.ai.token_tracker import estimate_tokens_from_text
 
 
 class AiManagementService:
-    """Manages Gemini configurations, connectivity tests, usage/quotas, history, and cache."""
+    """Manages AI configurations, connectivity tests, usage/quotas, history, and cache."""
 
     def __init__(
         self,
@@ -87,36 +91,19 @@ class AiManagementService:
             )
         return AiProviderModelInfo(**item)
 
-    def _decrypt_provider_key(self, provider: AiProvider) -> str:
-        if provider.encrypted_api_key:
-            return decrypt_secret(provider.encrypted_api_key, self.settings.app_encryption_key)
-        if provider.provider_type == "openrouter":
-            if self.settings.openrouter_api_key and self.settings.openrouter_api_key.strip():
-                return self.settings.openrouter_api_key.strip()
-            raise AiProviderNotConfiguredError(
-                f"OpenRouter configuration '{provider.name}' does not have an API key stored."
-            )
-        if provider.provider_type == "localai":
-            return ""
-        if self.settings.gemini_api_key and self.settings.gemini_api_key.strip():
-            return self.settings.gemini_api_key.strip()
-        raise AiProviderNotConfiguredError(
-            f"Gemini configuration '{provider.name}' does not have an API key stored."
-        )
-
     def _to_provider_response(self, row: AiProvider) -> AiProviderResponse:
         now = utc_now()
         masked: str | None = None
         has_key = bool(row.encrypted_api_key)
-        if row.encrypted_api_key:
-            try:
-                plain = decrypt_secret(row.encrypted_api_key, self.settings.app_encryption_key)
-                masked = mask_secret_hint(plain) or "••••••••"
-            except Exception:
-                masked = "••••••••"
-        elif self.settings.gemini_api_key and self.settings.gemini_api_key.strip():
-            has_key = True
-            masked = mask_secret_hint(self.settings.gemini_api_key) or "env:GEMINI_API_KEY"
+        try:
+            key = provider_key(self.settings, row)
+            has_key = bool(key)
+            if key:
+                masked = mask_secret_hint(key) or "••••••••"
+        except AiProviderNotConfiguredError:
+            has_key = False
+        except ConfigurationError:
+            masked = "••••••••"
 
         models = [self._model_to_schema(m) for m in (row.available_models_json or [])]
         return AiProviderResponse(
@@ -164,6 +151,45 @@ class AiManagementService:
 
     def list_providers(self) -> list[AiProviderResponse]:
         return [self._to_provider_response(r) for r in self.ai_repo.list_providers()]
+
+    def list_functions(self) -> list[AiFunctionResponse]:
+        return list_functions(self.ai_repo)
+
+    def update_functions(
+        self,
+        payload: AiFunctionUpdateRequest,
+        *,
+        user_id: int | None,
+        ip_address: str | None,
+    ) -> list[AiFunctionResponse]:
+        assignments = self.ai_repo.get_function_assignments().copy()
+        providers = {p.id: p for p in self.ai_repo.list_providers()}
+        for key, provider_id in payload.assignments.items():
+            function = FUNCTIONS.get(key)
+            if function is None:
+                raise ValidationAppError("Unknown AI function. Refresh AI Management.")
+            if provider_id is None:
+                assignments.pop(key, None)
+                continue
+            provider = providers.get(provider_id)
+            if provider is None or not compatible(function, provider):
+                raise ValidationAppError(
+                    f"Choose an active, compatible configuration for {function.label}."
+                )
+            assignments[key] = provider_id
+
+        self.ai_repo.save_function_assignments(assignments, user_id=user_id)
+        self.activity_repo.create(
+            user_id=user_id,
+            actor_type="admin",
+            category="ai",
+            action="ai_functions.updated",
+            level="info",
+            message="Updated AI function assignments.",
+            metadata={"assignments": payload.assignments},
+            ip_address=ip_address,
+        )
+        return self.list_functions()
 
     def create_provider(
         self,
@@ -235,7 +261,7 @@ class AiManagementService:
             category="ai",
             action="ai_provider.created",
             level="info",
-            message=f"Created Gemini configuration '{created.name}' ({created.selected_model}).",
+            message=f"Created AI configuration '{created.name}' ({created.selected_model}).",
             metadata={"provider_id": created.id, "model": created.selected_model},
             ip_address=ip_address,
         )
@@ -251,7 +277,7 @@ class AiManagementService:
     ) -> AiProviderResponse:
         existing = self.ai_repo.get_provider_by_id(provider_id)
         if existing is None:
-            raise NotFoundError(f"Gemini configuration #{provider_id} not found.")
+            raise NotFoundError(f"AI configuration #{provider_id} not found.")
         if payload.allow_paid_fallback:
             raise ValidationAppError(
                 "Silent fallback to paid models is prohibited in Free-First mode."
@@ -262,10 +288,22 @@ class AiManagementService:
             clean_name = payload.name.strip()
             other = self.ai_repo.get_provider_by_name(clean_name)
             if other is not None and other.id != provider_id:
-                raise ConflictError(f"Gemini configuration '{clean_name}' already exists.")
+                raise ConflictError(f"AI configuration '{clean_name}' already exists.")
             updates["name"] = clean_name
-        if payload.provider_type is not None:
+        if payload.provider_type is not None and payload.provider_type != existing.provider_type:
+            if existing.encrypted_api_key and not (
+                payload.clear_api_key or (payload.api_key or "").strip()
+            ):
+                raise ValidationAppError(
+                    "Enter a key for the new AI service or clear the stored key first."
+                )
             updates["provider_type"] = payload.provider_type
+            updates["base_url"] = None
+            updates["available_models_json"] = []
+            updates["last_test_status"] = "untested"
+            updates["last_verified_at"] = None
+            updates["last_test_error"] = None
+            updates["last_test_latency_ms"] = None
         if payload.base_url is not None:
             updates["base_url"] = payload.base_url.strip().rstrip("/") or None
         if payload.clear_api_key:
@@ -332,6 +370,15 @@ class AiManagementService:
         removed_type = existing.provider_type
         removed_model = existing.selected_model
         was_default = bool(existing.is_default)
+        assigned = [
+            FUNCTIONS[key].label
+            for key, selected in self.ai_repo.get_function_assignments().items()
+            if selected == provider_id and key in FUNCTIONS
+        ]
+        if assigned:
+            raise ConflictError(
+                f"Reassign {', '.join(assigned)} in AI Functions before removing it."
+            )
 
         deleted = self.ai_repo.delete_provider(provider_id)
         if not deleted:
@@ -373,10 +420,10 @@ class AiManagementService:
     ) -> AiProviderTestResponse:
         provider = self.ai_repo.get_provider_by_id(provider_id)
         if provider is None:
-            raise NotFoundError(f"Gemini configuration #{provider_id} not found.")
+            raise NotFoundError(f"AI configuration #{provider_id} not found.")
 
         try:
-            api_key = self._decrypt_provider_key(provider)
+            api_key = provider_key(self.settings, provider)
         except AiProviderNotConfiguredError as exc:
             self.ai_repo.update_provider(
                 provider.id,
@@ -539,10 +586,10 @@ class AiManagementService:
     ) -> AiProviderModelsResponse:
         provider = self.ai_repo.get_provider_by_id(provider_id)
         if provider is None:
-            raise NotFoundError(f"Gemini configuration #{provider_id} not found.")
+            raise NotFoundError(f"AI configuration #{provider_id} not found.")
 
         if refresh:
-            api_key = self._decrypt_provider_key(provider)
+            api_key = provider_key(self.settings, provider)
             if provider.provider_type in {"openrouter", "localai"}:
                 default_url = (
                     self.settings.openrouter_base_url

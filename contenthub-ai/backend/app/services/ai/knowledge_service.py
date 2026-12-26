@@ -4,7 +4,6 @@ from typing import Any
 
 from app.config import Settings
 from app.core.exceptions import NotFoundError
-from app.core.security import decrypt_secret
 from app.models.base import ensure_utc, utc_now, utc_now_naive
 from app.models.website_knowledge_profile import (
     WebsiteKnowledgeProfile,
@@ -30,12 +29,14 @@ from app.services.ai.exceptions import (
     AiQuotaExhaustedError,
     AiTransientError,
 )
+from app.services.ai.function_routing import assigned_provider, is_image_model
 from app.services.ai.prompt_builder import render_sandboxed_prompt
 from app.services.ai.prompt_log import (
     encrypt_prompt_exchange,
     start_ai_prompt_log,
 )
 from app.services.ai.provider import AiProviderClientProtocol
+from app.services.ai.provider_runtime import generate_structured, provider_key
 from app.services.ai.quota_manager import QuotaManager
 from app.services.ai.response_validator import (
     WebsiteKnowledgeAnalysisOutput,
@@ -314,22 +315,17 @@ class KnowledgeProfileService:
         ):
             return self._to_response(website_id, existing)
 
-        provider = (
-            self.ai_repo.get_provider_by_id(payload.provider_id)
-            if payload.provider_id is not None
-            else self.ai_repo.get_default_provider()
-        )
-        if provider is None:
+        provider = assigned_provider(
+            self.ai_repo, "knowledge_analysis", provider_id=payload.provider_id
+        ) or self.ai_repo.get_default_provider()
+        if (
+            provider is None or not provider.generation_enabled
+            or is_image_model(provider.selected_model)
+        ):
             raise AiProviderNotConfiguredError(
-                "No active Gemini configuration found for knowledge generation."
+                "Choose a provider for website knowledge in AI Management."
             )
-
-        if provider.encrypted_api_key:
-            api_key = decrypt_secret(provider.encrypted_api_key, self.settings.app_encryption_key)
-        elif self.settings.gemini_api_key and self.settings.gemini_api_key.strip():
-            api_key = self.settings.gemini_api_key.strip()
-        else:
-            raise AiProviderNotConfiguredError("Gemini API key is missing.")
+        api_key = provider_key(self.settings, provider)
 
         template = self.ai_repo.resolve_prompt(
             task_type="knowledge_analysis", website_id=website_id
@@ -416,18 +412,17 @@ class KnowledgeProfileService:
         try:
             log_session.step(
                 "request_sent",
-                f"Sending knowledge analysis prompt to Gemini "
+                f"Sending knowledge analysis prompt to {provider.selected_model} "
                 f"(timeout {provider.request_timeout_seconds}s).",
             )
-            gen_res = self.provider_client.generate_structured(
+            gen_res = generate_structured(
+                self.settings, provider, self.provider_client,
                 api_key=api_key,
-                model_name=provider.selected_model,
                 system_instruction=system_prompt,
                 user_prompt=user_prompt,
                 response_schema=WebsiteKnowledgeAnalysisOutput.model_json_schema(),
                 temperature=min(0.4, provider.default_temperature),
                 max_output_tokens=provider.max_output_tokens,
-                timeout_seconds=provider.request_timeout_seconds,
             )
             log_session.step(
                 "response_received",

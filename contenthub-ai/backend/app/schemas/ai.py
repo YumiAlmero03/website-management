@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -119,6 +119,30 @@ class AiProviderModelsResponse(BaseModel):
     selected_model: str
     models: list[AiProviderModelInfo] = Field(default_factory=list)
     fetched_live: bool = False
+
+
+class AiFunctionOption(BaseModel):
+    provider_id: int
+    name: str
+    provider_type: str
+    model: str
+
+
+class AiFunctionResponse(BaseModel):
+    key: str
+    group: str
+    label: str
+    description: str
+    automatic: str
+    provider_types: tuple[str, ...]
+    provider_id: int | None
+    options: list[AiFunctionOption]
+
+
+class AiFunctionUpdateRequest(BaseModel, extra="forbid"):
+    assignments: dict[str, Annotated[int, Field(strict=True, ge=1)] | None] = Field(
+        min_length=1
+    )
 
 
 # ==============================================================================
@@ -500,6 +524,7 @@ class AiUsageSummaryResponse(BaseModel):
 # ==============================================================================
 class LocalAiHealthResponse(BaseModel):
     enabled: bool = False
+    provider_type: Literal["localai", "openrouter"] = "localai"
     source: Literal["database", "environment", "unconfigured"] = "unconfigured"
     reachable: bool = False
     ready: bool = False

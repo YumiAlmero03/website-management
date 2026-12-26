@@ -9,6 +9,7 @@ from app.core.exceptions import ConflictError, ValidationAppError
 from app.services.ai.banned_word_matching import BannedWordMatcher
 from app.services.ai.exceptions import AiProviderNotConfiguredError
 from app.services.ai.generation_service import AiGenerationService
+from app.services.ai.localai import LocalAiProvider
 from app.services.ai.provider import ProviderGenerationResult
 from app.services.editorial import blog_generation
 from app.services.editorial.blog_article import render_blog_markdown
@@ -169,6 +170,38 @@ def test_blog_generation_uses_one_complete_request_and_reuses_draft(strict_blog)
     ]
 
 
+def test_assigned_website_writer_uses_chat_model_after_preflight(
+    strict_blog, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, repo, _, gemini, links, research = strict_blog
+    writer = SimpleNamespace(
+        id=77, provider_type="openrouter", is_active=True, generation_enabled=True,
+        allow_paid_fallback=False, selected_model="example/author",
+        base_url="https://openrouter.ai/api/v1", default_temperature=0.3,
+        request_timeout_seconds=47,
+    )
+    repo.get_function_assignments = lambda: {"website_blog_generation": writer.id}
+    repo.get_provider_by_id = lambda pk: writer if pk == writer.id else repo.provider
+    service._resolve_provider_and_key = lambda pk: (repo.get_provider_by_id(pk), "fixture-key")
+    generate = Mock(return_value=ProviderGenerationResult(
+        raw_text=json.dumps(gemini.response), model_name=writer.selected_model, latency_ms=5,
+    ))
+    monkeypatch.setattr(LocalAiProvider, "evaluate_blog_context", generate)
+    job = _enqueue(service)
+    assert job.ai_provider_id == writer.id
+    finished = service.execute_job(job.id)
+    assert finished.status == "completed", finished.error_message
+    assert finished.result_summary["generation_requests"] == 1
+    assert finished.result_summary["gemini_requests"] == 0
+    links.assert_called_once()
+    research.assert_called_once()
+    generate.assert_called_once()
+    assert generate.call_args.kwargs["model_name"] == writer.selected_model
+    assert generate.call_args.kwargs["base_url"] == writer.base_url
+    assert generate.call_args.kwargs["timeout_seconds"] == 47
+    gemini.generate_structured.assert_not_called()
+
+
 def test_blog_generation_inserts_two_generated_inline_images(strict_blog) -> None:
     service, _ai_repo, repo, _provider, *_ = strict_blog
     image_service = Mock()
@@ -185,6 +218,10 @@ def test_blog_generation_inserts_two_generated_inline_images(strict_blog) -> Non
     assert repo.article.body_markdown.count("![Illustration for Choose a starting point](") == 2
     assert repo.article.body_html.count("<figure><img") == 2
     assert image_service.generate_for_website.call_count == 2
+    assert all(
+        call.kwargs["task_type"] == "blog_image_generation"
+        for call in image_service.generate_for_website.call_args_list
+    )
 
 
 def test_blog_generation_keeps_copy_for_review_when_image_generation_fails(strict_blog) -> None:

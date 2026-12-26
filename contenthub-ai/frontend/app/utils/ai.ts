@@ -1,4 +1,14 @@
+import type { LocalAiHealthResponse } from '~/types/api'
 import { isApprovalEligibleContentType } from '~/utils/format'
+
+export function localAiDefaults(health: Pick<LocalAiHealthResponse, 'provider_type' | 'request_timeout_seconds' | 'base_url' | 'selected_model'> | null) {
+  const local = health?.provider_type === 'localai' ? health : null
+  return {
+    request_timeout_seconds: local?.request_timeout_seconds ?? 300,
+    base_url: local?.base_url || 'http://localai:8080/v1',
+    selected_model: local?.selected_model || 'qwen2.5-3b-instruct',
+  }
+}
 
 export const CONTEXT_MODE_OPTIONS = [
   {

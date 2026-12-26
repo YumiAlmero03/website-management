@@ -23,12 +23,14 @@ from app.repositories.blog_link_repo import BlogLinkRecord, BlogLinkRepository
 from app.services.ai.cache import AiResponseCacheService, compute_cache_key, compute_sha256_json
 from app.services.ai.context_builder import sanitize_untrusted_text
 from app.services.ai.exceptions import AiError
+from app.services.ai.function_routing import assigned_provider
 from app.services.ai.localai import LocalAiProvider, normalize_localai_base_url
 from app.services.ai.prompt_log import (
     classify_ai_log_status,
     record_ai_prompt_log,
     start_ai_prompt_log,
 )
+from app.services.ai.provider_runtime import chat_base_url, provider_key
 from app.services.scanner.url_normalizer import is_same_site, normalize_url
 
 PAGE_TYPES = frozenset({"page", "game_page"})
@@ -438,6 +440,13 @@ class BlogLinkService:
         return selected
 
     def _configs(self) -> list[_LocalAIConfig]:
+        selected = assigned_provider(self.ai_repo, _TASK_TYPE)
+        if selected:
+            return [_LocalAIConfig(
+                selected.id, chat_base_url(self.settings, selected),
+                provider_key(self.settings, selected), selected.selected_model,
+                selected.request_timeout_seconds, selected.response_caching_enabled,
+            )]
         providers = sorted(
             (
                 provider
@@ -532,10 +541,13 @@ class BlogLinkService:
         payload: dict[str, Any],
         candidates: Sequence[BlogLinkCandidate],
     ) -> list[BlogLink]:
-        configs = self._configs()
+        try:
+            configs = self._configs()
+        except AiError as exc:
+            raise BlogLinkReviewError(str(exc)) from exc
         if not configs:
             raise BlogLinkReviewError(
-                "LocalAI is not configured for link relevance. Configure LocalAI and try again."
+                "Choose OpenRouter or LocalAI for internal links in AI Management."
             )
         serialized = json.dumps(payload, ensure_ascii=False)
         source_hash = compute_sha256_json(payload)
@@ -599,7 +611,7 @@ class BlogLinkService:
             try:
                 log_session.step(
                     "request_sent",
-                    f"Sending internal link check to LocalAI (timeout {config.timeout_seconds}s).",
+                    f"Sending link check (timeout {config.timeout_seconds}s).",
                     detail=f"Endpoint: {config.base_url}",
                 )
                 result = self.localai.evaluate_blog_context(

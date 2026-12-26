@@ -62,6 +62,7 @@ def _make_settings(**overrides: Any) -> Settings:
         "app_secret_key": "0" * 64,
         "app_encryption_key": key,
         "db_password": "test-password",
+        "openrouter_enabled": False,
         "localai_enabled": True,
         "localai_base_url": "http://localai:8080/v1",
         "localai_api_key": "test-localai-token",

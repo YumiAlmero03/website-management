@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import re
+from collections.abc import Iterator
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
 
@@ -50,8 +52,8 @@ class FacebookPagesAdapter(BasePublisherAdapter):
         required_scopes=("pages_manage_posts", "pages_read_engagement", "pages_show_list"),
         api_version="v27.0",
         limitations_summary=(
-            "Facebook Pages only (personal profiles unsupported). Page Access Token via "
-            "/me/accounts required. App Review needed outside Admin/Developer/Tester roles."
+            "Publishing requires a Page access token. To find Pages owned by or shared "
+            "with a business portfolio, enable portfolio access in Connect OAuth."
         ),
         rate_limit_summary="Meta Business Use Case Graph API quota; ~25-100 Page posts/day.",
     )
@@ -80,7 +82,7 @@ class FacebookPagesAdapter(BasePublisherAdapter):
                 error_category="invalid_credentials",
                 code="FB_APP_ID_MISSING",
             )
-        chosen_scopes = tuple(scopes or self.capabilities.required_scopes)
+        chosen_scopes = tuple(dict.fromkeys((*self.capabilities.required_scopes, *(scopes or []))))
         params = urlencode(
             {
                 "client_id": app_id,
@@ -97,6 +99,165 @@ class FacebookPagesAdapter(BasePublisherAdapter):
             requested_scopes=chosen_scopes,
         )
 
+    def _edge(self, path: str, fields: str, token: str) -> Iterator[dict[str, Any]]:
+        """Follow cursors on the original Graph edge, never forward a token to a paging URL."""
+        params = {"fields": fields, "limit": "100"}
+        seen: set[str] = set()
+        while True:
+            response = self.http.request(
+                "GET", f"https://graph.facebook.com/{self.api_version}/{path}",
+                params=params, headers={"Authorization": f"Bearer {token}"},
+            )
+            if response.status_code != 200:
+                raise classify_http_failure(response)
+            try:
+                body = response.json()
+            except ValueError:
+                body = None
+            if not isinstance(body, dict) or not isinstance(body.get("data"), list):
+                raise PublisherError(
+                    "Facebook returned an invalid Page list. Refresh Pages to try again.",
+                    error_category="provider_outage", code="FB_INVALID_LIST",
+                )
+            yield from (row for row in body["data"] if isinstance(row, dict))
+            paging = body.get("paging") or {}
+            if not isinstance(paging, dict) or not paging.get("next"):
+                return
+            cursors = paging.get("cursors")
+            after = cursors.get("after") if isinstance(cursors, dict) else None
+            if not after:
+                query = parse_qs(urlsplit(str(paging["next"])).query)
+                after = next(iter(query.get("after", [])), None)
+            if not isinstance(after, str) or not after or after in seen:
+                raise PublisherError(
+                    "Facebook could not finish listing Pages. Refresh Pages to try again.",
+                    error_category="provider_outage", code="FB_INCOMPLETE_LIST",
+                )
+            seen.add(after)
+            params["after"] = after
+
+    def discover_pages(
+        self, user_token: str, *, include_business_pages: bool,
+    ) -> tuple[list[TargetResourceOption], dict[str, Any]]:
+        """Merge direct, business-owned and shared Pages, keeping tokens out of metadata."""
+        pages: dict[str, TargetResourceOption] = {}
+        warnings: list[str] = []
+        portfolios: dict[str, str] = {}
+
+        def add_page(row: dict[str, Any], portfolio: str | None = None) -> None:
+            page_id = str(row.get("id") or "").strip()
+            if not re.fullmatch(r"[a-zA-Z0-9_-]+", page_id):
+                return
+            if page_id not in pages:
+                pages[page_id] = TargetResourceOption(
+                    target_id=page_id,
+                    name=str(row.get("name") or page_id),
+                    account_type="facebook_page",
+                    profile_url=row.get("link") or f"https://www.facebook.com/{page_id}",
+                    access_token_override=row.get("access_token"),
+                    metadata={
+                        "category": row.get("category"),
+                        "tasks": row.get("tasks") or [],
+                        "business_portfolios": [],
+                    },
+                )
+            names = pages[page_id].metadata["business_portfolios"]
+            if portfolio and portfolio not in names:
+                names.append(portfolio)
+
+        direct_failed = False
+        try:
+            for row in self._edge(
+                "me/accounts", "id,name,category,link,tasks,access_token", user_token
+            ):
+                add_page(row)
+        except PublisherError as exc:
+            if not include_business_pages or exc.error_category == "expired_credentials":
+                raise
+            direct_failed = True
+            warnings.append("Facebook could not load all directly managed Pages.")
+
+        if include_business_pages:
+            try:
+                for business in self._edge("me/businesses", "id,name", user_token):
+                    business_id = str(business.get("id") or "").strip()
+                    if re.fullmatch(r"[a-zA-Z0-9_-]+", business_id):
+                        portfolios[business_id] = str(business.get("name") or business_id)
+            except PublisherError:
+                warnings.append(
+                    "Facebook could not list all portfolios. Check business_management in "
+                    "your Meta app and reconnect with access to each portfolio."
+                )
+            if not portfolios and not warnings:
+                warnings.append(
+                    "Meta returned no portfolios. Check your business access and choose "
+                    "the portfolios and Pages when you authorize again."
+                )
+            for business_id, name in portfolios.items():
+                for edge, label in (("owned_pages", "owned"), ("client_pages", "shared")):
+                    try:
+                        for row in self._edge(f"{business_id}/{edge}", "id,name", user_token):
+                            add_page(row, name)
+                    except PublisherError:
+                        warnings.append(f"Could not load all {label} Pages for {name}.")
+        if not pages and direct_failed:
+            raise PublisherError(
+                "Facebook could not load Pages. Check your Page permissions and reconnect.",
+                error_category="missing_permissions", code="FB_PAGES_UNAVAILABLE",
+            )
+        return list(pages.values()), {
+            "include_business_pages": include_business_pages,
+            "facebook_portfolios": list(portfolios.values()),
+            "facebook_page_warnings": warnings,
+        }
+
+    def _direct_page_token(self, page_id: str, user_token: str) -> str | None:
+        response = self.http.request(
+            "GET", f"https://graph.facebook.com/{self.api_version}/{page_id}",
+            params={"fields": "access_token"},
+            headers={"Authorization": f"Bearer {user_token}"},
+        )
+        if response.status_code != 200:
+            raise classify_http_failure(response)
+        try:
+            page = response.json()
+        except ValueError:
+            return None
+        if not isinstance(page, dict) or str(page.get("id") or page_id) != page_id:
+            return None
+        return str(page.get("access_token") or "").strip() or None
+
+    def _listed_page_token(self, page_id: str, user_token: str) -> str | None:
+        for row in self._edge("me/accounts", "id,access_token", user_token):
+            if str(row.get("id")) == page_id:
+                token = str(row.get("access_token") or "").strip()
+                if token and token != user_token:
+                    return token
+        return None
+
+    def page_token_for_selection(self, page_id: str, user_token: str) -> str:
+        """A portfolio listing alone is not evidence that the user may post as this Page."""
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", page_id):
+            raise PublisherError(
+                "Select a Facebook Page from the current list.",
+                error_category="unsupported_account", code="FB_INVALID_PAGE",
+            )
+        try:
+            token = self._direct_page_token(page_id, user_token)
+            if token and token != user_token:
+                return token
+        except PublisherError as exc:
+            if exc.retryable or exc.error_category == "expired_credentials":
+                raise
+        token = self._listed_page_token(page_id, user_token)
+        if token:
+            return token
+        raise PublisherError(
+            "Meta did not issue a Page access token. Check your content access for this Page "
+            "in Meta Business Suite and select it when reconnecting with Connect OAuth.",
+            error_category="missing_permissions", code="FB_PAGE_TOKEN_UNAVAILABLE",
+        )
+
     def exchange_oauth_code(
         self,
         *,
@@ -104,6 +265,8 @@ class FacebookPagesAdapter(BasePublisherAdapter):
         code: str,
         redirect_uri: str,
         code_verifier: str | None = None,
+        include_business_pages: bool = False,
+        previous_page_id: str | None = None,
     ) -> OAuthCallbackResult:
         app_id = (credentials.get("app_id") or "").strip()
         app_secret = (credentials.get("app_secret") or "").strip()
@@ -153,49 +316,27 @@ class FacebookPagesAdapter(BasePublisherAdapter):
             exp_sec = int(long_json.get("expires_in") or 5184000)
             expires_at = utc_now_naive() + timedelta(seconds=exp_sec)
 
-        pages_raw: list[dict[str, Any]] = []
-        next_url: str | None = f"https://graph.facebook.com/{self.api_version}/me/accounts"
-        next_params: dict[str, str] | None = {
-            "fields": "id,name,category,link,tasks,access_token",
-            "limit": "100",
-            "access_token": user_token,
-        }
-        for _ in range(10):
-            if not next_url:
-                break
-            accounts_resp = self.http.request("GET", next_url, params=next_params)
-            if accounts_resp.status_code != 200:
-                raise classify_http_failure(accounts_resp)
-            body = accounts_resp.json() or {}
-            pages_raw.extend(body.get("data") or [])
-            paging = body.get("paging") or {}
-            next_url = paging.get("next") if isinstance(paging, dict) else None
-            next_params = None
-        targets: list[TargetResourceOption] = []
-        for page in pages_raw:
-            if not isinstance(page, dict) or not page.get("id"):
-                continue
-            targets.append(
-                TargetResourceOption(
-                    target_id=str(page["id"]),
-                    name=str(page.get("name") or page["id"]),
-                    account_type="facebook_page",
-                    profile_url=page.get("link"),
-                    access_token_override=page.get("access_token"),
-                    metadata={
-                        "category": page.get("category"),
-                        "tasks": page.get("tasks") or [],
-                    },
-                )
-            )
-        selected = targets[0] if len(targets) == 1 else None
-        effective_token = (
-            selected.access_token_override
-            if selected and selected.access_token_override
-            else user_token
+        targets, metadata = self.discover_pages(
+            user_token, include_business_pages=include_business_pages,
         )
+        # An incomplete or changed list must never switch an existing publishing destination.
+        selected = next(
+            (page for page in targets if page.target_id == previous_page_id), None
+        )
+        if not previous_page_id and len(targets) == 1 and not include_business_pages:
+            selected = targets[0]
+        page_token = selected.access_token_override if selected else None
+        if selected and not page_token and previous_page_id:
+            try:
+                page_token = self._direct_page_token(selected.target_id, user_token)
+            except PublisherError:
+                metadata["facebook_page_warnings"].append(
+                    "Check access to the previously selected Page and confirm your destination."
+                )
+        if not page_token or page_token == user_token:
+            selected = None
         return OAuthCallbackResult(
-            access_token=effective_token,
+            access_token=page_token if selected and page_token else user_token,
             refresh_token=user_token,
             token_expires_at=None if selected else expires_at,
             granted_scopes=list(self.capabilities.required_scopes),
@@ -206,6 +347,7 @@ class FacebookPagesAdapter(BasePublisherAdapter):
             target_resource_id=selected.target_id if selected else None,
             target_resource_name=selected.name if selected else None,
             available_targets=targets,
+            metadata=metadata,
             access_tier="dev_mode_or_approved",
         )
 
@@ -367,43 +509,23 @@ class FacebookPagesAdapter(BasePublisherAdapter):
         if refresh_token and refresh_token != token:
             candidate_tokens.append(refresh_token)
 
-        # 1. Direct lookup: GET /{page_id}?fields=access_token
+        # Prefer the Page node for business-owned Pages, then try the paginated list.
         for cand in candidate_tokens:
             try:
-                resp = self.http.request(
-                    "GET",
-                    f"https://graph.facebook.com/{self.api_version}/{page_id}",
-                    params={"fields": "access_token", "access_token": cand},
-                )
+                page_token = self._direct_page_token(page_id, cand)
             except PublisherError:
                 continue
-            if resp.status_code == 200 and resp.content:
-                page_token = str((resp.json() or {}).get("access_token") or "").strip()
-                if page_token:
-                    return page_token
-
-        # 2. Fallback lookup via /me/accounts (handles Business Portfolio & multi-Page setups)
+            if page_token:
+                return page_token
         for cand in reversed(candidate_tokens):
             try:
-                acc_resp = self.http.request(
-                    "GET",
-                    f"https://graph.facebook.com/{self.api_version}/me/accounts",
-                    params={
-                        "fields": "id,name,access_token,tasks",
-                        "limit": "100",
-                        "access_token": cand,
-                    },
-                )
+                page_token = self._listed_page_token(page_id, cand)
             except PublisherError:
                 continue
-            if acc_resp.status_code == 200 and acc_resp.content:
-                for page in (acc_resp.json() or {}).get("data") or []:
-                    if str(page.get("id")) == page_id:
-                        page_token = str(page.get("access_token") or "").strip()
-                        if page_token:
-                            return page_token
+            if page_token:
+                return page_token
 
-        # 3. Inspect token type so we surface an actionable error instead of Meta's
+        # Inspect token type so we surface an actionable error instead of Meta's
         #    cryptic deprecated "publish_actions" error when only a User token is present.
         app_id = (credentials.get("app_id") or "").strip()
         app_secret = (credentials.get("app_secret") or "").strip()
@@ -438,9 +560,8 @@ class FacebookPagesAdapter(BasePublisherAdapter):
                         raise PublisherError(
                             f"Meta did not issue a Page Access Token for Page ID '{page_id}'. "
                             "Ensure your Facebook account has Full Control (or Create Content) "
-                            "on this Page in Meta Business Suite, remove the app from Facebook "
-                            "Business Integrations, then Disconnect and Connect OAuth again "
-                            "and explicitly select this Page.",
+                            "on this Page in Meta Business Suite. Use Connect OAuth to grant "
+                            "access to the portfolio and Page.",
                             error_category="missing_permissions",
                             code="FB_PAGE_TOKEN_UNAVAILABLE",
                         )

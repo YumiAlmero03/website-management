@@ -157,6 +157,7 @@ def resolve_prompt_log_source_page(
         "knowledge_analysis",
         "blog_category_classification",
         "planned_keyword_generation",
+        "planned_keyword_preparation",
     }:
         return f"/websites/{website_id}" if website_id else "/websites"
     if normalized == "keyword_refinement":
@@ -174,7 +175,7 @@ def resolve_prompt_log_source_page(
         "blog_link_relevance",
     }:
         return "/blog-generation"
-    if normalized == "article_generation":
+    if normalized in {"article_generation", "blog_image_generation"}:
         return "/website-blogs"
     if normalized in {
         "editorial_topic_suggestion",

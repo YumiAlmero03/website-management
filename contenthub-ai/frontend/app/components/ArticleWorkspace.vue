@@ -190,9 +190,17 @@ interface EditorialArticleImageResponse {
 
 interface ArticlePublicationJob {
   id: number
+  profile_id?: number
   status: string
+  requested_status?: string
+  available_at?: string | null
   error_message: string | null
-  result_json: { article_id?: number; published_url?: string | null } | null
+  result_json: {
+    article_id?: number
+    published_url?: string | null
+    stage?: string | null
+    scheduled_at?: string | null
+  } | null
 }
 
 const route = useRoute()
@@ -464,8 +472,32 @@ const bloggerClientId = ref('')
 const bloggerClientSecret = ref('')
 const bloggerRefreshToken = ref('')
 const publicationJob = ref<ArticlePublicationJob | null>(null)
-let publicationPoll: ReturnType<typeof setInterval> | null = null
+let publicationPoll: ReturnType<typeof setTimeout> | null = null
 let publicationPollBusy = false
+
+function normalizeUtcIso(value: string | null | undefined): string | null {
+  if (!value) return null
+  const normalized = value.includes('T') ? value : value.replace(' ', 'T')
+  return /(?:Z|[+-]\d{2}:\d{2})$/i.test(normalized) ? normalized : `${normalized}Z`
+}
+
+function scheduledPublicationAt(job: ArticlePublicationJob | null): string | null {
+  if (!job) return null
+  return normalizeUtcIso(job.result_json?.scheduled_at || job.available_at || null)
+}
+
+function isScheduledPublicationJob(job: ArticlePublicationJob | null): boolean {
+  if (!job || job.status !== 'queued') return false
+  if (job.result_json?.stage === 'scheduled') return true
+  const scheduled = scheduledPublicationAt(job)
+  return Boolean(scheduled && Date.parse(scheduled) > Date.now())
+}
+
+const activePublicationForSelectedProfile = computed(() => {
+  const job = publicationJob.value
+  if (!job || !['queued', 'processing'].includes(job.status)) return false
+  return !job.profile_id || job.profile_id === publishProfileId.value
+})
 const requestedPublishStatus = ref<'draft' | 'publish' | 'schedule'>('draft')
 const scheduledPublishAt = ref('')
 const wordpressFeaturedImage = ref<{ id: number; mediumId: number; url: string | null } | null>(null)
@@ -543,6 +575,12 @@ const showRegenerateButton = computed(() => canRegenerateArticle(selectedArticle
 const generationStatusLabel = computed(() => {
   if (!generationJob.value) return ''
   if (needsGenerationReview.value && !generationActive.value) return 'Needs Review'
+  if (
+    generationJob.value.status === 'deferred'
+    && /queued|concurrent ai/i.test(generationJob.value.defer_reason || '')
+  ) {
+    return 'Queued'
+  }
   return generationStatuses[generationJob.value.status] ?? generationJob.value.status
 })
 const generationStatusMessage = computed(() => generationJob.value?.error_message
@@ -853,7 +891,7 @@ function stopGenerationPolling() {
 }
 
 function stopPublicationPolling() {
-  if (publicationPoll) clearInterval(publicationPoll)
+  if (publicationPoll) clearTimeout(publicationPoll)
   publicationPoll = null
 }
 
@@ -1036,7 +1074,15 @@ async function loadArticlePublicationJob(articleId: number) {
 function startPublicationPolling(jobId: number) {
   stopPublicationPolling()
   void pollPublicationJob(jobId)
-  publicationPoll = setInterval(() => void pollPublicationJob(jobId), 3000)
+}
+
+function scheduleNextPublicationPoll(job: ArticlePublicationJob) {
+  stopPublicationPolling()
+  const scheduled = scheduledPublicationAt(job)
+  const delayMs = isScheduledPublicationJob(job) && scheduled && Date.parse(scheduled) - Date.now() > 30_000
+    ? 30_000
+    : 3000
+  publicationPoll = setTimeout(() => void pollPublicationJob(job.id), delayMs)
 }
 
 async function pollPublicationJob(jobId: number) {
@@ -1063,6 +1109,9 @@ async function pollPublicationJob(jobId: number) {
           color: 'error',
         })
       }
+    }
+    else {
+      scheduleNextPublicationPoll(job)
     }
   }
   catch (error) {
@@ -1390,7 +1439,7 @@ async function publishArticle() {
   saving.value = true
   try {
     const featuredImage = wordpressFeaturedImage.value
-    const result = await request<{ job: ArticlePublicationJob }>(
+    const result = await request<{ job: ArticlePublicationJob; notice?: string }>(
       `/api/v1/editorial/websites/${websiteId.value}/articles/${selectedArticle.value.id}/publish/${publishProfileId.value}`,
       {
         method: 'POST',
@@ -1407,9 +1456,21 @@ async function publishArticle() {
     )
     publicationJob.value = result.job
     startPublicationPolling(result.job.id)
+    try {
+      publications.value = await request<typeof publications.value>(
+        `/api/v1/editorial/websites/${websiteId.value}/articles/${selectedArticle.value.id}/publications`,
+      )
+    }
+    catch {
+      // Keep existing list if history refresh fails transiently
+    }
+    const scheduledTime = scheduledPublicationAt(result.job)
+    const isAutoScheduled = isScheduledPublicationJob(result.job)
     toast.add({
-      title: 'Article publication queued',
-      description: 'The background worker will publish through the selected CMS API.',
+      title: isAutoScheduled ? 'Scheduled for automatic publication' : 'Article publication queued',
+      description: isAutoScheduled && scheduledTime
+        ? `Automation will publish this article automatically at ${formatDateTime(scheduledTime)}.`
+        : result.notice || 'The background worker will publish through the selected CMS API.',
       color: 'success',
     })
   }
@@ -2814,7 +2875,7 @@ onMounted(async () => {
           <template #body>
             <p class="text-sm text-muted">
               {{ selectedArticle.blog_planner
-                ? 'Authorize one Gemini request if the draft passes the generation checks.'
+                ? 'Authorize one AI request if the draft passes the generation checks.'
                 : 'Authorize one AI request to correct the flagged draft.' }}
             </p>
           </template>
@@ -2848,7 +2909,7 @@ onMounted(async () => {
             <p v-if="websiteBlog?.error_message">{{ websiteBlog.error_message }}</p>
             Refresh the schedule in <NuxtLink to="/content-sources" class="underline">Content Sources</NuxtLink>.
             <template v-if="showSourceRetry">
-              Choose Retry generation to recheck the match and use Gemini only if the draft is eligible.
+              Choose Retry generation to recheck the match and use AI only if the draft is eligible.
             </template>
             <template v-else>Review the match and approve the updated post before publishing.</template>
           </template>
@@ -2860,7 +2921,7 @@ onMounted(async () => {
           :description="needsGenerationReview && !generationActive && (generationIssues.length || bannedWordViolations.length) ? undefined : generationStatusMessage"
         />
         <div
-          v-if="generationIssues.length"
+          v-if="!isMediumScope && generationIssues.length"
           class="rounded-md border border-amber-200 bg-amber-50 p-4 text-sm text-amber-950 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-100"
           aria-live="polite"
         >
@@ -3583,6 +3644,12 @@ onMounted(async () => {
             <h3 class="text-sm font-medium">
               {{ isWebsiteScope ? 'Website CMS publishing' : 'Medium publishing' }}
             </h3>
+            <p v-if="!isWebsiteScope" class="mt-1 text-xs text-slate-600 dark:text-slate-400">
+              Planned post date:
+              <strong class="font-medium text-slate-900 dark:text-slate-100">
+                {{ selectedArticle.topic_target_publish_at ? formatDateTime(selectedArticle.topic_target_publish_at) : 'Unscheduled' }}
+              </strong>
+            </p>
             <button type="button" class="text-xs text-primary underline" @click="mediumSettingsOpen = true">
               {{ isWebsiteScope ? 'Manage website CMS profiles above' : 'Manage medium publishing profiles above' }}
             </button>
@@ -3712,15 +3779,20 @@ onMounted(async () => {
             </label>
             <UButton
               :disabled="saving || selectedArticle.status !== 'approved' || !publishProfileId
+                || activePublicationForSelectedProfile
                 || (requestedPublishStatus === 'schedule' && (!scheduledPublishAt || publishPlatform !== 'wordpress_com'))"
               @click="publishArticle"
             >
               <Send class="mr-1 h-4 w-4" />
-              {{ publishPlatform === 'telegraph'
-                ? 'Queue public Telegraph page'
-                : requestedPublishStatus === 'schedule'
-                  ? 'Schedule in WordPress.com'
-                  : 'Queue publish' }}
+              {{ activePublicationForSelectedProfile && isScheduledPublicationJob(publicationJob)
+                ? 'Scheduled for automatic publish'
+                : activePublicationForSelectedProfile
+                  ? 'Publication queued'
+                  : publishPlatform === 'telegraph'
+                    ? 'Queue public Telegraph page'
+                    : requestedPublishStatus === 'schedule'
+                      ? 'Schedule in WordPress.com'
+                      : 'Queue publish' }}
             </UButton>
             <p v-if="!availablePublishProfiles.length" class="w-full text-xs text-amber-700 dark:text-amber-300">
               {{ isMediumScope
@@ -3731,9 +3803,17 @@ onMounted(async () => {
           <UAlert
             v-if="publicationJob && ['queued', 'processing', 'verification_required'].includes(publicationJob.status)"
             :color="publicationJob.status === 'verification_required' ? 'warning' : 'info'"
-            :title="publicationJob.status === 'verification_required' ? 'Verify CMS before retrying'
-              : websiteBlog && publicationJob.status === 'queued' ? 'Scheduled website publication' : 'Publication job running'"
-            :description="publicationJob.error_message || `Job #${publicationJob.id} · ${publicationJob.status}`"
+            :title="publicationJob.status === 'verification_required'
+              ? 'Verify CMS before retrying'
+              : websiteBlog && publicationJob.status === 'queued'
+                ? 'Scheduled website publication'
+                : isScheduledPublicationJob(publicationJob)
+                  ? 'Scheduled for automatic publication'
+                  : 'Publication job running'"
+            :description="publicationJob.error_message
+              || (isScheduledPublicationJob(publicationJob) && scheduledPublicationAt(publicationJob)
+                ? `Job #${publicationJob.id} · Automation will publish automatically at ${formatDateTime(scheduledPublicationAt(publicationJob))}`
+                : `Job #${publicationJob.id} · ${publicationJob.status}`)"
           />
           <UButton
             v-if="publicationJob?.status === 'failed'"

@@ -748,6 +748,8 @@ def test_localai_keyword_research_uses_zero_gemini_and_sanitizes_urls(
     assert len(candidates) == 1
     assert candidates[0].category_id == 5
     assert candidates[0].reference_urls == [authorized_url]
+    assert candidates[0]._research_provider == "localai"
+    assert "_research_provider" not in candidates[0].model_dump()
 
 
 # ---------------------------------------------------------------------------
@@ -1259,7 +1261,7 @@ def test_generate_10_planned_keywords_uses_localai_categories_and_blocks_used_pa
         return [item.primary_keyword for item in (casino_pool if cat.id == 10 else slots_pool)]
 
     monkeypatch.setattr(svc, "_planned_keyword_batch", fake_research)
-    monkeypatch.setattr(svc, "_resolve_localai_config", lambda: ("http://localai", "", "m", 60))
+    monkeypatch.setattr(svc, "config_for", lambda _task: ("http://localai", "", "m", 60))
 
     result = svc.generate_planned_keywords(1, count=10, user_id=1)
     assert len(result.added) == 10
@@ -1296,10 +1298,13 @@ def test_weekly_blog_plan_consumes_queued_planned_keywords_first() -> None:
         return ([], None)
 
     svc, repo = _make_weekly_service({1: site}, cats, inv_factory, research_fn)
-    svc._prepare_planned_candidates = lambda **_kw: [  # type: ignore[method-assign]
+    prepared = [
         _make_candidate(10, "baccarat shoe cutting rules"),
         _make_candidate(11, "slot volatility rating"),
     ]
+    prepared[0]._research_provider = "openrouter"
+    prepared[1]._research_provider = "localai"
+    svc._prepare_planned_candidates = lambda **_kw: prepared  # type: ignore[method-assign]
     repo.settings_rows[1] = BlogGenerationSettings(
         posts=2, frequency="weekly", publication_time=time(9),
     )
@@ -1310,6 +1315,12 @@ def test_weekly_blog_plan_consumes_queued_planned_keywords_first() -> None:
     # Consumed both queued planned keywords without even needing live category research
     assert category_research_calls == 0
     assert site.planned_keyword_bank == []
+    assert {
+        row.primary_keyword: row.research_audit["research_provider"] for row in week.articles
+    } == {
+        "baccarat shoe cutting rules": "openrouter",
+        "slot volatility rating": "localai",
+    }
     assert {row.primary_keyword for row in week.articles} == {
         "baccarat shoe cutting rules",
         "slot volatility rating",

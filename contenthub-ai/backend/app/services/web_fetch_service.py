@@ -24,8 +24,10 @@ from app.repositories.ai_repo import AiRepositoryProtocol, SQLAlchemyAiRepositor
 from app.repositories.settings_repo import SettingsRepositoryProtocol, SQLAlchemySettingsRepository
 from app.services.ai.context_builder import sanitize_untrusted_text
 from app.services.ai.exceptions import AiError, AiPermanentError
+from app.services.ai.function_routing import assigned_provider
 from app.services.ai.localai import LocalAiProvider
 from app.services.ai.prompt_log import classify_ai_log_status, start_ai_prompt_log
+from app.services.ai.provider_runtime import chat_config
 from app.services.ai.token_tracker import estimate_tokens_from_text
 from app.services.content_source_extract import extract_sports, structured_payloads
 from app.services.monitoring.health_service import HealthService
@@ -662,10 +664,22 @@ def resolve_localai_runtime_config(
     settings: Settings,
     *,
     ai_repo: AiRepositoryProtocol | None = None,
+    function: str | None = None,
 ) -> dict[str, Any]:
     """Resolve active OpenRouter (or legacy LocalAI) target (DB overrides .env; never Gemini)."""
     repo = ai_repo or (SQLAlchemyAiRepository(db) if db is not None else None)
     if repo is not None:
+        if function:
+            try:
+                selected = assigned_provider(repo, function)
+                if selected:
+                    config = chat_config(settings, selected)
+                    config["max_output_tokens"] = min(max(256, selected.max_output_tokens), 4096)
+                    return {
+                        **config, "provider_type": selected.provider_type, "source": "database",
+                    }
+            except (AiError, ConfigurationError) as exc:
+                raise WebFetchError(exc.detail, code=exc.code, status_code=exc.status_code) from exc
         providers = [
             p
             for p in repo.list_providers()
@@ -1042,7 +1056,7 @@ class WebFetchService:
             )
 
         localai_cfg = resolve_localai_runtime_config(
-            self.db, self.settings, ai_repo=self.ai_repo
+            self.db, self.settings, ai_repo=self.ai_repo, function="web_fetch_analysis"
         )
         cache_material = json.dumps(
             {
@@ -1050,6 +1064,8 @@ class WebFetchService:
                 "sha": page.content_sha256,
                 "instructions": clean_instructions,
                 "expect_json": expect_json,
+                "provider_id": localai_cfg["provider_id"],
+                "base_url": localai_cfg["base_url"],
                 "model": localai_cfg["model_name"],
                 "use_tool_calling": use_tool_calling,
             },
@@ -1147,7 +1163,7 @@ class WebFetchService:
                     )
                     log_session.step(
                         "request_sent",
-                        f"Acquired AI slot ({slot_limit}) and sent request to LocalAI "
+                        f"Using AI slot ({slot_limit}) for {localai_cfg['model_name']} "
                         f"({mode_label}, timeout {localai_cfg['timeout_seconds']}s).",
                         detail=f"Endpoint: {localai_cfg['base_url']}",
                     )
@@ -1214,7 +1230,7 @@ class WebFetchService:
             if log_session is not None:
                 log_session.step(
                     "response_received",
-                    f"Received response from LocalAI ({len(raw_response):,} chars).",
+                    f"Received response ({len(raw_response):,} chars).",
                     detail=(
                         f"Tool calls used: {tool_calls_used}" if tool_calls_used else None
                     ),
@@ -1226,7 +1242,7 @@ class WebFetchService:
                     parsed_json = json.loads(raw_response)
                 except ValueError as exc:
                     raise AiPermanentError(
-                        f"LocalAI returned invalid JSON: {exc}",
+                        f"The model returned invalid JSON: {exc}",
                         code="LOCALAI_INVALID_JSON",
                         status_code=502,
                     ) from exc

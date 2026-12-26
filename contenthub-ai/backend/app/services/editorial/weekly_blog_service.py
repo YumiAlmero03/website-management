@@ -169,7 +169,7 @@ class WeeklyBlogService:
         count: int,
         already_rejected_keywords: list[str],
     ) -> tuple[list[LocalAiKeywordCandidate], str | None]:
-        """Research candidate keywords via LocalAI ONLY (never Gemini)."""
+        """Research candidate keywords via OpenRouter or LocalAI."""
         return self._keyword_research_service().research_for_category(
             site=site,
             category=category,
@@ -191,7 +191,7 @@ class WeeklyBlogService:
         language: str,
         limit: int,
     ) -> list[LocalAiKeywordCandidate]:
-        """Match queued planned keywords to active Blog Categories via LocalAI ONLY."""
+        """Match queued planned keywords to active Blog Categories via OpenRouter or LocalAI."""
         return self._keyword_research_service().prepare_planned_keywords(
             site=site,
             planned_keywords=planned_keywords,
@@ -366,6 +366,7 @@ class WeeklyBlogService:
             reference_urls=tuple(raw.reference_urls[:6]),
             selection_reason=selection_reason,
             from_planned=primary_id in planned_bank_ids,
+            research_provider=raw._research_provider,
         )
 
     def _plan_category_candidates(
@@ -532,7 +533,7 @@ class WeeklyBlogService:
                     exhausted_ids.add(category.id)
                     msg = (
                         f"Category '{category.name}' had no remaining unused keywords "
-                        f"after {attempts_per_category[category.id]} LocalAI research attempt(s)."
+                        f"after {attempts_per_category[category.id]} research attempt(s)."
                     )
                     if msg not in shortage_reasons:
                         shortage_reasons.append(msg)
@@ -670,8 +671,9 @@ class WeeklyBlogService:
                 f"website keywords)."
             )
 
+        sources = {item.research_provider for item, _ in accepted if item.research_provider}
         planning_summary: dict[str, Any] = {
-            "research_provider": "localai",
+            "research_provider": ", ".join(sorted(sources)) or None,
             "planned_at": utc_now_naive().isoformat(),
             "active_category_count": len(locked_categories),
             "inventory_warning": locked_inventory.inventory_warning,
@@ -738,7 +740,7 @@ class WeeklyBlogService:
                 "relevance_reason": candidate.relevance_reason,
                 "research_required": candidate.research_required,
                 "reference_urls": list(candidate.reference_urls),
-                "research_provider": "localai",
+                "research_provider": candidate.research_provider,
             },
         )
         self.repository.db.add(topic)
@@ -763,7 +765,7 @@ class WeeklyBlogService:
             change_note="Website blog planned",
         )
         audit_payload = {
-            "research_provider": "localai",
+            "research_provider": candidate.research_provider,
             "category_id": candidate.category_id,
             "category_name": candidate.category_name,
             "topic": candidate.topic,

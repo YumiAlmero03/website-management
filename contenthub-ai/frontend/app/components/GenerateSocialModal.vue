@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { AlertCircle, ArrowRight, CheckCircle2, Sparkles } from 'lucide-vue-next'
 import type {
+  AiFunction,
+  AiFunctionOption,
   AiGenerationJob,
-  AiProviderItem,
   ContentDetail,
   ContentListItem,
   GenerateSocialDestinationsPreview,
@@ -25,7 +26,7 @@ const toast = useToast()
 
 const loadingPreview = ref(false)
 const destinations = ref<GenerateSocialDestinationsPreview | null>(null)
-const providers = ref<AiProviderItem[]>([])
+const providers = ref<AiFunctionOption[]>([])
 const loadError = ref<string | null>(null)
 
 const contextMode = ref('optimized')
@@ -50,16 +51,17 @@ async function loadPreview() {
   loadingPreview.value = true
   loadError.value = null
   activeJob.value = null
+  selectedProviderId.value = 'default'
   clearPoll()
   try {
     const [destRes, provRes] = await Promise.all([
       request<GenerateSocialDestinationsPreview>(
         `/api/v1/contents/${props.content.id}/social-destinations`,
       ),
-      request<AiProviderItem[]>('/api/v1/ai/providers'),
+      request<AiFunction[]>('/api/v1/ai/functions'),
     ])
     destinations.value = destRes
-    providers.value = provRes
+    providers.value = provRes.find(row => row.key === 'social_generation')?.options ?? []
   }
   catch (err) {
     loadError.value = extractErrorMessage(err, 'Could not load configured social destinations.')
@@ -107,7 +109,7 @@ async function triggerGeneration() {
     activeJob.value = job
     toast.add({
       title: `Generation job #${job.id} queued`,
-      description: 'Processing Gemini structured social batch in background.',
+      description: 'Social drafts are being generated in the background.',
       color: 'success',
     })
     startPolling(job.id)
@@ -236,18 +238,18 @@ onUnmounted(() => {
                 </select>
               </div>
               <div>
-                <label class="mb-1 block font-medium">Gemini Configuration</label>
+                <label class="mb-1 block font-medium">AI configuration for this run</label>
                 <select
                   v-model="selectedProviderId"
                   class="h-9 w-full rounded-md border border-slate-200 bg-white px-2.5 text-xs dark:border-slate-700 dark:bg-slate-900"
                 >
-                  <option value="default">Active Default Gemini Config</option>
+                  <option value="default">Use AI Management settings</option>
                   <option
                     v-for="prov in providers"
-                    :key="prov.id"
-                    :value="String(prov.id)"
+                    :key="prov.provider_id"
+                    :value="String(prov.provider_id)"
                   >
-                    {{ prov.name }} ({{ prov.selected_model }})
+                    {{ prov.name }} ({{ prov.model }})
                   </option>
                 </select>
               </div>
@@ -315,7 +317,7 @@ onUnmounted(() => {
                 @click="triggerGeneration"
               >
                 <Sparkles class="mr-1 h-3.5 w-3.5" />
-                {{ providers.length === 0 ? 'Configure Gemini First' : 'Generate Social Drafts' }}
+                {{ providers.length === 0 ? 'Configure AI First' : 'Generate Social Drafts' }}
               </UButton>
             </div>
           </template>

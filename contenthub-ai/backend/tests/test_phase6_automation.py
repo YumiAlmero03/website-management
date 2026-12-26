@@ -293,3 +293,60 @@ def test_managed_social_publishing_rejects_wrong_site_and_changed_revision() -> 
     service._mark_job_failed.assert_called_once()
     assert "revision" in service._mark_job_failed.call_args.kwargs["message"]
     service._prepare_media_inputs.assert_not_called()
+
+
+def test_dispatch_due_article_publications_enqueues_without_waiting_for_daily_rule(
+    test_settings: Settings,
+) -> None:
+    from app.models.automation import AutomationRule
+
+    settings = test_settings.model_copy(update={"automation_managed_schedules": True})
+    service = AutomationService(settings, Mock())
+    repo = Mock()
+    service.repo = repo
+
+    # Fast lock-free path when no queued article is due yet.
+    repo.article_publish_due_websites.return_value = []
+    assert service.dispatch_due_article_publications() == 0
+    repo.control.assert_not_called()
+
+    # When a queued article hits its planned post date, enqueue article_publish immediately
+    # without disturbing the daily rule's next_run_at.
+    tomorrow = datetime(2026, 12, 27, 1, 0)
+    rule = AutomationRule(
+        id=18,
+        kind="article_publish",
+        global_kind="article_publish",
+        enabled=True,
+        frequency="daily",
+        time="09:00",
+        priority=1,
+        max_attempts=3,
+        next_run_at=tomorrow,
+        review_reason=None,
+    )
+    repo.article_publish_due_websites.return_value = [2]
+    repo.control.return_value.paused = False
+    repo.rule.return_value = rule
+    repo.active_job.return_value = None
+    repo.recent_article_publish_failure.return_value = False
+
+    assert service.dispatch_due_article_publications() == 1
+    repo.add_job.assert_called_once()
+    enqueued_job = repo.add_job.call_args.args[0]
+    assert enqueued_job.kind == "article_publish"
+    assert enqueued_job.website_id == 2
+    assert rule.next_run_at == tomorrow
+    repo.db.commit.assert_called_once()
+
+    # Cooldown prevents tight re-enqueue loops after a recent failure/skip.
+    repo.add_job.reset_mock()
+    repo.recent_article_publish_failure.return_value = True
+    assert service.dispatch_due_article_publications() == 0
+    repo.add_job.assert_not_called()
+
+    # Emergency pause blocks due-article dispatch.
+    repo.recent_article_publish_failure.return_value = False
+    repo.control.return_value.paused = True
+    assert service.dispatch_due_article_publications() == 0
+    repo.add_job.assert_not_called()

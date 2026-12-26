@@ -435,3 +435,89 @@ def test_hashnode_automation_remains_explicitly_blocked() -> None:
 
     with pytest.raises(ValidationAppError, match="official API contract"):
         service._validate_profile_platform("hashnode")
+
+
+def test_medium_enqueue_auto_schedules_future_reserved_slot_and_blocks_early_execution() -> None:
+    repo = _EditorialRepo(platform="telegraph", credentials={})
+    repo.profile.medium_id = 2
+    repo.profile.enabled = True
+    repo.profile.connection_status = "connected"
+    future_at = (utc_now_naive() + timedelta(hours=3)).replace(microsecond=0)
+    repo.topic.medium_id = 2
+    repo.topic.reservation_id = 44
+    repo.topic.target_publish_at = future_at
+    repo.topic.brief_json = {}
+    repo.topic_reference_is_current = lambda *_args, **_kwargs: True
+
+    reservation = SimpleNamespace(
+        id=44,
+        medium_id=2,
+        website_id=7,
+        status="reserved",
+        scheduled_at=future_at,
+    )
+
+    class _MediumServiceStub:
+        def __init__(self) -> None:
+            self.repo = SimpleNamespace(
+                reservation=lambda medium_id, reservation_id: (
+                    reservation if medium_id == 2 and reservation_id == 44 else None
+                )
+            )
+            self.validate_calls: list[bool] = []
+
+        def ensure_website_assigned(self, _medium_id: int, _website_id: int) -> None:
+            return None
+
+        def validate_reservation_for_publication(
+            self,
+            medium_id: int,
+            reservation_id: int,
+            website_id: int,
+            *,
+            publish_at: datetime | None = None,
+            require_due: bool = True,
+        ):
+            self.validate_calls.append(require_due)
+            now = publish_at or utc_now_naive()
+            if require_due and reservation.scheduled_at > now:
+                raise ConflictError(
+                    "Publication cannot run before its reserved schedule time.",
+                    code="MEDIUM_SLOT_NOT_DUE",
+                )
+            return reservation
+
+    dispatched: list[int] = []
+    medium_stub = _MediumServiceStub()
+    service = _service(
+        repo,
+        httpx.MockTransport(lambda _req: pytest.fail("Should not publish before planned time")),
+    )
+    service.medium_service = medium_stub
+    service.dispatcher = dispatched.append
+    service._assigned_medium = lambda _website_id, _medium_id: None
+
+    queued = service.enqueue_publication(
+        7,
+        3,
+        repo.profile.id,
+        requested_status="publish",
+        available_at=None,
+        dispatch=True,
+    )
+
+    assert dispatched == []
+    assert queued.job.status == "queued"
+    assert queued.job.available_at == future_at
+    assert queued.job.result_json["stage"] == "scheduled"
+    assert queued.job.result_json["scheduled_at"] == future_at.isoformat()
+    assert repo.records[0].publication_type == "scheduled"
+    assert repo.records[0].scheduled_at == future_at
+    assert "planned post date" in queued.notice.lower()
+    assert medium_stub.validate_calls == [False]
+
+    # Executing early still enforces require_due=True and refuses early publish.
+    early = service.execute_job(queued.job.id)
+    assert early.status == "failed"
+    assert "reserved schedule time" in (early.error_message or "")
+    assert medium_stub.validate_calls == [False, True]

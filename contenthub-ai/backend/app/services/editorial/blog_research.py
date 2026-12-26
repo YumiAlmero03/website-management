@@ -20,7 +20,6 @@ from sqlalchemy.orm import Session
 
 from app.config import Settings
 from app.core.exceptions import ConfigurationError
-from app.core.security import decrypt_secret
 from app.models.base import ensure_utc, utc_now
 from app.models.content_source import ContentSource, SportsScheduleItem
 from app.models.editorial import EditorialArticleSource
@@ -30,12 +29,14 @@ from app.schemas.content_source import public_http_url
 from app.services.ai.cache import AiResponseCacheService, compute_cache_key, compute_sha256_json
 from app.services.ai.context_builder import sanitize_untrusted_text
 from app.services.ai.exceptions import AiError
+from app.services.ai.function_routing import assigned_provider
 from app.services.ai.localai import LocalAiProvider
 from app.services.ai.prompt_log import (
     classify_ai_log_status,
     record_ai_prompt_log,
     start_ai_prompt_log,
 )
+from app.services.ai.provider_runtime import chat_base_url, provider_key
 from app.services.content_source import SUPPORTED_TYPES, ContentSourceService
 from app.services.content_source_extract import MANILA
 from app.services.match_eligibility import eligible_match, fresh_match_record, match_reference
@@ -434,6 +435,11 @@ class BlogResearchService:
             return result
 
         issue = None
+        try:
+            localai_provider = assigned_provider(self.ai_repo, "blog_research") or localai_provider
+        except AiError as exc:
+            result.issues.append(str(exc))
+            return result
         if localai_provider or (self.settings.localai_enabled and self.settings.localai_model):
             try:
                 selections = self._select_evidence(
@@ -447,12 +453,17 @@ class BlogResearchService:
                     localai_provider,
                 )
             except (AiError, ConfigurationError, ValidationError, ValueError):
+                service = (
+                    "OpenRouter"
+                    if getattr(localai_provider, "provider_type", None) == "openrouter"
+                    else "LocalAI"
+                )
                 issue = (
-                    "LocalAI could not verify research relevance. Check its configuration and "
-                    "retry research."
+                    f"{service} could not verify research relevance. "
+                    "Check its configuration and retry research."
                 )
         else:
-            issue = "Configure an active LocalAI provider to check research relevance."
+            issue = "Set up OpenRouter or LocalAI to check research relevance."
         if issue:
             if required:
                 result.issues.append(issue)
@@ -703,7 +714,9 @@ class BlogResearchService:
                 for index, row in enumerate(candidates)
             ],
         }
-        base_url = (provider.base_url if provider else None) or self.settings.localai_base_url
+        base_url = (
+            chat_base_url(self.settings, provider) if provider else self.settings.localai_base_url
+        )
         model_name = provider.selected_model if provider else self.settings.localai_model
         timeout = (
             provider.request_timeout_seconds if provider else self.settings.localai_timeout_seconds
@@ -795,9 +808,9 @@ class BlogResearchService:
                     return validate(entry[1])
                 _local_cache.pop(key, None)
 
-        api_key = self.settings.localai_api_key if provider is None else ""
-        if provider and provider.encrypted_api_key:
-            api_key = decrypt_secret(provider.encrypted_api_key, self.settings.app_encryption_key)
+        api_key = (
+            provider_key(self.settings, provider) if provider else self.settings.localai_api_key
+        )
         started = monotonic()
         response = None
         log_session = start_ai_prompt_log(
@@ -820,7 +833,7 @@ class BlogResearchService:
         try:
             log_session.step(
                 "request_sent",
-                f"Sending research selection prompt to LocalAI (timeout {timeout}s).",
+                f"Sending research to {model_name} (timeout {timeout}s).",
                 detail=f"Endpoint: {base_url}",
             )
             response = self.localai.evaluate_blog_context(

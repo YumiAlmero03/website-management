@@ -105,6 +105,84 @@ async def _daily_indexing_scheduler_loop(app: FastAPI, cfg: Settings) -> None:
         await asyncio.sleep(30)
 
 
+async def _deferred_ai_jobs_loop(app: FastAPI, cfg: Settings) -> None:
+    """Pick up queued/deferred AI generation jobs once their retry time arrives."""
+    from sqlalchemy import or_, select
+
+    from app.core.dependencies import (
+        get_activity_log_repo,
+        get_ai_generation_service,
+        get_ai_provider_client,
+        get_ai_repo,
+        get_content_repo,
+        get_editorial_repo,
+        get_keyword_approval_repo,
+        get_media_repo,
+        get_publishing_repo,
+        get_social_image_generation_service,
+        get_social_profile_repo,
+        get_website_repo,
+    )
+    from app.database import get_session_factory
+    from app.models.ai_generation_job import AiGenerationJob
+    from app.models.base import utc_now_naive
+
+    def _run_due() -> int:
+        now = utc_now_naive()
+        with get_session_factory()() as db:
+            due_ids = list(
+                db.scalars(
+                    select(AiGenerationJob.id)
+                    .where(
+                        AiGenerationJob.status.in_(("deferred", "queued")),
+                        or_(
+                            AiGenerationJob.next_retry_at.is_(None),
+                            AiGenerationJob.next_retry_at <= now,
+                        ),
+                    )
+                    .order_by(AiGenerationJob.id.asc())
+                    .limit(3)
+                )
+            )
+            if not due_ids:
+                return 0
+            ai_repo = get_ai_repo(db)
+            media_repo = get_media_repo(db)
+            provider_client = get_ai_provider_client()
+            image_svc = get_social_image_generation_service(
+                settings=cfg,
+                ai_repo=ai_repo,
+                media_repo=media_repo,
+                provider_client=provider_client,
+            )
+            svc = get_ai_generation_service(
+                settings=cfg,
+                ai_repo=ai_repo,
+                website_repo=get_website_repo(db),
+                content_repo=get_content_repo(db),
+                keyword_repo=get_keyword_approval_repo(db),
+                social_profile_repo=get_social_profile_repo(db),
+                editorial_repo=get_editorial_repo(db),
+                publishing_repo=get_publishing_repo(db),
+                activity_repo=get_activity_log_repo(db),
+                provider_client=provider_client,
+                image_generation_service=image_svc,
+            )
+            ran = 0
+            for job_id in due_ids:
+                svc.execute_job(job_id)
+                ran += 1
+            return ran
+
+    logger.info("Deferred AI generation job loop started (poll=5s)")
+    while True:
+        try:
+            await asyncio.to_thread(_run_due)
+        except Exception as exc:  # pragma: no cover - defensive background loop guard
+            logger.warning("Deferred AI jobs check failed (%s): %s", type(exc).__name__, exc)
+        await asyncio.sleep(5)
+
+
 async def _telegraph_auto_publish_loop(app: FastAPI, cfg: Settings) -> None:
     """Publish due scheduled Telegraph article jobs automatically under MySQL lock."""
     interval = max(5, int(cfg.telegraph_auto_publish_poll_seconds))
@@ -250,14 +328,24 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
         and cfg.google_submission_scheduler_poll_seconds > 0
     ):
         google_sub_task = asyncio.create_task(_google_submission_scheduler_loop(_app, cfg))
+    deferred_ai_task: asyncio.Task[None] | None = None
+    if cfg.app_env != "test":
+        deferred_ai_task = asyncio.create_task(_deferred_ai_jobs_loop(_app, cfg))
     _app.state.indexing_scheduler_task = scheduler_task
     _app.state.telegraph_auto_publish_task = telegraph_task
     _app.state.wordpress_com_sync_task = wordpress_com_task
     _app.state.google_submission_scheduler_task = google_sub_task
+    _app.state.deferred_ai_jobs_task = deferred_ai_task
     try:
         yield
     finally:
-        for task in (scheduler_task, telegraph_task, wordpress_com_task, google_sub_task):
+        for task in (
+            scheduler_task,
+            telegraph_task,
+            wordpress_com_task,
+            google_sub_task,
+            deferred_ai_task,
+        ):
             if task is not None:
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):

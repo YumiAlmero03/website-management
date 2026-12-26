@@ -36,7 +36,10 @@ const providerItems = computed(() => [
 ])
 const taskLabels: Record<string, string> = {
   social_generation: 'Social drafts',
+  weekly_relevance: 'Weekly backlink relevance',
+  weekly_social_batch: 'Weekly social captions',
   social_image_generation: 'Social image generation',
+  blog_image_generation: 'Blog Planner image generation',
   editorial_image_generation: 'Editorial blog image generation',
   article_generation: 'Article / Blog generation',
   knowledge_analysis: 'Website knowledge',
@@ -44,7 +47,8 @@ const taskLabels: Record<string, string> = {
   blog_category_classification: 'Blog category discovery',
   blog_keyword_research: 'Blog keyword research',
   blog_topic_similarity: 'Blog duplicate check',
-  planned_keyword_generation: 'Planned keyword prep',
+  planned_keyword_generation: 'Planned keyword generation',
+  planned_keyword_preparation: 'Planned keyword preparation',
   blog_research: 'Blog research evidence',
   blog_link_relevance: 'Blog internal link check',
   content_source_extraction: 'Content source AI',

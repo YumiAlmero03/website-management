@@ -58,7 +58,12 @@ export APP_BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
 cd "$APP_DIR"
 
-echo "[3/6] Using OpenRouter over HTTPS (bundled localai container is disabled by default)..."
+echo "[3/6] Ensuring LocalAI container is running (volumes preserved)..."
+if grep -Eq '^LOCALAI_ENABLED=(true|1|yes)' .env 2>/dev/null; then
+  docker compose up -d localai
+else
+  echo "LOCALAI_ENABLED is not true in .env; skipping bundled localai start."
+fi
 
 echo "[4/6] Building backend and frontend..."
 docker compose build api web
