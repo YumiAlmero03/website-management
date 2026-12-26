@@ -68,7 +68,8 @@ fi
 echo "[4/6] Building backend and frontend..."
 docker compose build api web
 
-echo "[5/6] Updating application containers (never using down -v)..."
+echo "[5/6] Applying Alembic migrations and updating application containers (never using down -v)..."
+docker compose run --rm --no-deps api alembic upgrade head
 docker compose up -d --no-deps api worker scheduler web
 
 echo "[6/6] Checking status..."

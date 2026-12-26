@@ -140,6 +140,14 @@ class EditorialRepositoryProtocol(Protocol):
     def get_profile_by_id(self, profile_id: int) -> ArticlePublishingProfile | None: ...
     def list_profiles(self, website_id: int) -> list[ArticlePublishingProfile]: ...
     def get_profile_for_medium(self, medium_id: int) -> ArticlePublishingProfile | None: ...
+    def profile_name_exists(
+        self,
+        website_id: int,
+        platform: str,
+        name: str,
+        *,
+        exclude_profile_id: int | None = None,
+    ) -> bool: ...
     def claim_telegraph_account_creation(self, profile_id: int) -> ArticlePublishingProfile: ...
     def medium_sources(
         self,
@@ -736,6 +744,24 @@ class SQLAlchemyEditorialRepository:
             select(ArticlePublishingProfile).where(ArticlePublishingProfile.medium_id == medium_id)
         )
 
+    def profile_name_exists(
+        self,
+        website_id: int,
+        platform: str,
+        name: str,
+        *,
+        exclude_profile_id: int | None = None,
+    ) -> bool:
+        normalized = name.strip().lower()
+        statement = select(ArticlePublishingProfile.id).where(
+            ArticlePublishingProfile.website_id == website_id,
+            ArticlePublishingProfile.platform == platform,
+            func.lower(ArticlePublishingProfile.name) == normalized,
+        )
+        if exclude_profile_id is not None:
+            statement = statement.where(ArticlePublishingProfile.id != exclude_profile_id)
+        return self.db.scalar(statement.limit(1)) is not None
+
     def claim_telegraph_account_creation(self, profile_id: int) -> ArticlePublishingProfile:
         profile = self.db.get(
             ArticlePublishingProfile, profile_id, with_for_update=True, populate_existing=True
@@ -1018,7 +1044,21 @@ class SQLAlchemyEditorialRepository:
             )
             row.medium_id = medium.id
         self.db.add(row)
-        self.db.commit()
+        try:
+            self.db.commit()
+        except IntegrityError as exc:
+            self.db.rollback()
+            orig_text = str(getattr(exc, "orig", exc)).lower()
+            if "uq_article_publishing_profile_medium" in orig_text:
+                raise ConflictError("This medium already has an editorial integration.") from exc
+            if "uq_article_publishing_profile" in orig_text:
+                raise ConflictError(
+                    "An editorial integration with this name already exists on this platform. "
+                    "Choose a different account name."
+                ) from exc
+            raise ConflictError(
+                "Could not save the editorial integration due to a conflict."
+            ) from exc
         self.db.refresh(row)
         return row
 
@@ -1027,7 +1067,19 @@ class SQLAlchemyEditorialRepository:
     ) -> ArticlePublishingProfile:
         for key, value in data.items():
             setattr(profile, key, value)
-        self.db.commit()
+        try:
+            self.db.commit()
+        except IntegrityError as exc:
+            self.db.rollback()
+            orig_text = str(getattr(exc, "orig", exc)).lower()
+            if "uq_article_publishing_profile" in orig_text:
+                raise ConflictError(
+                    "An editorial integration with this name already exists on this platform. "
+                    "Choose a different account name."
+                ) from exc
+            raise ConflictError(
+                "Could not update the editorial integration due to a conflict."
+            ) from exc
         self.db.refresh(profile)
         return profile
 

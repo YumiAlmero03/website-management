@@ -702,6 +702,9 @@ class ArticlePublishingService:
         except PublisherError as exc:
             self.editorial_repo.update_profile(profile, {"connection_status": "error"})
             raise ValidationAppError(str(exc), code=exc.code) from exc
+        except ValidationAppError:
+            self.editorial_repo.update_profile(profile, {"connection_status": "error"})
+            raise
         access_token = result.get("access_token")
         if not isinstance(access_token, str) or not access_token:
             raise ConflictError(
@@ -731,24 +734,70 @@ class ArticlePublishingService:
             raise ValidationAppError("Choose an active Telegraph Editorial medium.")
         return medium
 
+    def _resolve_active_website_id(self, preferred_website_id: int | None = None) -> int:
+        active_sites = self.medium_service.repo.active_website_ids() if self.medium_service else []
+        if not active_sites:
+            raise ValidationAppError("Add an active website before configuring Telegraph.")
+        if preferred_website_id is not None and preferred_website_id in active_sites:
+            return preferred_website_id
+        return active_sites[0]
+
+    def _unique_medium_profile_name(
+        self,
+        website_id: int,
+        platform: str,
+        base_name: str,
+        medium_id: int,
+        *,
+        exclude_profile_id: int | None = None,
+    ) -> str:
+        cleaned = base_name.strip()[:150] or f"{platform}-{medium_id}"
+        exists_fn = getattr(self.editorial_repo, "profile_name_exists", None)
+        if not callable(exists_fn):
+            return cleaned
+        if not exists_fn(website_id, platform, cleaned, exclude_profile_id=exclude_profile_id):
+            return cleaned
+        suffix = f" (#{medium_id})"
+        candidate = f"{cleaned[: 150 - len(suffix)].rstrip()}{suffix}"
+        if not exists_fn(website_id, platform, candidate, exclude_profile_id=exclude_profile_id):
+            return candidate
+        for counter in range(2, 100):
+            counter_suffix = f" (#{medium_id}-{counter})"
+            candidate = f"{cleaned[: 150 - len(counter_suffix)].rstrip()}{counter_suffix}"
+            if not exists_fn(
+                website_id, platform, candidate, exclude_profile_id=exclude_profile_id
+            ):
+                return candidate
+        return candidate
+
     def _ensure_telegraph_medium_profile(self, medium_id: int) -> Any:
         medium = self._telegraph_medium(medium_id)
         existing = self.editorial_repo.get_profile_for_medium(medium_id)
         if existing is not None:
             return existing
-        active_sites = self.medium_service.repo.active_website_ids() if self.medium_service else []
-        if not active_sites:
-            raise ValidationAppError("Add an active website before configuring Telegraph.")
-        created = self.create_profile(
-            active_sites[0],
-            {
-                "platform": "telegraph",
-                "medium_id": medium.id,
-                "name": medium.account_name,
-                "destination_url": "https://telegra.ph",
-                "settings": {"short_name": medium.account_name[:32]},
-            },
+        website_id = self._resolve_active_website_id()
+        profile_name = self._unique_medium_profile_name(
+            website_id,
+            "telegraph",
+            medium.account_name,
+            medium.id,
         )
+        try:
+            created = self.create_profile(
+                website_id,
+                {
+                    "platform": "telegraph",
+                    "medium_id": medium.id,
+                    "name": profile_name,
+                    "destination_url": "https://telegra.ph",
+                    "settings": {"short_name": medium.account_name[:32]},
+                },
+            )
+        except ConflictError:
+            raced = self.editorial_repo.get_profile_for_medium(medium_id)
+            if raced is not None:
+                return raced
+            raise
         profile = self.editorial_repo.get_profile_by_id(created.id)
         assert profile is not None
         return profile
@@ -758,6 +807,7 @@ class ArticlePublishingService:
     ) -> ArticlePublishingProfileResponse:
         medium = self._telegraph_medium(medium_id)
         profile = self._ensure_telegraph_medium_profile(medium_id)
+        target_site_id = self._resolve_active_website_id(profile.website_id)
         merged_settings = dict(profile.settings_json or {})
         for field in ("short_name", "author_name", "author_url"):
             if field in config:
@@ -767,13 +817,20 @@ class ArticlePublishingService:
             merged_settings["short_name"] = medium.account_name[:32]
 
         token = str(config.get("access_token") or "").strip()
+        profile_name = self._unique_medium_profile_name(
+            profile.website_id,
+            "telegraph",
+            medium.account_name,
+            medium.id,
+            exclude_profile_id=profile.id,
+        )
         update_payload: dict[str, Any] = {
-            "name": medium.account_name,
+            "name": profile_name,
             "settings": merged_settings,
         }
         if token:
             update_payload["credentials"] = {"access_token": token}
-        saved = self.update_profile(profile.website_id, profile.id, update_payload)
+        saved = self.update_profile(target_site_id, profile.id, update_payload)
 
         want_auto = config.get("auto_publish_enabled")
         want_enabled = config.get("enabled")
@@ -782,7 +839,7 @@ class ArticlePublishingService:
             and (want_enabled or want_auto)
             and saved.connection_status != "connected"
         ):
-            saved = self.test_profile(profile.website_id, profile.id)
+            saved = self.test_profile(target_site_id, profile.id)
 
         toggle_payload: dict[str, Any] = {}
         if want_auto is not None:
@@ -792,16 +849,17 @@ class ArticlePublishingService:
         if want_enabled is not None:
             toggle_payload["enabled"] = bool(want_enabled)
         if toggle_payload:
-            saved = self.update_profile(profile.website_id, profile.id, toggle_payload)
+            saved = self.update_profile(target_site_id, profile.id, toggle_payload)
         return saved
 
     def create_telegraph_medium_account(self, medium_id: int) -> ArticlePublishingProfileResponse:
         profile = self._ensure_telegraph_medium_profile(medium_id)
+        target_site_id = self._resolve_active_website_id(profile.website_id)
         if not profile.encrypted_credentials or profile.connection_status == "error":
-            self.create_telegraph_account(profile.website_id, profile.id)
-        verified = self.test_profile(profile.website_id, profile.id)
+            self.create_telegraph_account(target_site_id, profile.id)
+        verified = self.test_profile(target_site_id, profile.id)
         if not verified.enabled:
-            return self.update_profile(profile.website_id, profile.id, {"enabled": True})
+            return self.update_profile(target_site_id, profile.id, {"enabled": True})
         return verified
 
     def test_telegraph_medium(self, medium_id: int) -> ArticlePublishingProfileResponse:
@@ -811,7 +869,8 @@ class ArticlePublishingService:
             raise ValidationAppError(
                 "Create or save a Telegraph account token before testing the connection."
             )
-        return self.test_profile(profile.website_id, profile.id)
+        target_site_id = self._resolve_active_website_id(profile.website_id)
+        return self.test_profile(target_site_id, profile.id)
 
     def list_blogger_blogs(self, website_id: int, profile_id: int) -> list[dict[str, str]]:
         profile = self.editorial_repo.get_profile(website_id, profile_id)

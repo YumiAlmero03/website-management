@@ -145,6 +145,37 @@ class WordPressComService:
             "Configure the WordPress.com Client Secret in this medium's settings first."
         )
 
+    def _unique_profile_name(
+        self,
+        website_id: int,
+        base_name: str,
+        medium_id: int,
+        *,
+        exclude_profile_id: int | None = None,
+    ) -> str:
+        cleaned = base_name.strip()[:150] or f"wordpress_com-{medium_id}"
+        exists_fn = getattr(self.editorial_repo, "profile_name_exists", None)
+        if not callable(exists_fn):
+            return cleaned
+        if not exists_fn(
+            website_id, "wordpress_com", cleaned, exclude_profile_id=exclude_profile_id
+        ):
+            return cleaned
+        suffix = f" (#{medium_id})"
+        candidate = f"{cleaned[: 150 - len(suffix)].rstrip()}{suffix}"
+        if not exists_fn(
+            website_id, "wordpress_com", candidate, exclude_profile_id=exclude_profile_id
+        ):
+            return candidate
+        for counter in range(2, 100):
+            counter_suffix = f" (#{medium_id}-{counter})"
+            candidate = f"{cleaned[: 150 - len(counter_suffix)].rstrip()}{counter_suffix}"
+            if not exists_fn(
+                website_id, "wordpress_com", candidate, exclude_profile_id=exclude_profile_id
+            ):
+                return candidate
+        return candidate
+
     def _ensure_medium_profile(self, medium: Any, website_id: int | None = None) -> Any:
         existing = self.editorial_repo.get_profile_for_medium(medium.id)
         if existing is not None:
@@ -156,12 +187,15 @@ class WordPressComService:
             if not active_sites:
                 raise ValidationAppError("Add an active website before configuring WordPress.com.")
             resolved_website_id = active_sites[0]
+        profile_name = self._unique_profile_name(
+            resolved_website_id, medium.account_name, medium.id
+        )
         return self.editorial_repo.create_profile(
             {
                 "website_id": resolved_website_id,
                 "medium_id": medium.id,
                 "platform": "wordpress_com",
-                "name": medium.account_name,
+                "name": profile_name,
                 "destination_url": (medium.profile_url or "").strip().rstrip("/") or None,
                 "api_url": None,
                 "account_id": None,
@@ -216,8 +250,14 @@ class WordPressComService:
             settings_json["timezone"] = "Asia/Manila"
 
         settings_json["has_access_token"] = bool(creds.get("access_token"))
+        profile_name = self._unique_profile_name(
+            profile.website_id,
+            medium.account_name,
+            medium.id,
+            exclude_profile_id=profile.id,
+        )
         updates: dict[str, Any] = {
-            "name": medium.account_name,
+            "name": profile_name,
             "settings_json": settings_json,
         }
         if not unreadable or cleaned_secret:
@@ -616,11 +656,17 @@ class WordPressComService:
                 separators=(",", ":"),
             )
             connected_medium = self._get_medium(oauth.medium_id)
+            profile_name = self._unique_profile_name(
+                oauth.website_id,
+                connected_medium.account_name,
+                oauth.medium_id,
+                exclude_profile_id=profile.id if profile is not None else None,
+            )
             profile_data = {
                 "website_id": oauth.website_id,
                 "medium_id": oauth.medium_id,
                 "platform": "wordpress_com",
-                "name": connected_medium.account_name,
+                "name": profile_name,
                 "destination_url": destination,
                 "api_url": None,
                 "account_id": str(site["ID"]),

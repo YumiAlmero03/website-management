@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from app.cli import (
     run_daily_indexing,
@@ -19,7 +19,7 @@ from app.cli import (
 )
 from app.config import Settings, get_settings
 from app.core.exceptions import AppError
-from app.core.logging import configure_logging, get_logger
+from app.core.logging import configure_logging, get_logger, redact_text
 from app.database import reset_engine
 from app.routers import (
     ai,
@@ -357,8 +357,26 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         )
 
     @app.exception_handler(SQLAlchemyError)
-    async def sqlalchemy_error_handler(_request: Request, exc: SQLAlchemyError) -> JSONResponse:
-        logger.error("Database operation failed: %s", type(exc).__name__)
+    async def sqlalchemy_error_handler(request: Request, exc: SQLAlchemyError) -> JSONResponse:
+        raw_detail = str(getattr(exc, "orig", exc))
+        logger.error(
+            "Database operation failed on %s %s (%s): %s",
+            request.method,
+            request.url.path,
+            type(exc).__name__,
+            redact_text(raw_detail)[:400],
+        )
+        if isinstance(exc, IntegrityError):
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "detail": (
+                        "Database constraint conflict. "
+                        "A matching record already exists or is referenced elsewhere."
+                    ),
+                    "code": "DATABASE_CONFLICT",
+                },
+            )
         return JSONResponse(
             status_code=503,
             content={
