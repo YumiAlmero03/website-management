@@ -390,3 +390,12 @@ To verify manually, open **Editorial Planner**, select an empty future week and 
   shortage reasons, and per-article & week-level **Keyword Research Audit** modals.
   See [Blog Generation](BLOG_GENERATION.md).
 
+
+
+## 2026-12-26 — Centralized Social Media OAuth & Website Account Connections
+- **Database & Migration (`20261226_0041`)**: Added `social_oauth_connections`, `social_oauth_state_sessions`, `social_businesses`, `social_publishing_accounts`, `social_account_authorizations`, and `website_social_account_assignments`, plus bridge columns on `social_profiles` and `medium_publication_reservations` and non-destructive legacy Facebook migration.
+- **Backend Architecture**: Built reusable `app/services/social/` provider adapter layer (`FacebookSocialIntegrationAdapter` on Meta Graph API `v27.0` with paginated `/me`, `/me/accounts`, `/me/businesses`, `owned_pages`, `client_pages`, permission/task validation, and `SocialIntegrationService` with multi-OAuth failover and website connection sync). Exposed `/api/v1/social-integrations/*` and `/api/v1/websites/{id}/social-accounts*`.
+- **Weekly Planning & Publishing**: Updated `WeeklyPlanning` to calculate posting limits once per unique publishing account and distribute backlink slots round-robin across assigned websites; wired `PublishingService.execute_job()` to resolve credentials via centralized multi-OAuth failover.
+- **Frontend UI**: Added **Settings → Social Media Integrations** (`SocialMediaIntegrationsSettings.vue`), **Connect Accounts** modal (`ConnectSocialAccountsModal.vue`), and restructured **Websites → Social Profiles** (`WebsiteSocialProfilesTab.vue`) to remove website-specific Facebook OAuth forms while preserving Manual Mediums and Add Backlink.
+- **Validation**: Ruff passed on all backend files; 49 backend pytest tests passed (`test_centralized_social_integrations.py`, `test_shared_social_mediums.py`, `test_medium_scheduling.py`, `test_phase4_publishing.py`, `test_phase6_automation.py`, `test_phase6_1_mediums.py`); all 107 frontend Vitest tests passed; Nuxt production build and Docker stack (`api`, `worker`, `scheduler`, `web`) rebuilt and verified healthy with live MySQL multi-account OAuth, failover, shared-Page multi-website connection, and unique-account quota checks.
+- **Documentation**: Created `SOCIAL_MEDIA_INTEGRATIONS.md`, `FACEBOOK_OAUTH_SETUP.md`, and `SOCIAL_ACCOUNT_ARCHITECTURE.md`; updated `MEDIUM_MANAGEMENT.md`, `AUTOMATION_ENGINE.md`, `DATABASE.md`, `API.md`, and `PROGRESS.md`.

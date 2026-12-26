@@ -110,6 +110,9 @@ class MediumReservation(TimestampMixin, Base):
     __tablename__ = "medium_publication_reservations"
     __table_args__ = (
         UniqueConstraint("medium_id", "idempotency_key", name="uq_medium_reservation_key"),
+        UniqueConstraint(
+            "publishing_account_id", "scheduled_at", name="uq_reservation_pub_account_slot"
+        ),
         Index("ix_medium_reservations_slots", "medium_id", "post_type", "scheduled_at"),
         Index("ix_medium_reservations_website", "website_id", "scheduled_at"),
         Index("ix_reservation_profile_time", "social_profile_id", "scheduled_at"),
@@ -130,6 +133,16 @@ class MediumReservation(TimestampMixin, Base):
     )
     post_type: Mapped[str] = mapped_column(String(24), nullable=False)
     social_profile_id: Mapped[int | None] = mapped_column(BigInteger)
+    publishing_account_id: Mapped[int | None] = mapped_column(
+        BigInteger,
+        ForeignKey(
+            "social_publishing_accounts.id",
+            name="fk_medium_reservation_pub_account",
+            ondelete="SET NULL",
+        ),
+        nullable=True,
+        index=True,
+    )
     weekly_plan_id: Mapped[int | None] = mapped_column(ForeignKey("weekly_plans.id"))
     generation_job_id: Mapped[int | None] = mapped_column(BigInteger)
     generation_state: Mapped[str | None] = mapped_column(String(32))

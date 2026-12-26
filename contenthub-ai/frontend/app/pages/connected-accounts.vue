@@ -571,6 +571,19 @@ onMounted(async () => {
       </div>
     </div>
 
+    <UAlert
+      color="info"
+      variant="soft"
+      title="Facebook OAuth moved to Settings → Social Media Integrations"
+      description="Authorize multiple Facebook accounts and discover Meta Business Portfolios and Pages centrally in Settings, then connect discovered Pages inside Websites → Select Website → Social Profiles → Connect Accounts."
+    >
+      <template #actions>
+        <UButton to="/settings#social-media-integrations" color="primary" size="xs">
+          Open Social Media Integrations
+        </UButton>
+      </template>
+    </UAlert>
+
     <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
       <div class="rounded-lg border border-slate-200 bg-white p-3.5 dark:border-slate-800 dark:bg-slate-900">
         <p class="text-[11px] uppercase tracking-wide text-slate-500">Social Profiles</p>

@@ -68,6 +68,14 @@ from app.models.publishing import (
 )
 from app.models.session import AdminSession
 from app.models.setting import ApplicationSetting
+from app.models.social_integration import (
+    SocialAccountAuthorization,
+    SocialBusiness,
+    SocialOAuthConnection,
+    SocialOAuthStateSession,
+    SocialPublishingAccount,
+    WebsiteSocialAccountAssignment,
+)
 from app.models.social_post import SocialPost, SocialPostRevision
 from app.models.social_profile import SocialProfile
 from app.models.user import User
@@ -148,11 +156,17 @@ __all__ = [
     "PublishingJob",
     "PublishingLog",
     "PublishingSchedule",
+    "SocialAccountAuthorization",
+    "SocialBusiness",
+    "SocialOAuthConnection",
+    "SocialOAuthStateSession",
     "SocialPost",
     "SocialPostMedia",
     "SocialPostRevision",
     "SocialProfile",
     "SocialProfileConnection",
+    "SocialPublishingAccount",
+    "WebsiteSocialAccountAssignment",
     "User",
     "Website",
     "WebsiteCategory",

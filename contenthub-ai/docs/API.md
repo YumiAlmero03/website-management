@@ -380,3 +380,25 @@ validation, revision history, and manual publication confirmation. Managed
 article responses include a `website_blog` object. The generic immediate
 publishing endpoint blocks managed articles so publication goes through the
 approved schedule. [Blog Generation](BLOG_GENERATION.md)
+
+
+## Centralized Social Media Integrations & Website Account Connections (`/api/v1`)
+
+All `GET` routes require admin session authentication (`require_admin`); all `POST`/`PUT`/`PATCH`/`DELETE` routes require `X-CSRF-Token` (`require_csrf`). Responses include `Cache-Control: no-store` and never return decrypted tokens or secrets.
+
+### Settings → Social Media Integrations
+- `GET /api/v1/social-integrations/overview` — Provider catalog (Facebook active; future platforms marked unimplemented), masked Meta App credentials status, connected OAuth accounts, discovered Business Portfolios, and centralized publishing accounts.
+- `PUT /api/v1/social-integrations/facebook/app` — Save encrypted Meta App ID / App Secret in `application_settings`.
+- `POST /api/v1/social-integrations/oauth/start` — Create single-use OAuth state and return Meta authorization URL (`Connect Facebook Account`, `Connect Additional Account`, or `reconnect_connection_id`).
+- `POST /api/v1/social-integrations/oauth/complete` — Validate state, exchange code for long-lived user token, discover Businesses & Pages (`me/accounts`, `me/businesses`, `owned_pages`, `client_pages`), deduplicate Pages, and store authorizations.
+- `POST /api/v1/social-integrations/oauth-connections/{connection_id}/refresh` — Re-sync Businesses, Pages, permissions, and tokens for an OAuth connection.
+- `POST /api/v1/social-integrations/oauth-connections/{connection_id}/test` — Verify token validity, expiration, and permissions via `/me`, `/me/permissions`, and `/debug_token`.
+- `POST /api/v1/social-integrations/oauth-connections/{connection_id}/disconnect` — Clear OAuth tokens, fail over shared Pages to remaining active OAuth accounts, and preserve website assignments and publication history.
+- `PATCH /api/v1/social-integrations/accounts/{account_id}` — Toggle `is_active` or assign/clear the account's Social `medium_id`.
+
+### Websites → Select Website → Social Profiles → Connect Accounts
+- `GET /api/v1/websites/{website_id}/social-accounts/available` — List centralized publishing accounts (filterable by `platform_key` and `search`), pre-marked with `is_assigned_to_current_website` and `assigned_websites` (accounts used by other websites remain selectable).
+- `GET /api/v1/websites/{website_id}/social-accounts` — List only the social publishing accounts assigned to `website_id`.
+- `PUT /api/v1/websites/{website_id}/social-accounts` — Bulk-save selected `publishing_account_ids` for `website_id` (no OAuth login; flags unpublished posts on removed assignments as `needs_review`).
+- `PATCH /api/v1/websites/{website_id}/social-accounts/{assignment_id}` — Update `website_instructions` or `is_active` for this website's assignment.
+- `DELETE /api/v1/websites/{website_id}/social-accounts/{assignment_id}` — Detach ONLY this website's assignment while preserving OAuth, other websites, and historical publication records.

@@ -175,3 +175,11 @@ and `GET` or `PUT /settings`. The website-specific rule routes have been removed
 
 See [Blog Generation](BLOG_GENERATION.md), [Medium management](MEDIUM_MANAGEMENT.md),
 [Content Sources](CONTENT_SOURCES.md) and [Backlink Indexing](BACKLINK_INDEXING.md).
+
+
+## Centralized Social Weekly Planning & Publishing Failover (2026-12-26)
+
+- **Task-first social generation queue:** `WeeklyPlanning.prepare()` reserves slots per unique social publishing account (`social_publishing_accounts.id` / `account_key`) and queues `weekly_plan` automation jobs in task-first order: all `backlink_post` batches across unique accounts first, then all `random_post` batches across unique accounts.
+- **Unique-account limits & round-robin distribution:** A Facebook Page connected to multiple websites receives only its single Medium posting allowance, distributed evenly across assigned websites via `distribute_account_slots()`.
+- **Scheduled publishing credential failover:** At execution time, `PublishingService.execute_job()` resolves active Page credentials via `SocialIntegrationService.resolve_publishing_credentials(publishing_account_id, website_id=...)`, automatically failing over across multiple connected OAuth accounts if one expires or is disconnected, and blocking publication if no valid authorization remains.
+- **Automatic due-article publication trigger:** The worker's `scheduled-publishing` lane also calls `dispatch_due_article_publications()` every poll interval so approved medium articles queued for a future Planned post date publish automatically within seconds once due.

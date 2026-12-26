@@ -92,6 +92,7 @@ from app.services.scan_executor import (
 from app.services.scanner.security import SafeHttpFetcher
 from app.services.seo.research_service import SearchConsoleResearchService
 from app.services.settings_service import SettingsService
+from app.services.social.service import SocialIntegrationService
 from app.services.social_image_generation_service import SocialImageGenerationService
 from app.services.social_post_service import SocialPostService
 from app.services.social_profile_service import SocialProfileService
@@ -787,6 +788,18 @@ def get_media_service(
     media_repo: Annotated[MediaRepositoryProtocol, Depends(get_media_repo)],
 ) -> MediaService:
     return MediaService(settings=settings, media_repo=media_repo)
+
+
+def get_social_integration_service(
+    db: Annotated[Session, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_app_settings)],
+    activity_repo: Annotated[ActivityLogRepositoryProtocol, Depends(get_activity_log_repo)],
+) -> SocialIntegrationService:
+    return SocialIntegrationService(
+        db=db,
+        settings=settings,
+        activity_repo=activity_repo,
+    )
 
 
 def extract_client_ip(request: Request) -> str | None:

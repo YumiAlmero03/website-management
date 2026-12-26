@@ -1533,7 +1533,37 @@ class PublishingService:
         adapter = self.registry.get(
             platform.platform_key, publishing_method=claimed.publishing_method
         )
-        creds = self._decrypt_credentials(profile)
+        resolved_target_id = (
+            conn.target_resource_id if conn else profile.external_account_id
+        )
+        if (
+            claimed.publishing_method == "api"
+            and getattr(profile, "publishing_account_id", None)
+            and getattr(self.profile_repo, "db", None) is not None
+        ):
+            from app.services.social.service import SocialIntegrationService
+
+            try:
+                creds, pub_account = SocialIntegrationService(
+                    db=self.profile_repo.db,
+                    settings=self.settings,
+                    activity_repo=self.activity_repo,
+                ).resolve_publishing_credentials(
+                    profile.publishing_account_id, website_id=post.website_id
+                )
+                resolved_target_id = pub_account.external_account_id
+            except PublisherError as exc:
+                return self._mark_job_failed(
+                    claimed=claimed,
+                    post=post,
+                    profile=profile,
+                    platform=platform,
+                    category=exc.error_category,
+                    message=str(exc),
+                    http_status=exc.http_status,
+                )
+        else:
+            creds = self._decrypt_credentials(profile)
         try:
             media_inputs = self._prepare_media_inputs(
                 post=post,
@@ -1551,8 +1581,8 @@ class PublishingService:
                 assembled_content=assemble_publish_caption(post),
                 source_url=post.target_url_with_utm or post.source_url,
                 cta_text=post.cta_text,
-                target_resource_id=conn.target_resource_id if conn else profile.external_account_id,
-                external_account_id=profile.external_account_id,
+                target_resource_id=resolved_target_id,
+                external_account_id=resolved_target_id or profile.external_account_id,
                 scheduled_for_utc=claimed.scheduled_at,
                 credentials=creds,
                 media=media_inputs,

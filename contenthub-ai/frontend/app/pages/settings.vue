@@ -532,6 +532,8 @@ onMounted(() => {
       </section>
     </div>
 
+    <SocialMediaIntegrationsSettings />
+
     <section id="indexing-integrations" class="scroll-mt-4">
       <IndexingIntegrationsSettings />
     </section>

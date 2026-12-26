@@ -42,6 +42,7 @@ from app.routers import (
     publishing,
     scans,
     seo,
+    social_integrations,
     social_posts,
     social_profiles,
     tasks,
@@ -385,6 +386,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     app.include_router(content_sources.router, prefix=api_prefix)
     app.include_router(media.router, prefix=api_prefix)
     app.include_router(mediums.router, prefix=api_prefix)
+    app.include_router(social_integrations.router, prefix=api_prefix)
     app.include_router(social_profiles.router, prefix=api_prefix)
     app.include_router(ai.router, prefix=api_prefix)
     app.include_router(social_posts.router, prefix=api_prefix)

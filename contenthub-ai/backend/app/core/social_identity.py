@@ -8,6 +8,7 @@ def normalize_social_platform_key(key: str) -> str:
 
 
 def account_key(platform: str, profile: Any, connection: Any = None) -> str:
+    pub_account_id = getattr(profile, "publishing_account_id", None)
     target = (
         getattr(connection, "target_resource_id", None)
         or profile.external_account_id
@@ -18,7 +19,15 @@ def account_key(platform: str, profile: Any, connection: Any = None) -> str:
         .rstrip("/")
         .casefold()
     )
-    identity = f"id:{target}" if target else f"url:{url}" if url else f"profile:{profile.id}"
+    identity = (
+        f"id:{target}"
+        if target
+        else f"pub:{pub_account_id}"
+        if pub_account_id
+        else f"url:{url}"
+        if url
+        else f"profile:{profile.id}"
+    )
     return hashlib.sha256(
         f"{normalize_social_platform_key(platform)}:{identity}".encode()
     ).hexdigest()

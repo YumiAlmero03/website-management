@@ -118,3 +118,12 @@ target URL, and posting notes. Use the copy controls and open the destination
 profile to do the external work yourself. Complete the task after posting and
 record the public URL when applicable. Use cancellation to release an unused
 slot. Manual accounts never dispatch an external publisher.
+
+
+## Centralized Social Publishing Accounts Integration (2026-12-26)
+
+- Social Mediums (`backlink_post_count / frequency`, `random_post_count / frequency`, `notes`, `ai_instructions`) are inherited by centralized `social_publishing_accounts` (configured in **Settings → Social Media Integrations**).
+- Multiple Facebook Pages can inherit the same active Facebook Social Medium; conflicting or wrong-platform Medium assignments are blocked by `SocialIntegrationService.update_publishing_account`.
+- Posting limits apply **once per unique `publishing_account_id`**, never multiplied by website assignments, OAuth connections, or Business Portfolios.
+- Manual Mediums remain independent of OAuth, continue to support **Add Backlink** from both **Mediums** and **Websites → Social Profiles**, and enforce the one-manual-platform-per-website restriction.
+- See [Social Media Integrations](SOCIAL_MEDIA_INTEGRATIONS.md) and [Social Account Architecture](SOCIAL_ACCOUNT_ARCHITECTURE.md).

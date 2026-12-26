@@ -62,6 +62,27 @@ def missing(medium: Any, kind: str, start: datetime, end: datetime, rows: list):
     )
 
 
+def distribute_account_slots(
+    assigned_profiles: list[Any],
+    slots: list[tuple[datetime, int]],
+    prior_site_counts: dict[int, int] | None = None,
+) -> list[tuple[datetime, int, Any]]:
+    """Balanced round-robin allocation of a unique publishing account's slots across websites."""
+    if not assigned_profiles or not slots:
+        return []
+    ordered_profiles = sorted(assigned_profiles, key=lambda p: (p.website_id, p.id))
+    counts: dict[int, int] = {
+        p.website_id: int((prior_site_counts or {}).get(p.website_id, 0))
+        for p in ordered_profiles
+    }
+    allocated: list[tuple[datetime, int, Any]] = []
+    for day, offset in slots:
+        chosen = min(ordered_profiles, key=lambda p: (counts[p.website_id], p.website_id, p.id))
+        counts[chosen.website_id] += 1
+        allocated.append((day, offset, chosen))
+    return allocated
+
+
 def provider_time(
     instant: datetime,
     day: datetime,
@@ -159,32 +180,75 @@ class WeeklyPlanning:
             physical = {
                 p.id: account_key(m.platform_key, p, connections.get(p.id)) for p, _ in profiles
             }
+            pub_account_ids = {
+                p.id: getattr(p, "publishing_account_id", None) for p, _ in profiles
+            }
             account_times = defaultdict(list)
             for r in prior:
-                account_times[physical.get(r.social_profile_id)].append(
-                    r.published_at or r.scheduled_at
-                )
-            candidates = []
+                r_key = physical.get(r.social_profile_id)
+                if r_key is None and getattr(r, "publishing_account_id", None):
+                    for pid, paid in pub_account_ids.items():
+                        if paid == r.publishing_account_id:
+                            r_key = physical.get(pid)
+                            break
+                account_times[r_key].append(r.published_at or r.scheduled_at)
+
+            # Group eligible website profiles by unique physical publishing account so posting
+            # limits apply ONCE per unique account (never multiplied by website assignments).
+            accounts_by_key: dict[str, list[Any]] = defaultdict(list)
             for profile, key in targets:
-                site = profile.website_id
-                if site not in settings:
-                    settings[site] = self.editorial._settings_dict(site)
-                allocation = self.mediums.repo.assignment(m.id, site)
-                rows = [
-                    (r.post_type, r.status, r.published_at or r.scheduled_at, site)
+                accounts_by_key[key].append(profile)
+
+            candidates = []
+            for key in sorted(accounts_by_key):
+                acct_profiles = sorted(accounts_by_key[key], key=lambda p: (p.website_id, p.id))
+                acct_pub_ids = {
+                    pub_account_ids[p.id] for p in acct_profiles if pub_account_ids.get(p.id)
+                }
+                # Count ALL prior reservations for this unique publishing account across websites.
+                account_rows = [
+                    (r.post_type, r.status, r.published_at or r.scheduled_at, r.website_id)
                     for r in prior
-                    if r.website_id == site
-                    and (not r.social_profile_id or physical.get(r.social_profile_id) == key)
+                    if (
+                        (
+                            getattr(r, "publishing_account_id", None) is not None
+                            and r.publishing_account_id in acct_pub_ids
+                        )
+                        or physical.get(r.social_profile_id) == key
+                    )
                 ]
                 peers = [p for p, _ in profiles if physical[p.id] == key and p.is_active]
                 daily, interval = provider_limits(peers)
+
                 for kind in KINDS:
-                    for day, offset in missing(m, kind, begin, end, rows):
+                    needed_slots = missing(m, kind, begin, end, account_rows)
+                    prior_site_counts: dict[int, int] = defaultdict(int)
+                    for r_kind, r_status, _r_at, r_site in account_rows:
+                        if r_kind == kind and r_status in {"planned", "reserved", "published"}:
+                            prior_site_counts[r_site] += 1
+                    distributed = distribute_account_slots(
+                        acct_profiles, needed_slots, prior_site_counts
+                    )
+                    for day, offset, profile in distributed:
+                        site = profile.website_id
+                        if site not in settings:
+                            settings[site] = self.editorial._settings_dict(site)
+                        allocation = self.mediums.repo.assignment(m.id, site)
                         candidates.append(
-                            (day, offset, kind, profile, key, daily, interval, rows, allocation)
+                            (
+                                day,
+                                offset,
+                                kind,
+                                profile,
+                                key,
+                                daily,
+                                interval,
+                                account_rows,
+                                allocation,
+                            )
                         )
-            # Interleave websites before spending a shared account's daily allowance.
-            candidates.sort(key=lambda entry: (entry[0], entry[1], entry[2]))
+            # Task-first / day-ordered allocation across unique publishing accounts.
+            candidates.sort(key=lambda entry: (KINDS.index(entry[2]), entry[0], entry[1], entry[4]))
             for day, offset, kind, profile, key, daily, interval, rows, allocation in candidates:
                 site = profile.website_id
                 instant = self.editorial._slot_utc_for_day(
@@ -196,9 +260,11 @@ class WeeklyPlanning:
                     skipped.append(f"{profile.profile_name} has no eligible time on {day.date()}.")
                     continue
                 try:
+                    # Enforce Medium limit per unique publishing account (site=None sums all
+                    # websites sharing this unique account) plus any site-specific allocation cap.
                     self.mediums._ensure_quota_available(
                         medium=medium,
-                        platform_category="social",
+                        platform_category="editorial",
                         allocation=allocation,
                         website_id=site,
                         post_type=kind,
@@ -210,7 +276,7 @@ class WeeklyPlanning:
                     continue
                 # Stable even across overlapping week requests and legacy reservations.
                 while True:
-                    raw = f"weekly:{m.id}:{profile.id}:{site}:{kind}:{day.date()}:{offset}"
+                    raw = f"weekly:{m.id}:{key}:{site}:{kind}:{day.date()}:{offset}"
                     slot_key = "weekly_social:" + hashlib.sha256(raw.encode()).hexdigest()
                     if slot_key not in keys:
                         break
@@ -221,6 +287,7 @@ class WeeklyPlanning:
                     medium_id=m.id,
                     website_id=site,
                     social_profile_id=profile.id,
+                    publishing_account_id=getattr(profile, "publishing_account_id", None),
                     account_key=key,
                     post_type=kind,
                     scheduled_at=instant,
@@ -229,7 +296,7 @@ class WeeklyPlanning:
                     generation_state="queued",
                 )
                 self.repo.add(slot)
-                groups[KINDS.index(kind), site, m.id, profile.id].append(slot)
+                groups[KINDS.index(kind), key, site, m.id, profile.id].append(slot)
                 counts[kind] += 1
                 rows.append((kind, "planned", instant, site))
                 occupied.add(instant)

@@ -1356,3 +1356,18 @@ jobs use the existing Article Publication ledger and revision history.
 All publication timestamps are stored in UTC. Keyword mappings and Google
 inspection statuses remain in the Content Library's existing tables.
 [Blog Generation](BLOG_GENERATION.md)
+
+
+## Centralized Social Media Integration Tables (`20261226_0041`)
+
+Migration `20261226_0041_centralized_social_integrations.py` adds six InnoDB `utf8mb4` tables and two additive bridge columns without resetting or modifying existing historical records:
+
+- **`social_oauth_connections`**: Connected social user OAuth accounts (`UNIQUE (platform_key, external_user_id)`), Fernet-encrypted app/user tokens, granted/missing permissions, expiration timestamps, and sync metadata.
+- **`social_oauth_state_sessions`**: Single-use SHA-256 hashed OAuth CSRF states (`UNIQUE (state_hash)`) with 15-minute expiry for Settings OAuth flows.
+- **`social_businesses`**: Discovered Meta Business Portfolios (`UNIQUE (platform_key, external_business_id)`).
+- **`social_publishing_accounts`**: Centralized deduplicated publishing account registry (`UNIQUE (platform_key, external_account_id)`), `medium_id` FK, `is_active`, `status` (`discovered`, `connected`, `publishing_permitted`, `missing_permissions`, `reauthorization_required`, `disconnected`), `publishing_permitted`, permissions, and Business associations.
+- **`social_account_authorizations`**: Per-OAuth-connection authorization records (`UNIQUE (publishing_account_id, oauth_connection_id)`), optional `business_id` FK, `relationship_type` (`direct`, `owned_page`, `client_page`), Fernet-encrypted Page Access Token, tasks, and failover eligibility.
+- **`website_social_account_assignments`**: Many-to-many connections between Websites and centralized publishing accounts (`UNIQUE (website_id, publishing_account_id)`), bridging to `social_profile_id`, `medium_id`, `is_active`, and `website_instructions`.
+- **Bridge columns**:
+  - `social_profiles.publishing_account_id` (nullable FK → `social_publishing_accounts.id`)
+  - `medium_publication_reservations.publishing_account_id` (nullable FK → `social_publishing_accounts.id`) + `UNIQUE (publishing_account_id, scheduled_at)` (`uq_reservation_pub_account_slot`)
