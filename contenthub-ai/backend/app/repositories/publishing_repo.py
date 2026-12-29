@@ -63,7 +63,9 @@ class PublishingRepositoryProtocol(Protocol):
     def delete_post_media(self, media_row_id: int) -> bool: ...
 
     # Schedules
-    def create_schedule(self, data: dict[str, Any]) -> PublishingSchedule: ...
+    def create_schedule(
+        self, data: dict[str, Any], *, commit: bool = True
+    ) -> PublishingSchedule: ...
     def get_schedule_by_id(self, schedule_id: int) -> PublishingSchedule | None: ...
     def list_schedules(
         self,
@@ -83,10 +85,14 @@ class PublishingRepositoryProtocol(Protocol):
     ) -> PublishingSchedule | None: ...
 
     # Jobs
-    def create_job(self, data: dict[str, Any]) -> PublishingJob: ...
+    def create_job(
+        self, data: dict[str, Any], *, commit: bool = True
+    ) -> PublishingJob: ...
     def get_job_by_id(self, job_id: int) -> PublishingJob | None: ...
     def get_job_by_idempotency_key(self, idempotency_key: str) -> PublishingJob | None: ...
-    def get_active_job_for_post(self, social_post_id: int) -> PublishingJob | None: ...
+    def get_active_job_for_post(
+        self, social_post_id: int, *, for_update: bool = False,
+    ) -> PublishingJob | None: ...
     def list_jobs(
         self,
         *,
@@ -341,12 +347,17 @@ class SQLAlchemyPublishingRepository:
         return True
 
     # Schedules
-    def create_schedule(self, data: dict[str, Any]) -> PublishingSchedule:
+    def create_schedule(
+        self, data: dict[str, Any], *, commit: bool = True
+    ) -> PublishingSchedule:
         now = utc_now_naive()
         row = PublishingSchedule(**data, created_at=now, updated_at=now)
         self.db.add(row)
-        self.db.commit()
-        self.db.refresh(row)
+        if commit:
+            self.db.commit()
+            self.db.refresh(row)
+        else:
+            self.db.flush()
         return row
 
     def get_schedule_by_id(self, schedule_id: int) -> PublishingSchedule | None:
@@ -405,12 +416,17 @@ class SQLAlchemyPublishingRepository:
         return row
 
     # Jobs
-    def create_job(self, data: dict[str, Any]) -> PublishingJob:
+    def create_job(
+        self, data: dict[str, Any], *, commit: bool = True
+    ) -> PublishingJob:
         now = utc_now_naive()
         row = PublishingJob(**data, created_at=now, updated_at=now)
         self.db.add(row)
-        self.db.commit()
-        self.db.refresh(row)
+        if commit:
+            self.db.commit()
+            self.db.refresh(row)
+        else:
+            self.db.flush()
         return row
 
     def get_job_by_id(self, job_id: int) -> PublishingJob | None:
@@ -420,7 +436,9 @@ class SQLAlchemyPublishingRepository:
         stmt = select(PublishingJob).where(PublishingJob.idempotency_key == idempotency_key)
         return self.db.execute(stmt).scalar_one_or_none()
 
-    def get_active_job_for_post(self, social_post_id: int) -> PublishingJob | None:
+    def get_active_job_for_post(
+        self, social_post_id: int, *, for_update: bool = False,
+    ) -> PublishingJob | None:
         stmt = (
             select(PublishingJob)
             .where(
@@ -432,6 +450,8 @@ class SQLAlchemyPublishingRepository:
             .order_by(PublishingJob.id.desc())
             .limit(1)
         )
+        if for_update:
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
         return self.db.execute(stmt).scalar_one_or_none()
 
     def list_jobs(

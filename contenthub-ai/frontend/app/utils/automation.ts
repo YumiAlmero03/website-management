@@ -41,6 +41,7 @@ export const automationLabels: Record<AutomationKind, string> = {
   manual_task_creation: 'Manual task creation',
   backlink_detect: 'New backlink detection',
   backlink_verify: 'Backlink verification',
+  backlink_live_check: 'Backlink link existence check',
   backlink_indexnow: 'IndexNow submission',
   backlink_google_inspect: 'Backlink Google inspection',
   backlink_index_recheck: 'Backlink index rechecks',

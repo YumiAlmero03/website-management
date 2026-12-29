@@ -12,6 +12,8 @@ import {
   mapTopicToPlannerCard,
   moveCardToDateInList,
   slotCard,
+  socialApprovalLabel,
+  socialApprovalResult,
   weeklyGenerationCounts,
   summarizeCardCounts,
   WEEKDAY_COLUMNS,
@@ -124,6 +126,11 @@ describe('Weekly Planner utilities', () => {
       content_source_id: null,
     }
     const article = { id: 20, website_id: 1, topic_id: topic.id, status: 'needs_review', title: topic.title }
+    const scheduled = mapTopicToPlannerCard(
+      { ...topic, status: 'approved' }, websites[0]!, websites, mediums,
+      new Map([[topic.id, { ...article, status: 'scheduled' }]]),
+    )
+    expect(scheduled).toMatchObject({ statusBucket: 'scheduled', approvable: false })
     for (const status of ['approved', 'needs_review']) {
       const card = mapTopicToPlannerCard(
         { ...topic, status },
@@ -412,4 +419,16 @@ describe('Weekly Planner utilities', () => {
     expect(moved[0]?.dateKey).toBe('2026-12-05')
     expect(moved[0]?.timeLabel).toBe('10:30 AM')
   })
+})
+
+
+it('explains the publishing action for planned, overdue, manual and undated social drafts', () => {
+  const api = { publishing_method: 'api', scheduled_for: '2099-07-01T10:00:00Z' }
+  const manual = { ...api, publishing_method: 'manual' }
+  expect(socialApprovalLabel(api)).toBe('Approve & schedule')
+  expect(socialApprovalLabel({ ...api, scheduled_for: '2020-01-01T00:00:00Z' })).toBe('Approve & queue now')
+  expect(socialApprovalLabel({ ...api, scheduled_for: null })).toBe('Approve post')
+  expect(socialApprovalLabel(manual)).toBe('Approve & set reminder')
+  expect(socialApprovalResult({ ...api, publishing_status: 'scheduled' })).toContain('queued')
+  expect(socialApprovalResult({ ...manual, publishing_status: 'scheduled' })).toContain('reminder')
 })

@@ -177,7 +177,9 @@ class InMemoryPublishingRepository:
     def delete_post_media(self, media_row_id: int) -> bool:
         return self._media.pop(media_row_id, None) is not None
 
-    def create_schedule(self, data: dict[str, Any]) -> PublishingSchedule:
+    def create_schedule(
+        self, data: dict[str, Any], *, commit: bool = True
+    ) -> PublishingSchedule:
         self._sched_seq += 1
         now = utc_now_naive()
         defaults: dict[str, Any] = {
@@ -246,7 +248,9 @@ class InMemoryPublishingRepository:
         row.updated_at = utc_now_naive()
         return row
 
-    def create_job(self, data: dict[str, Any]) -> PublishingJob:
+    def create_job(
+        self, data: dict[str, Any], *, commit: bool = True
+    ) -> PublishingJob:
         self._job_seq += 1
         now = utc_now_naive()
         defaults: dict[str, Any] = {
@@ -273,7 +277,9 @@ class InMemoryPublishingRepository:
                 return row
         return None
 
-    def get_active_job_for_post(self, social_post_id: int) -> PublishingJob | None:
+    def get_active_job_for_post(
+        self, social_post_id: int, *, for_update: bool = False,
+    ) -> PublishingJob | None:
         rows = [
             r
             for r in self._jobs.values()

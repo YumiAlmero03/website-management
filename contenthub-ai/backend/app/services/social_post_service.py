@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from app.config import Settings
 from app.core.exceptions import ConflictError, NotFoundError, ValidationAppError
@@ -18,6 +18,7 @@ from app.repositories.social_post_repo import SocialPostRepositoryProtocol
 from app.repositories.social_profile_repo import SocialProfileRepositoryProtocol
 from app.repositories.website_repo import WebsiteRepositoryProtocol
 from app.schemas.common import PaginationMeta
+from app.schemas.publishing import SchedulePostRequest
 from app.schemas.social_post import (
     SocialPostListResponse,
     SocialPostMediaPreviewItem,
@@ -40,6 +41,9 @@ from app.services.ai.response_validator import (
 from app.services.match_eligibility import MATCH_REVIEW_MESSAGE
 from app.services.publishers.backlinks import property_authorizes_url, publication_permalink
 from app.services.publishers.validator import build_utm_url
+
+if TYPE_CHECKING:
+    from app.services.publishing_service import PublishingService
 
 ALLOWED_DRAFT_STATUSES: tuple[str, ...] = (
     "pending_review",
@@ -390,6 +394,21 @@ class SocialPostService:
         )
         return self.to_response(row)
 
+    def cancel_pending_publication(self, post_id: int, reason: str) -> None:
+        """Release queued work in the same transaction as the draft change."""
+        if self.pub_repo is None:
+            return
+        job = self.pub_repo.get_active_job_for_post(post_id, for_update=True)
+        if job:
+            if job.status in {"processing", "verification_required"}:
+                raise ConflictError("Verify the publication outcome before changing this post.")
+            job.status = "cancelled"
+            job.error_message = reason
+            job.completed_at = utc_now_naive()
+        for schedule in self.pub_repo.list_active_schedules_for_post(post_id):
+            schedule.status = "cancelled"
+            schedule.cancel_reason = reason
+
     def update_post(
         self,
         post_id: int,
@@ -409,8 +428,8 @@ class SocialPostService:
 
         if payload.status is not None and payload.status not in ALLOWED_DRAFT_STATUSES:
             raise ValidationAppError(f"Invalid draft status '{payload.status}'.")
-        if getattr(existing, "match_reference", None) and payload.status == "approved":
-            raise ValidationAppError("Use Approve to recheck the match schedule.")
+        if payload.status == "approved" and existing.status != "approved":
+            raise ValidationAppError("Use Approve to check the revision and schedule this draft.")
 
         caption = payload.caption.strip() if payload.caption is not None else existing.caption
         title = payload.title.strip() if payload.title is not None else existing.title
@@ -528,26 +547,8 @@ class SocialPostService:
             updates["approved_at"] = None
             updates["approved_revision_id"] = None
             updates["publishing_status"] = "pending_approval"
-            updates["scheduled_for"] = None
-            if self.pub_repo is not None:
-                for sched in self.pub_repo.list_active_schedules_for_post(post_id):
-                    self.pub_repo.update_schedule(
-                        sched.id,
-                        {
-                            "status": "cancelled",
-                            "cancel_reason": "Cancelled automatically due to material draft edit.",
-                        },
-                    )
-                active_job = self.pub_repo.get_active_job_for_post(post_id)
-                if active_job and active_job.status in {"queued", "deferred"}:
-                    self.pub_repo.update_job(
-                        active_job.id,
-                        {
-                            "status": "cancelled",
-                            "error_message": "Cancelled due to material draft edit.",
-                            "completed_at": utc_now_naive(),
-                        },
-                    )
+            # Keep the planned time available for the next approval.
+            self.cancel_pending_publication(post_id, "Cancelled due to material draft edit.")
         elif needs_review:
             updates["status"] = "needs_review"
             updates["publishing_status"] = "pending_approval"
@@ -567,7 +568,7 @@ class SocialPostService:
         updated = self.repo.update_post(
             post_id,
             updates,
-            create_revision=True,
+            create_revision=existing.status != "approved" or invalidated_approval,
             change_type="manual_edit",
             edited_by=user_id,
             notes=edit_note,
@@ -586,13 +587,25 @@ class SocialPostService:
         return self.to_response(updated)
 
     def approve_post(
-        self, post_id: int, *, user_id: int | None, ip_address: str | None
+        self, post_id: int, *, user_id: int | None, ip_address: str | None,
+        publisher: PublishingService,
     ) -> SocialPostResponse:
-        existing = self.repo.get_by_id(post_id)
+        existing = self.repo.get_by_id(post_id, for_update=True)
         if existing is None:
             raise NotFoundError(f"Social draft #{post_id} not found.")
         if existing.status == "generation_failed":
             raise ValidationAppError("Cannot approve a failed draft; regenerate it first.")
+        if existing.status == "archived":
+            raise ConflictError("Restore this draft before approving it.")
+        if existing.publishing_status in {
+            "scheduled", "queued", "deferred", "publishing", "verification_required",
+            "published", "manually_published",
+        }:
+            if existing.status == "approved":
+                return self.to_response(existing)
+            raise ConflictError("Resolve the existing publication before approving this draft.")
+        planned = ensure_utc(existing.scheduled_for)
+        publish_at = max(planned, utc_now()) if planned else None
         if (
             getattr(existing, "match_reference", None)
             or existing.status == "awaiting_source_update"
@@ -600,7 +613,7 @@ class SocialPostService:
             profile = self.profile_repo.get_by_id(existing.social_profile_id)
             if reason := social_match_block_reason(
                 self.repo, existing, profile.medium_id if profile else None,
-                existing.scheduled_for or utc_now_naive(),
+                publish_at.replace(tzinfo=None) if publish_at else utc_now_naive(),
             ):
                 raise ValidationAppError(reason)
         violations = check_social_caption(
@@ -615,23 +628,19 @@ class SocialPostService:
                     "approved_by": None,
                     "approved_at": None,
                     "approved_revision_id": None,
-                    "scheduled_for": None,
                     "banned_word_violations_json": violations,
                 })
             raise ValidationAppError(" ".join(banned_word_messages(violations)))
 
         revs = self.repo.list_revisions(post_id)
         latest_rev_id = revs[0].id if revs else None
-        next_pub_status = (
-            existing.publishing_status
-            if existing.publishing_status in {"published", "manually_published", "scheduled"}
-            else "approved"
-        )
+        if publish_at and (not revs or revs[0].version_number != existing.current_version):
+            raise ConflictError("Save the current revision before scheduling this post.")
         updated = self.repo.update_post(
             post_id,
             {
                 "status": "approved",
-                "publishing_status": next_pub_status,
+                "publishing_status": "approved",
                 "approved_revision_id": latest_rev_id,
                 "approved_by": user_id,
                 "approved_at": utc_now_naive(),
@@ -640,20 +649,31 @@ class SocialPostService:
                 "rejected_at": None,
                 "rejection_reason": None,
             },
-            create_revision=False,
+            # For planned posts, the scheduler commits approval, reservation and job together.
+            commit=publish_at is None,
         )
         assert updated is not None
+        if publish_at:
+            response = publisher.schedule_post(
+                updated.id,
+                SchedulePostRequest(
+                    scheduled_at=publish_at, display_timezone=updated.display_timezone,
+                ),
+                user_id=user_id, ip_address=ip_address, on_approval=True,
+            )
+        else:
+            response = self.to_response(updated)
         self.activity_repo.create(
             user_id=user_id,
             actor_type="admin",
             category="social_posts",
             action="social_post.approved",
             level="info",
-            message=f"Approved social draft #{updated.id} for review/export readiness.",
+            message=f"Approved social draft #{updated.id} ({response.publishing_status}).",
             metadata={"social_post_id": updated.id, "website_id": updated.website_id},
             ip_address=ip_address,
         )
-        return self.to_response(updated)
+        return response
 
     def reject_post(
         self,
@@ -666,6 +686,7 @@ class SocialPostService:
         existing = self.repo.get_by_id(post_id)
         if existing is None:
             raise NotFoundError(f"Social draft #{post_id} not found.")
+        self.cancel_pending_publication(post_id, "The post was rejected.")
         updated = self.repo.update_post(
             post_id,
             {
@@ -697,6 +718,7 @@ class SocialPostService:
         existing = self.repo.get_by_id(post_id)
         if existing is None:
             raise NotFoundError(f"Social draft #{post_id} not found.")
+        self.cancel_pending_publication(post_id, "The post was archived.")
         old_dedupe = existing.dedupe_key
         profile = self.profile_repo.get_by_id(existing.social_profile_id)
         updated = self.repo.update_post(

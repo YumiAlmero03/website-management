@@ -2,8 +2,9 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
-from sqlalchemy import case, delete, exists, func, or_, select, text, update
+from sqlalchemy import case, delete, exists, func, literal, or_, select, text, union_all, update
 from sqlalchemy.orm import Session
+from sqlalchemy.sql.elements import ColumnElement
 
 from app.models.ai_generation_job import AiGenerationJob
 from app.models.automation import AutomationControl, AutomationEvent, AutomationJob, AutomationRule
@@ -16,6 +17,7 @@ from app.models.editorial import (
 from app.models.medium import Medium, MediumPlatform, WebsiteMediumAssignment
 from app.models.publishing import PublishingJob
 from app.models.website import Website
+from app.repositories.editorial_repo import website_publication_filter
 
 CLAIMABLE = ("queued", "scheduled", "deferred")
 RESOLVED = ("completed", "cancelled", "skipped")
@@ -92,56 +94,69 @@ class AutomationRepository:
             )
         return self.db.scalar(stmt.limit(1)) is not None
 
+    @staticmethod
+    def _social_due(now: datetime) -> ColumnElement[bool]:
+        return (
+            PublishingJob.status.in_(("queued", "deferred"))
+            & (PublishingJob.publishing_method == "api")
+            & (func.coalesce(PublishingJob.next_retry_at, PublishingJob.available_at) <= now)
+            & or_(PublishingJob.scheduled_at.is_(None), PublishingJob.scheduled_at <= now)
+        )
+
     def social_due(self, website_id: int, now: datetime) -> list[int]:
         return list(
             self.db.scalars(
                 select(PublishingJob.id)
-                .where(
-                    PublishingJob.website_id == website_id,
-                    PublishingJob.status.in_(("queued", "deferred")),
-                    PublishingJob.publishing_method == "api",
-                    func.coalesce(PublishingJob.next_retry_at, PublishingJob.available_at) <= now,
-                    or_(PublishingJob.scheduled_at.is_(None), PublishingJob.scheduled_at <= now),
-                )
+                .where(PublishingJob.website_id == website_id, self._social_due(now))
                 .order_by(PublishingJob.priority, PublishingJob.id)
                 .limit(10)
             )
         )
 
-    def article_publish_due_websites(self, now: datetime) -> list[int]:
-        website_blog = ArticlePublicationJob.result_json["website_blog"].as_boolean()
-        return list(
-            self.db.scalars(
-                select(EditorialArticle.website_id)
-                .distinct()
-                .join(
-                    ArticlePublicationJob,
-                    ArticlePublicationJob.article_id == EditorialArticle.id,
-                )
-                .join(
-                    ArticlePublishingProfile,
-                    ArticlePublishingProfile.id == ArticlePublicationJob.profile_id,
-                )
-                .join(Website, Website.id == EditorialArticle.website_id)
-                .where(
-                    Website.status == "active",
-                    ArticlePublicationJob.status == "queued",
-                    ArticlePublicationJob.available_at <= now,
-                    ArticlePublishingProfile.enabled.is_(True),
-                    ArticlePublishingProfile.connection_status == "connected",
-                    or_(website_blog.is_(None), website_blog.is_(False)),
-                )
-                .order_by(EditorialArticle.website_id.asc())
+    def due_publication_targets(
+        self, now: datetime, *, stale_before: datetime
+    ) -> list[tuple[str, int]]:
+        """One poll for the three queues. The handlers still claim and recheck each job."""
+        social = (
+            select(literal("social_publish"), PublishingJob.website_id)
+            .distinct()
+            .join(Website, Website.id == PublishingJob.website_id)
+            .where(Website.status == "active", self._social_due(now))
+        )
+        job = ArticlePublicationJob
+        profile = ArticlePublishingProfile
+        blog = website_publication_filter()
+        due = (job.status == "queued") & (job.available_at <= now)
+        stale = (job.status == "processing") & (job.started_at < stale_before)
+        articles = (
+            select(
+                case((blog, "website_blog_publish"), else_="article_publish"),
+                EditorialArticle.website_id,
+            )
+            .distinct()
+            .select_from(job)
+            .join(EditorialArticle, EditorialArticle.id == job.article_id)
+            .join(profile, profile.id == job.profile_id)
+            .join(Website, Website.id == EditorialArticle.website_id)
+            .where(
+                Website.status == "active",
+                or_(
+                    blog & (profile.website_id == Website.id) & (due | stale),
+                    ~blog & due & profile.enabled.is_(True)
+                    & (profile.connection_status == "connected")
+                    & or_(profile.website_id == Website.id, profile.medium_id.is_not(None)),
+                ),
             )
         )
+        return list(self.db.execute(union_all(social, articles)).tuples())
 
-    def recent_article_publish_failure(self, website_id: int, since: datetime) -> bool:
+    def recent_publish_failure(self, kind: str, website_id: int, since: datetime) -> bool:
         return bool(
             self.db.scalar(
                 select(
                     exists().where(
                         AutomationJob.website_id == website_id,
-                        AutomationJob.kind == "article_publish",
+                        AutomationJob.kind == kind,
                         AutomationJob.dry_run.is_(False),
                         AutomationJob.status.in_(("failed", "skipped", "blocked")),
                         AutomationJob.finished_at >= since,

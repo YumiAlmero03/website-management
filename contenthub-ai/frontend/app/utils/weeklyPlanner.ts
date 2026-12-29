@@ -278,6 +278,19 @@ export function normalizeTopicStatus(status: string): { bucket: PlannerStatusBuc
   }
 }
 
+type PlannedSocialPost = Pick<SocialPostItem, 'scheduled_for' | 'publishing_method'>
+
+export function socialApprovalLabel(post: PlannedSocialPost) {
+  if (!post.scheduled_for) return 'Approve post'
+  if (post.publishing_method === 'manual') return 'Approve & set reminder'
+  return Date.parse(post.scheduled_for) <= Date.now() ? 'Approve & queue now' : 'Approve & schedule'
+}
+
+export function socialApprovalResult(post: PlannedSocialPost & Pick<SocialPostItem, 'publishing_status'>) {
+  if (post.publishing_status !== 'scheduled') return 'Social post approved'
+  return post.publishing_method === 'manual' ? 'Manual posting reminder scheduled' : 'Social post queued for publishing'
+}
+
 export function normalizeSocialStatus(post: Pick<SocialPostItem, 'status' | 'publishing_status'>): {
   bucket: PlannerStatusBucket
   label: string
@@ -330,7 +343,7 @@ export function mapTopicToPlannerCard(
   const contentType: PlannerContentType = isBacklink ? 'backlink' : 'random'
   const linkedArticle = articleByTopicId.get(topic.id)
   const status = topic.status === 'approved' && linkedArticle
-    && ['needs_review', 'awaiting_source_update'].includes(linkedArticle.status)
+    && ['needs_review', 'awaiting_source_update', 'scheduled', 'published'].includes(linkedArticle.status)
     ? linkedArticle.status
     : topic.status
   const statusMeta = normalizeTopicStatus(status)

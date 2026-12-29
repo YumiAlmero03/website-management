@@ -36,7 +36,7 @@ class SocialPostRepositoryProtocol(Protocol):
         platform_id: int | None = None,
     ) -> dict[str, int]: ...
 
-    def get_by_id(self, post_id: int) -> SocialPost | None: ...
+    def get_by_id(self, post_id: int, *, for_update: bool = False) -> SocialPost | None: ...
 
     def get_by_dedupe_key(self, dedupe_key: str) -> SocialPost | None: ...
 
@@ -64,6 +64,7 @@ class SocialPostRepositoryProtocol(Protocol):
         change_type: str = "manual_edit",
         edited_by: int | None = None,
         notes: str | None = None,
+        commit: bool = True,
     ) -> SocialPost | None: ...
 
     def list_revisions(self, post_id: int) -> list[SocialPostRevision]: ...
@@ -231,8 +232,10 @@ class SQLAlchemySocialPostRepository:
             "verification_required": pub_counts.get("verification_required", 0),
         }
 
-    def get_by_id(self, post_id: int) -> SocialPost | None:
-        return self.db.get(SocialPost, post_id)
+    def get_by_id(self, post_id: int, *, for_update: bool = False) -> SocialPost | None:
+        return self.db.get(
+            SocialPost, post_id, with_for_update=for_update, populate_existing=for_update,
+        )
 
     def get_by_dedupe_key(self, dedupe_key: str) -> SocialPost | None:
         stmt = select(SocialPost).where(SocialPost.dedupe_key == dedupe_key)
@@ -302,6 +305,7 @@ class SQLAlchemySocialPostRepository:
         change_type: str = "manual_edit",
         edited_by: int | None = None,
         notes: str | None = None,
+        commit: bool = True,
     ) -> SocialPost | None:
         row = self.db.get(SocialPost, post_id)
         if row is None:
@@ -328,8 +332,11 @@ class SQLAlchemySocialPostRepository:
                 )
             )
         row.updated_at = now
-        self.db.commit()
-        self.db.refresh(row)
+        if commit:
+            self.db.commit()
+            self.db.refresh(row)
+        else:
+            self.db.flush()
         return row
 
     def list_revisions(self, post_id: int) -> list[SocialPostRevision]:

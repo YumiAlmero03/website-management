@@ -3400,6 +3400,7 @@ class EditorialService:
                     post.assembled_content = post.caption
                     post.character_count = len(post.caption)
                     post.status = "pending_review"
+                    post.publishing_status = "pending_approval"
                     post.approved_by = post.approved_at = post.approved_revision_id = None
                     post.current_version += 1
                     db.add(SocialPostRevision(
@@ -3437,6 +3438,10 @@ class EditorialService:
                     PublishingSchedule.status.in_(("scheduled", "queued", "deferred")),
                 )
             ):
+                if post.status != "approved":
+                    sched.status = "cancelled"
+                    sched.cancel_reason = "Review the updated post before rescheduling."
+                    continue
                 sched.scheduled_at = new_utc
                 sched.display_timezone = display_timezone
                 sched.rescheduled_count += 1
@@ -3446,6 +3451,11 @@ class EditorialService:
                     PublishingJob.status.in_(("queued", "deferred")),
                 )
             ):
+                if post.status != "approved":
+                    job.status = "cancelled"
+                    job.completed_at = utc_now_naive()
+                    job.error_message = "Review the updated post before rescheduling."
+                    continue
                 job.scheduled_at = new_utc
                 job.available_at = new_utc
             db.commit()
@@ -4148,6 +4158,12 @@ class EditorialService:
             article = self.editorial_repo.get_article_for_topic(website_id, topic_id)
             if article is not None:
                 self._validate_article_match(article, data["target_publish_at"], rescheduling=True)
+                if article.status == "scheduled":
+                    if data["target_publish_at"] is None:
+                        raise ConflictError("Choose a new posting time for the scheduled article.")
+                    self._sync_queued_publication_schedule(
+                        website_id, topic_id, data["target_publish_at"],
+                    )
         if getattr(topic, "post_type", None) == "random_post" and topic.content_source_id:
             if "brief" in data:
                 # A client edit cannot replace the evidence pinned by the planner.
@@ -4187,7 +4203,55 @@ class EditorialService:
             and data["target_publish_at"] != topic.target_publish_at
         ):
             raise ConflictError("Published editorial topics cannot be rescheduled.")
-        if getattr(topic, "medium_id", None) and topic.reservation_id:
+        requested_medium_id = data.pop("medium_id", None)
+        medium_reassigned = False
+        if requested_medium_id is not None and requested_medium_id != topic.medium_id:
+            if topic.status in {"published", "archived", "rejected"}:
+                raise ConflictError(
+                    "Cannot change the posting medium for a published, archived, or rejected topic."
+                )
+            existing_article = self.editorial_repo.get_article_for_topic(website_id, topic_id)
+            if existing_article is not None:
+                if existing_article.status == "published":
+                    raise ConflictError(
+                        "Cannot change the posting medium of an already published article."
+                    )
+                existing_records = self.editorial_repo.list_publication_records(existing_article.id)
+                if any(record.status == "published" for record in existing_records):
+                    raise ConflictError(
+                        "Cannot change the posting medium of an already published article."
+                    )
+                existing_jobs = self.editorial_repo.list_publication_jobs_for_article(
+                    existing_article.id
+                )
+                if any(
+                    job.status in {"queued", "processing", "verification_required"}
+                    for job in existing_jobs
+                ):
+                    raise ConflictError(
+                        "Cancel or wait for the active publication job before changing mediums."
+                    )
+            mediums = self._mediums()
+            mediums.validate_assignment(
+                requested_medium_id, website_id, expected_category="editorial"
+            )
+            new_medium_info = mediums.get_medium(requested_medium_id)
+            new_reservation = mediums.reassign_reservation_medium(
+                old_medium_id=topic.medium_id,
+                reservation_id=topic.reservation_id,
+                new_medium_id=requested_medium_id,
+                website_id=website_id,
+                topic_id=topic.id,
+                post_type=topic.post_type or "backlink_post",
+                scheduled_at=data.get("target_publish_at") or topic.target_publish_at,
+            )
+            data["medium_id"] = requested_medium_id
+            data["reservation_id"] = new_reservation.id
+            data["post_type"] = new_reservation.post_type
+            data["target_platform"] = self._medium_platform(new_medium_info)
+            data["target_publish_at"] = new_reservation.scheduled_at
+            medium_reassigned = True
+        if not medium_reassigned and getattr(topic, "medium_id", None) and topic.reservation_id:
             if "target_url" in data and str(data["target_url"]) != topic.target_url:
                 raise ValidationAppError("The selected medium topic uses its approved target URL.")
             if "target_publish_at" in data and data["target_publish_at"] != topic.target_publish_at:
@@ -4735,6 +4799,8 @@ class EditorialService:
                 status = "needs_review"
             elif status == "needs_review" and previous_bans:
                 status = "draft"
+        if not managed and article.status == "scheduled" and status != "scheduled":
+            self._cancel_planned_publication(article.id)
         saved = self.editorial_repo.save_article(
             article,
             {
@@ -4766,6 +4832,24 @@ class EditorialService:
                 slot.error_message = None
             self.editorial_repo.db.commit()
         return saved
+
+    def _cancel_planned_publication(self, article_id: int) -> None:
+        for queued in self.editorial_repo.list_publication_jobs_for_article(article_id):
+            if not (queued.result_json or {}).get("approved_revision_id"):
+                continue
+            job = self.editorial_repo.get_publication_job(queued.id, for_update=True)
+            if job is None:
+                continue
+            if job.status in {"processing", "verification_required"}:
+                raise ConflictError("Verify the publication outcome before editing this article.")
+            if job.status == "queued":
+                job.status = "cancelled"
+                job.completed_at = utc_now_naive()
+                record = self.editorial_repo.get_publication_record_by_idempotency_key(
+                    job.idempotency_key
+                )
+                if record and record.status == "queued":
+                    record.status = "cancelled"
 
     def _telegraph_auto_profile(self, topic: EditorialTopic) -> Any | None:
         medium_id = getattr(topic, "medium_id", None)
@@ -4842,6 +4926,9 @@ class EditorialService:
         for job in list_jobs(article.id):
             if job.status != "queued" or job.requested_status != "publish":
                 continue
+            job = self.editorial_repo.get_publication_job(job.id, for_update=True)
+            if not job or job.status != "queued":
+                raise ConflictError("The publication has started. Refresh its status.")
             result_json = dict(job.result_json or {})
             if result_json.get("website_blog"):
                 continue
@@ -4897,6 +4984,28 @@ class EditorialService:
         except (ConflictError, ValidationAppError, NotFoundError):
             return
 
+    def _planned_publication(self, article: EditorialArticle) -> tuple[int, datetime] | None:
+        """An explicit draft approval can schedule only the destination assigned to its plan."""
+        publisher = self.article_publishing_service
+        if publisher is None:
+            return None
+        topic = self.editorial_repo.get_topic(article.website_id, article.topic_id)
+        when = getattr(topic, "target_publish_at", None)
+        if when is None:
+            return None
+        if topic.medium_id:
+            profile = self.editorial_repo.get_profile_for_medium(topic.medium_id)
+            if not profile or not profile.enabled:
+                return None
+            profile_id = profile.id
+        else:
+            profile_id = self.editorial_repo.website_blog_profile_id(article.website_id)
+            if profile_id is None:
+                return None
+            if not publisher.is_website_blog_profile_ready(article.website_id, profile_id):
+                raise ConflictError("Verify the website CMS profile or select manual posting.")
+        return profile_id, when
+
     def approve_article(
         self, website_id: int, article_id: int, *, user_id: int | None,
         scheduled_at: datetime | None = None,
@@ -4945,13 +5054,23 @@ class EditorialService:
                 updates["blog_generation_json"] = {**generation, "issues": []}
             elif topic is not None:
                 updates["blog_generation_json"] = {**generation, "issues": []}
+        target = self._planned_publication(article)
         saved = self.editorial_repo.save_article(
             article,
             updates,
             user_id=user_id,
             change_note="Article approved",
+            commit=target is None,
         )
-        self._maybe_enqueue_article_auto_publish(saved)
+        if target is not None:
+            profile_id, planned_at = target
+            revision_id = self.editorial_repo.latest_article_revision_id(saved.id)
+            if not revision_id or self.article_publishing_service is None:
+                raise ConflictError("The approved article revision could not be recorded.")
+            self.article_publishing_service.enqueue_publication(
+                website_id, article_id, profile_id, requested_status="publish",
+                available_at=planned_at, dispatch=False, approval_revision_id=revision_id,
+            )
         return saved
 
     def _validate_article_match(

@@ -2,6 +2,8 @@
 
 This document is the authoritative operating guide for all human and AI engineers contributing to **ContentHub AI**. Follow every rule below strictly unless explicitly amended by the project owner.
 
+> **MANDATORY RULE CHECK FOR ALL FUTURE AI PROMPTS:** Always read **[docs/MEDIUM_RULES.md](docs/MEDIUM_RULES.md)** before working on Mediums, Medium Blogs, Website Blogs, Editorial Planner, Social Posts, Content Sources, Backlink Monitoring, or AI Prompt Logging — and keep it updated whenever rules change.
+
 ---
 
 ## 1. Project Identity & Scope
@@ -117,8 +119,8 @@ Never introduce any of the following unless explicitly requested in writing:
 
 ## 7. Development Workflow
 
-1. Read `AGENTS.md`, `docs/ARCHITECTURE.md`, `docs/ROADMAP.md`, and `docs/PROGRESS.md` before coding.
-2. Preserve existing work and avoid unrelated edits.
+1. Read `AGENTS.md`, `docs/MEDIUM_RULES.md`, `docs/ARCHITECTURE.md`, `docs/ROADMAP.md`, and `docs/PROGRESS.md` before coding.
+2. Preserve existing work, follow all rules in `docs/MEDIUM_RULES.md`, and avoid unrelated edits.
 3. Implement scoped changes following the layered architecture.
 4. Validate before reporting completion:
    - Backend: `ruff check .` and `pytest` (plus `alembic upgrade head --sql` or live dev DB migration when configured).

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { LogOut, Menu, Moon, Search, Sun } from 'lucide-vue-next'
+import { Bell, LogOut, Menu, Moon, Search, Sun } from 'lucide-vue-next'
 import { filterModulesByQuery, type NavModuleItem } from '~/utils/navigation'
 
 const router = useRouter()
@@ -159,6 +159,22 @@ onUnmounted(() => {
           </option>
         </select>
       </div>
+
+      <!-- Notifications shortcut with unread badge -->
+      <NuxtLink
+        to="/notifications"
+        class="relative inline-flex items-center justify-center rounded-md border border-slate-200 p-1.5 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+        :aria-label="uiStore.unreadNotificationsCount > 0 ? `Notifications (${uiStore.unreadNotificationsCount} unread)` : 'Notifications'"
+        title="Notifications"
+      >
+        <Bell class="h-4 w-4" />
+        <span
+          v-if="uiStore.unreadNotificationsCount > 0"
+          class="absolute -top-1.5 -right-1.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-rose-600 px-1 text-[10px] font-bold text-white"
+        >
+          {{ uiStore.unreadNotificationsCount > 99 ? '99+' : uiStore.unreadNotificationsCount }}
+        </span>
+      </NuxtLink>
 
       <!-- Light / Dark theme toggle -->
       <ClientOnly>

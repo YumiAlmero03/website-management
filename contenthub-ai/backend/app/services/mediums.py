@@ -7,6 +7,7 @@ from collections import Counter
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 from urllib.parse import urlsplit
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from sqlalchemy.exc import IntegrityError
@@ -1003,6 +1004,68 @@ class MediumService:
             return
         self.db.delete(row)
         self.db.flush()
+
+    def reassign_reservation_medium(
+        self,
+        *,
+        old_medium_id: int | None,
+        reservation_id: int | None,
+        new_medium_id: int,
+        website_id: int,
+        topic_id: int,
+        post_type: str | None = None,
+        scheduled_at: datetime | None = None,
+    ) -> MediumReservation:
+        """Move an unpublished editorial topic reservation to another active Editorial medium."""
+        self.validate_assignment(new_medium_id, website_id, expected_category="editorial")
+        old_row: MediumReservation | None = None
+        if old_medium_id is not None and reservation_id is not None:
+            old_row = self.repo.reservation(old_medium_id, reservation_id, lock=True)
+            if old_row is not None and old_row.status == "published":
+                raise ConflictError("Cannot change the medium of an already published topic.")
+        effective_post_type = (
+            (old_row.post_type if old_row is not None else None)
+            or post_type
+            or "backlink_post"
+        )
+        now = utc_now_naive()
+        effective_scheduled_at = (
+            _utc_naive(scheduled_at)
+            if scheduled_at is not None
+            else (old_row.scheduled_at if old_row is not None else now)
+        )
+        key = f"topic-reassign:{topic_id}:m{new_medium_id}:{uuid4().hex[:8]}"
+        try:
+            new_row = self.reserve(
+                new_medium_id,
+                website_id,
+                effective_post_type,
+                effective_scheduled_at,
+                key,
+                planned=False,
+                commit=False,
+                allow_existing=False,
+            )
+        except ConflictError as exc:
+            if (
+                effective_scheduled_at < now
+                and exc.code in {"MEDIUM_POSTING_LIMIT", "MEDIUM_POSTING_SLOT_EXISTS"}
+            ):
+                new_row = self.reserve(
+                    new_medium_id,
+                    website_id,
+                    effective_post_type,
+                    now,
+                    f"topic-reassign:{topic_id}:m{new_medium_id}:{uuid4().hex[:8]}",
+                    planned=False,
+                    commit=False,
+                    allow_existing=False,
+                )
+            else:
+                raise
+        if old_medium_id is not None and reservation_id is not None and old_row is not None:
+            self.release_reservation(old_medium_id, reservation_id)
+        return new_row
 
     def reschedule_reservation(
         self,

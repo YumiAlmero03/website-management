@@ -71,6 +71,7 @@ REPLAY_SAFE = {
     "manual_task_creation",
     "backlink_detect",
     "backlink_verify",
+    "backlink_live_check",
     "backlink_indexnow",
     "backlink_google_inspect",
     "backlink_index_recheck",
@@ -453,53 +454,42 @@ class AutomationService:
                     count += 1
         return count
 
-    def _enqueue_due_article_publications(
-        self,
-        now: datetime,
-        *,
-        actor: str | None = None,
-        due_sites: list[int] | None = None,
-    ) -> int:
-        sites = (
-            due_sites
-            if due_sites is not None
-            else self.repo.article_publish_due_websites(now)
+    def _due_publication_targets(self, now: datetime) -> list[tuple[str, int]]:
+        return self.repo.due_publication_targets(
+            now,
+            stale_before=now - timedelta(minutes=self.settings.publishing_stale_timeout_minutes),
         )
-        if not sites:
-            return 0
-        rule = self.repo.rule("article_publish")
-        if rule is None or not rule.enabled or rule.review_reason:
-            return 0
+
+    def _enqueue_due_publications(
+        self, now: datetime, targets: list[tuple[str, int]], *, actor: str | None
+    ) -> int:
+        rules = {kind: self.repo.rule(kind) for kind in {kind for kind, _ in targets}}
         cooldown_since = now - timedelta(seconds=60)
         count = 0
-        for site_id in sites:
-            if self.repo.recent_article_publish_failure(site_id, cooldown_since):
+        for kind, site_id in targets:
+            rule = rules[kind]
+            if rule is None or not rule.enabled or rule.review_reason:
+                continue
+            if self.repo.recent_publish_failure(kind, site_id, cooldown_since):
                 continue
             if self._enqueue(
-                rule,
-                site_id,
-                now,
-                actor=actor or "schedule:due-article",
-                domain_action=True,
+                rule, site_id, now, actor=actor or "schedule:due-publication",
+                domain_action=True, parameters={"due_only": True},
             ):
                 count += 1
         return count
 
-    def dispatch_due_article_publications(
-        self, *, actor: str | None = "schedule:due-article"
-    ) -> int:
+    def dispatch_due_publications(self) -> int:
         if not self.settings.automation_managed_schedules:
             return 0
-        now = utc_now_naive()
-        due_sites = self.repo.article_publish_due_websites(now)
-        if not due_sites:
+        targets = self._due_publication_targets(utc_now_naive())
+        if not targets:
             return 0
         control = self.repo.control(lock=True)
         if control.paused:
             self.repo.db.rollback()
             return 0
-        now = utc_now_naive()
-        count = self._enqueue_due_article_publications(now, actor=actor, due_sites=due_sites)
+        count = self._enqueue_due_publications(utc_now_naive(), targets, actor=None)
         if count:
             self.repo.db.commit()
         else:
@@ -524,7 +514,9 @@ class AutomationService:
             if rules:
                 count = self._prepare(rules, now, scheduled=True, actor=actor)
             if not maintenance_only:
-                count += self._enqueue_due_article_publications(now, actor=actor)
+                count += self._enqueue_due_publications(
+                    now, self._due_publication_targets(now), actor=actor
+                )
         self.repo.db.commit()
         return count
 
@@ -664,13 +656,13 @@ def dispatch_once(settings: Settings, session_factory: SessionFactory) -> int:
         return AutomationService(settings, db).dispatch()
 
 
-def dispatch_due_article_publications(
+def dispatch_due_publications(
     settings: Settings, session_factory: SessionFactory
 ) -> int:
     if not settings.automation_managed_schedules:
         return 0
     with session_factory() as db:
-        return AutomationService(settings, db).dispatch_due_article_publications()
+        return AutomationService(settings, db).dispatch_due_publications()
 
 
 def _retry_delay(attempt: int, retry_after: int | None = None) -> timedelta:

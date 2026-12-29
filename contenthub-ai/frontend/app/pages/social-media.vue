@@ -52,6 +52,7 @@ import {
   PUBLISHING_TZ_OPTIONS,
 } from '~/utils/ai'
 import { extractErrorMessage, formatDateTime } from '~/utils/format'
+import { socialApprovalLabel, socialApprovalResult } from '~/utils/weeklyPlanner'
 
 const backlinkLabels: Record<string, string> = {
   not_checked: 'Not checked',
@@ -319,7 +320,7 @@ function getPostTimestampLabel(post: SocialPostItem): string {
     return formatDateTime(post.published_at, tz)
   }
   if (post.scheduled_for) {
-    return `Scheduled · ${formatDateTime(post.scheduled_for, tz)}`
+    return `${post.status === 'approved' ? 'Scheduled' : 'Planned'} · ${formatDateTime(post.scheduled_for, tz)}`
   }
   return 'Draft preview'
 }
@@ -747,8 +748,12 @@ async function saveEditedDraft() {
 async function approvePost(post: SocialPostItem) {
   savingActionId.value = post.id
   try {
-    await request<SocialPostItem>(`/api/v1/social-posts/${post.id}/approve`, { method: 'POST' })
-    toast.add({ title: 'Draft approved for publishing', color: 'success' })
+    const approved = await request<SocialPostItem>(`/api/v1/social-posts/${post.id}/approve`, { method: 'POST' })
+    toast.add({
+      title: socialApprovalResult(approved),
+      description: approved.scheduled_for ? formatDateTime(approved.scheduled_for, getEffectiveTimezone(approved)) : undefined,
+      color: 'success',
+    })
     await Promise.all([loadPosts(), loadMetadata()])
   }
   catch (err) {
@@ -1514,7 +1519,7 @@ onMounted(async () => {
             <!-- Scheduling / Outcome / Error Metadata -->
             <div class="flex flex-wrap items-center gap-3 text-[11px] text-slate-500">
               <span v-if="post.scheduled_for" class="font-medium text-teal-700 dark:text-teal-300">
-                Scheduled: {{ formatDateTime(post.scheduled_for, getEffectiveTimezone(post)) }} ({{ getEffectiveTimezone(post) }})
+                {{ post.status === 'approved' ? 'Scheduled' : 'Planned' }} · {{ formatDateTime(post.scheduled_for, getEffectiveTimezone(post)) }} ({{ getEffectiveTimezone(post) }})
               </span>
               <span v-if="post.published_at" class="font-medium text-emerald-700 dark:text-emerald-300">
                 Published: {{ formatDateTime(post.published_at, getEffectiveTimezone(post)) }}
@@ -1602,7 +1607,7 @@ onMounted(async () => {
             <div class="flex flex-wrap gap-1">
               <!-- Approval Workflow -->
               <UButton
-                v-if="!['approved', 'generation_failed', 'needs_review', 'awaiting_source_update'].includes(post.status)"
+                v-if="!['approved', 'archived', 'generation_failed', 'needs_review', 'awaiting_source_update'].includes(post.status)"
                 color="success"
                 variant="subtle"
                 size="xs"
@@ -1610,7 +1615,7 @@ onMounted(async () => {
                 @click="approvePost(post)"
               >
                 <CheckCircle2 class="mr-1 h-3 w-3" />
-                Approve
+                {{ socialApprovalLabel(post) }}
               </UButton>
               <UButton
                 v-if="['pending_review', 'needs_review'].includes(post.status)"
@@ -1626,7 +1631,7 @@ onMounted(async () => {
               <!-- Publishing Actions for Approved Posts -->
               <template v-if="post.status === 'approved' && !['published', 'manually_published'].includes(post.publishing_status)">
                 <UButton
-                  v-if="post.publishing_method === 'api'"
+                  v-if="post.publishing_method === 'api' && !['scheduled', 'queued', 'deferred', 'publishing', 'verification_required'].includes(post.publishing_status)"
                   color="primary"
                   size="xs"
                   @click="openPublishNowModal(post)"

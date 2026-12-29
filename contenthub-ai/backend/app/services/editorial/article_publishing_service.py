@@ -998,11 +998,16 @@ class ArticlePublishingService:
         available_at: datetime | None = None,
         featured_image_id: int | None = None,
         website_blog_slot: WebsiteBlogSlot | None = None,
+        approval_revision_id: int | None = None,
     ) -> ArticlePublishQueueResponse:
         article = self.editorial_repo.get_article(website_id, article_id)
         if article is None:
             raise NotFoundError(f"Editorial article #{article_id} not found.")
         managed = is_website_blog_topic(getattr(article, "topic", None))
+        if approval_revision_id is not None and (
+            managed or dispatch or requested_status != "publish" or available_at is None
+        ):
+            raise ConflictError("Approved revisions require a local publishing schedule.")
         if managed and website_blog_slot is None:
             raise ConflictError("Schedule this website blog through its approval workflow.")
         if website_blog_slot is not None and (
@@ -1042,18 +1047,21 @@ class ArticlePublishingService:
             if available_at is not None
             else now
         )
-        if not managed and available_at is None and requested_status == "publish":
+        if not managed and requested_status == "publish" and (
+            available_at is None or approval_revision_id is not None
+        ):
             reserved_at = self._reserved_medium_publish_at(article, profile)
-            if reserved_at is not None and reserved_at > now:
-                target_available = reserved_at
+            if reserved_at is not None:
+                target_available = max(target_available, reserved_at)
         scheduling_later = target_available > now
         native_schedule = requested_status == "schedule"
         if native_schedule and not scheduling_later:
             raise ValidationAppError("Scheduled publication time must be in the future.")
-        if managed and (
-            not scheduling_later or not self.is_website_blog_profile_ready(website_id, profile_id)
+        if website_blog_slot is not None and (
+            available_at is None or target_available != website_blog_slot.scheduled_at
+            or not self.is_website_blog_profile_ready(website_id, profile_id)
         ):
-            raise ValidationAppError("Select a future time and a verified website integration.")
+            raise ValidationAppError("Use the reserved website time and a verified integration.")
         try:
             self._validate_medium_publication(
                 article, profile, requested_status, publish_at=target_available,
@@ -1075,7 +1083,10 @@ class ArticlePublishingService:
         if native_schedule and match_schedule:
             native_schedule = False
             requested_status = "publish"
-        scheduled = native_schedule or managed or match_schedule or scheduling_later
+        scheduled = (
+            native_schedule or managed or match_schedule or scheduling_later
+            or approval_revision_id is not None
+        )
         records = self.editorial_repo.list_publication_records(article_id)
         if any(
             record.profile_id == profile_id and record.status == "reconciliation_required"
@@ -1115,7 +1126,7 @@ class ArticlePublishingService:
                     "scheduled_at": target_available.isoformat()
                     if scheduled else None,
                     "approval_revision_id": website_blog_slot.approved_revision_id
-                    if website_blog_slot else None,
+                    if website_blog_slot else approval_revision_id,
                     "featured_image_id": featured_image_id,
                 },
                 sort_keys=True,
@@ -1151,6 +1162,10 @@ class ArticlePublishingService:
                             "website_blog": True,
                             "approved_revision_id": website_blog_slot.approved_revision_id,
                         } if website_blog_slot is not None else {}),
+                        **({
+                            "approved_revision_id": approval_revision_id,
+                            "website_cms": profile.medium_id is None,
+                        } if approval_revision_id is not None else {}),
                         "featured_image_id": featured_image_id,
                     },
                 },
@@ -1158,6 +1173,7 @@ class ArticlePublishingService:
             )
             if website_blog_slot is not None:
                 website_blog_slot.publication_job_id = job.id
+            if managed or approval_revision_id is not None:
                 article.status = "scheduled"
             self.editorial_repo.create_publication_record(
                 {
@@ -1651,11 +1667,12 @@ class ArticlePublishingService:
         if job is None:
             raise NotFoundError(f"Article publication job #{job_id} not found.")
         managed = bool((job.result_json or {}).get("website_blog", False))
-        if managed and website_blog_id is None:
+        website_cms = bool((job.result_json or {}).get("website_cms"))
+        if (managed or website_cms) and website_blog_id is None:
             raise ConflictError("Run this scheduled publication through the Automation Engine.")
         if website_blog_id is not None:
             article = self.editorial_repo.get_article_by_id(job.article_id)
-            if not managed or article is None or article.website_id != website_blog_id:
+            if not (managed or website_cms) or not article or article.website_id != website_blog_id:
                 raise ConflictError("This job does not belong to this website blog schedule.")
         claimed = self.editorial_repo.claim_publication_job(
             job_id,
@@ -1714,9 +1731,12 @@ class ArticlePublishingService:
                 },
             )
         expected_revision = (claimed.result_json or {}).get("revision")
+        approved_id = (claimed.result_json or {}).get("approved_revision_id")
         if (
-            article.status != ("scheduled" if managed else "approved")
-            or (managed and not expected_revision)
+            article.status != ("scheduled" if managed or approved_id else "approved")
+            or ((managed or approved_id) and not expected_revision)
+            or (approved_id and not managed
+                and self.editorial_repo.latest_article_revision_id(article.id) != approved_id)
         ) or (
             expected_revision and expected_revision != self._revision(article, website_blog=managed)
         ):
@@ -1742,6 +1762,12 @@ class ArticlePublishingService:
                 )
             if managed:
                 self._verify_website_blog_job(article, profile, claimed)
+            elif website_cms and (
+                not approved_id
+                or self.editorial_repo.website_blog_profile_id(article.website_id) != profile.id
+                or not self.is_website_blog_profile_ready(article.website_id, profile.id)
+            ):
+                raise ConflictError("Check the approved website CMS destination.")
             reservation = self._validate_medium_publication(
                 article,
                 profile,
@@ -2523,7 +2549,9 @@ class ArticlePublishingService:
                 raise ConflictError("Only failed website publishing jobs can be retried.")
         else:
             slot = None
-            if job.status in {"queued", "processing", "completed", "verification_required"}:
+            if job.status in {
+                "queued", "processing", "completed", "verification_required", "cancelled",
+            }:
                 raise ConflictError(f"Article publication job #{job_id} cannot be retried.")
         if job.attempts >= self.settings.publishing_max_attempts:
             raise ConflictError("Article publication retry limit has been reached.")
@@ -2546,7 +2574,7 @@ class ArticlePublishingService:
                 "error_message": None,
             },
         )
-        if managed:
+        if managed or (job.result_json or {}).get("approved_revision_id"):
             return updated
         try:
             self.dispatcher(updated.id)

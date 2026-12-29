@@ -66,8 +66,10 @@ for one at that URL. If the image is unavailable, the draft shows a
 warning and you can retry the image from **Social Media**.
 
 The preview updates when the draft is ready. Check the caption, hashtags,
-link and image, then choose **Approve post**. This leaves the post ready
-for scheduling. Existing drafts open directly for review. **Approve Weekly
+link and image, then choose **Approve & schedule**. The saved posting time
+goes into the publishing queue with the approved revision. **Approve & queue now**
+means the time has passed. Manual profiles get a reminder, and an undated
+post stays approved until you schedule it. **Approve Weekly
 Plan** applies the same actions to eligible items visible in the calendar.
 New drafts still need approval after generation. **Clear Plan** keeps
 approved social topics, their drafts and approved posts.
@@ -105,6 +107,37 @@ For Telegraph, supply the token for an existing account or use the explicit
 account creation action. Telegraph drafts stay in ContentHub AI until an
 approved article is sent to the public API. Unsupported destinations use the
 existing article export and manual publication record.
+
+For a planned article, **Approve & schedule** queues the approved revision
+on its assigned, enabled publishing profile. The worker waits until both
+the planned date and the reserved slot are due. Even with unattended
+Telegraph generation turned off, explicitly approving the article schedules it.
+Editing the approved content cancels its queued revision. Check the
+[publishing worker and enabled rules](AUTOMATION_ENGINE.md#workers-and-publishing)
+if an approved item stays scheduled after its date.
+
+### Telegraph setup on aaPanel
+
+If setup failed after saving a medium, reopen that medium and check for
+a saved token. Use **Test Telegraph connection** when credentials are present.
+If the status is `account_creation_pending`, verify the outcome before
+requesting another account. A repeated account name can belong to an
+archived medium. Current releases give the new integration a unique internal
+name and keep credentials separate.
+
+From the deployed `backend/` directory with the API's environment, check
+the connection and compare the installed and expected revisions.
+
+```sh
+.venv/bin/python -m app.cli check-db
+.venv/bin/python -m alembic current
+.venv/bin/python -m alembic heads
+```
+
+If the revisions differ, follow the [deployment procedure](DEPLOYMENT.md)
+to back up MySQL and apply reviewed migrations before restarting the API
+and worker. Check the error class and MySQL code in the API log under
+`$STORAGE_ROOT/logs/api.log`. Keep connection strings and tokens private.
 
 The official API contracts describe destination capabilities. [WordPress
 posts](https://developer.wordpress.org/rest-api/reference/posts/) · [Blogger

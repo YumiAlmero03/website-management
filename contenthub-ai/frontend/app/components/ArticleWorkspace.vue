@@ -49,6 +49,7 @@ import {
 } from '~/utils/articleEditor'
 import {
   articleRouteForScope,
+  buildSelectablePostingMediums,
   canUseEditorialArticleAiImages,
   filterPublishingProfilesForArticle,
   resolveArticleScopeFromEntity,
@@ -450,6 +451,32 @@ const availablePublishProfiles = computed(() =>
     props.scope,
     selectedArticleMediumId.value,
   ),
+)
+const selectablePostingMediumItems = computed(() =>
+  buildSelectablePostingMediums(
+    editorialMediums.value.length ? editorialMediums.value : allEditorialMediums.value,
+    publishingProfiles.value,
+  ),
+)
+const selectedPostingMediumId = ref<number | undefined>()
+const reassigningMedium = ref(false)
+watch(
+  [selectedArticleMediumId, availablePublishProfiles, selectablePostingMediumItems],
+  ([articleMedId, profiles, mediumItems]) => {
+    if (!isMediumScope.value || profiles.length > 0) return
+    if (
+      selectedPostingMediumId.value != null
+      && mediumItems.some(item => item.value === selectedPostingMediumId.value)
+    ) {
+      return
+    }
+    const readyOption = mediumItems.find(item => item.ready)
+    const currentOption = articleMedId != null
+      ? mediumItems.find(item => item.value === articleMedId)
+      : undefined
+    selectedPostingMediumId.value = readyOption?.value ?? currentOption?.value ?? mediumItems[0]?.value
+  },
+  { immediate: true },
 )
 const publishPlatform = computed(() => publishingProfiles.value.find(profile => profile.id === publishProfileId.value)?.platform)
 const publishProfile = computed(() => publishingProfiles.value.find(profile => profile.id === publishProfileId.value))
@@ -1414,6 +1441,55 @@ async function toggleTelegraphAutoPublish(profile: ArticlePublishingProfile) {
   }
 }
 
+async function assignPostingMedium() {
+  const siteId = websiteId.value
+  const article = selectedArticle.value
+  const nextMediumId = selectedPostingMediumId.value
+  if (!siteId || !article || !nextMediumId || reassigningMedium.value) return
+  reassigningMedium.value = true
+  try {
+    await request(
+      `/api/v1/editorial/websites/${siteId}/topics/${article.topic_id}`,
+      {
+        method: 'PATCH',
+        body: { medium_id: nextMediumId },
+      },
+    )
+    await selectArticle(article.id)
+    void loadTopics()
+    const readyProfile = availablePublishProfiles.value[0]
+    if (readyProfile) {
+      publishProfileId.value = readyProfile.id
+      toast.add({
+        title: 'Posting medium updated',
+        description: `Ready to publish to ${readyProfile.name} (${readyProfile.platform}).`,
+        color: 'success',
+      })
+    }
+    else {
+      profileMediumId.value = nextMediumId
+      toast.add({
+        title: 'Posting medium updated',
+        description: 'Connect or enable a publishing profile for this medium before publishing.',
+        color: 'info',
+      })
+    }
+  }
+  catch (error) {
+    toast.add({
+      title: 'Could not switch posting medium',
+      description: extractErrorMessage(
+        error,
+        'Check that the selected Editorial Medium is active and has available posting quota.',
+      ),
+      color: 'error',
+    })
+  }
+  finally {
+    reassigningMedium.value = false
+  }
+}
+
 async function publishArticle() {
   if (!websiteId.value || !selectedArticle.value || !publishProfileId.value) return
   if (requestedPublishStatus.value === 'schedule' && !scheduledPublishAt.value) {
@@ -1688,8 +1764,8 @@ async function saveArticle(showToast = true): Promise<boolean> {
 
 async function approveArticle() {
   const schedule = websiteBlog.value ? manilaDateTimeToUtc(websiteBlogTime.value) : null
-  if (websiteBlog.value && (!schedule || Date.parse(schedule) <= Date.now())) {
-    toast.add({ title: 'Choose a future publication time', color: 'error' })
+  if (websiteBlog.value && !schedule) {
+    toast.add({ title: 'Choose a publication time', color: 'error' })
     return
   }
   if (!await saveArticle(false) || !selectedArticle.value) return
@@ -1707,8 +1783,13 @@ async function approveArticle() {
     syncTopicArticle(approved)
     await selectArticle(approved.id)
     toast.add({
-      title: approved.status === 'scheduled' ? 'Article approved and scheduled'
+      title: approved.status === 'scheduled' ? 'Article queued for publishing'
         : approved.website_blog ? 'Ready for manual posting' : 'Article approved',
+      description: approved.status === 'scheduled' && approved.topic_target_publish_at
+        ? formatDateTime(approved.topic_target_publish_at)
+        : approved.topic_target_publish_at && !approved.website_blog
+          ? 'No automatic publication was scheduled. Check the assigned publishing profile or post manually.'
+          : undefined,
       color: 'success',
     })
   }
@@ -2503,7 +2584,7 @@ onMounted(async () => {
               </label>
               <label v-if="editingProfileId" class="flex items-center gap-2 text-sm md:col-span-2">
                 <USwitch v-model="telegraphAutoPublish" :disabled="Boolean(telegraphAccessToken.trim())" />
-                <span>Auto-publish approved and scheduled articles to Telegra.ph</span>
+                <span>Automatically approve and schedule Telegraph drafts from approved topics</span>
               </label>
             </template>
             </template>
@@ -2766,7 +2847,8 @@ onMounted(async () => {
               :disabled="editorLocked || draftSaving"
               @click="websiteBlog ? (websiteBlogApprovalOpen = true) : approveArticle()"
             >
-              Approve article
+              {{ websiteBlog || !selectedArticle.topic_target_publish_at || !availablePublishProfiles.length ? 'Approve article'
+                : Date.parse(selectedArticle.topic_target_publish_at) <= Date.now() ? 'Approve & queue now' : 'Approve & schedule' }}
             </UButton>
             <UButton
               v-if="websiteBlog && websiteBlog.status === 'cancelled'"
@@ -2813,7 +2895,7 @@ onMounted(async () => {
             <UFormField label="Publication date and time (Asia/Manila)">
               <UInput v-model="websiteBlogTime" type="datetime-local" step="60" class="w-full" />
             </UFormField>
-            <p class="mt-3 text-sm text-muted">The approved revision will be scheduled at this time. Websites set to manual posting can export the approved draft.</p>
+            <p class="mt-3 text-sm text-muted">Approval queues the current version for this time. If the time has passed, publishing can start immediately. Manual posting keeps the approved draft ready to export.</p>
           </template>
           <template #footer>
             <UButton color="neutral" variant="outline" :disabled="saving" @click="websiteBlogApprovalOpen = false">Cancel</UButton>
@@ -3726,7 +3808,7 @@ onMounted(async () => {
             </div>
           </div>
           <div v-if="!websiteBlog" class="flex flex-wrap items-end gap-2 border-t border-slate-200 pt-3 dark:border-slate-800">
-            <label class="min-w-56 flex-1 space-y-1 text-sm">
+            <label v-if="!isMediumScope || availablePublishProfiles.length" class="min-w-56 flex-1 space-y-1 text-sm">
               <span>Publish to</span>
               <USelect
                 v-model="publishProfileId"
@@ -3734,6 +3816,26 @@ onMounted(async () => {
                 :placeholder="isWebsiteScope ? 'Choose an enabled website CMS profile' : 'Choose an enabled medium profile'"
               />
             </label>
+            <template v-else>
+              <label class="min-w-56 flex-1 space-y-1 text-sm">
+                <span>Publish to (select medium)</span>
+                <USelect
+                  v-model="selectedPostingMediumId"
+                  :items="selectablePostingMediumItems"
+                  :disabled="reassigningMedium || saving || ['published', 'archived'].includes(selectedArticle.status) || activePublicationForSelectedProfile"
+                  placeholder="Choose which editorial medium to post to"
+                />
+              </label>
+              <UButton
+                color="primary"
+                variant="soft"
+                :loading="reassigningMedium"
+                :disabled="!selectedPostingMediumId || reassigningMedium || saving || ['published', 'archived'].includes(selectedArticle.status) || activePublicationForSelectedProfile"
+                @click="assignPostingMedium"
+              >
+                Use medium
+              </UButton>
+            </template>
             <label v-if="publishPlatform !== 'telegraph'" class="space-y-1 text-sm">
               <span>CMS status</span>
               <USelect
@@ -3795,9 +3897,17 @@ onMounted(async () => {
                       : 'Queue publish' }}
             </UButton>
             <p v-if="!availablePublishProfiles.length" class="w-full text-xs text-amber-700 dark:text-amber-300">
-              {{ isMediumScope
-                ? 'No enabled publishing profile found for this article’s assigned medium yet. Enable or connect it in Medium Publishing Profiles above or in Mediums.'
-                : 'No enabled website CMS profile yet. Add, test, and enable a WordPress or Blogger profile in Website CMS Profiles above.' }}
+              <template v-if="isMediumScope">
+                <template v-if="selectablePostingMediumItems.length">
+                  No enabled publishing profile found for this article’s current medium. Select an editorial medium above and click <strong>Use medium</strong>, or enable its profile in Medium Publishing Profiles.
+                </template>
+                <template v-else>
+                  No active editorial mediums found yet. Create an Editorial Medium in Mediums first.
+                </template>
+              </template>
+              <template v-else>
+                No enabled website CMS profile yet. Add, test, and enable a WordPress or Blogger profile in Website CMS Profiles above.
+              </template>
             </p>
           </div>
           <UAlert

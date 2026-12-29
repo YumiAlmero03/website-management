@@ -492,7 +492,7 @@ function submit() {
               v-model="telegraphAutoPublish"
               :disabled="!medium?.telegraph?.has_credentials && !telegraphAccessToken.trim() && !telegraphAutoCreateAccount"
             />
-            <span>Auto-publish approved Weekly Planner & Automation articles to Telegra.ph at their scheduled slots</span>
+            <span>Automatically approve and schedule Telegraph drafts from approved topics. You can always approve a finished draft yourself to schedule it.</span>
           </label>
         </fieldset>
 

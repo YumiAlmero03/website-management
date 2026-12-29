@@ -810,7 +810,7 @@ class InMemorySocialPostRepository:
             "verification_required": pub_counts.get("verification_required", 0),
         }
 
-    def get_by_id(self, post_id: int) -> SocialPost | None:
+    def get_by_id(self, post_id: int, *, for_update: bool = False) -> SocialPost | None:
         return self._posts.get(post_id)
 
     def get_by_dedupe_key(self, dedupe_key: str) -> SocialPost | None:
@@ -888,6 +888,7 @@ class InMemorySocialPostRepository:
         change_type: str = "manual_edit",
         edited_by: int | None = None,
         notes: str | None = None,
+        commit: bool = True,
     ) -> SocialPost | None:
         row = self._posts.get(post_id)
         if row is None:

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { Check, ExternalLink, ImagePlus, Link2, RefreshCw, Sparkles } from 'lucide-vue-next'
-import type { WeeklyPlannerCard } from '~/utils/weeklyPlanner'
+import { socialApprovalLabel, type WeeklyPlannerCard } from '~/utils/weeklyPlanner'
 import { publicHttpLink } from '~/utils/mediums'
 import { formatDateTime } from '~/utils/format'
 
@@ -106,7 +106,11 @@ const otherWarnings = computed(() =>
           <p v-if="post.banned_word_violations?.length" class="text-sm text-error">
             Edit the flagged wording in Social Media before approval.
           </p>
-          <p v-if="card.approvable" class="text-xs text-muted">Approval leaves the post ready for scheduling. It won’t publish automatically.</p>
+          <p v-if="card.approvable" class="text-xs text-muted">
+            <template v-if="!post.scheduled_for">Choose a publishing time after approval.</template>
+            <template v-else-if="post.publishing_method === 'manual'">Approval sets a reminder. You’ll post this manually.</template>
+            <template v-else>Approval queues this version for automatic publishing. If the planned time has passed, the worker can publish it immediately.</template>
+          </p>
         </template>
         <template v-else-if="slot">
           <div v-if="slot.proposal_title || slot.proposal_summary" class="space-y-2">
@@ -127,7 +131,7 @@ const otherWarnings = computed(() =>
                 {{ backlink
                   ? 'Approval creates a post with the URL and its featured image when available.'
                   : 'Approval creates a caption and an image based on this topic.' }}
-                Review the finished post here before scheduling.
+                Approve the finished post here to schedule it.
               </p>
             </div>
           </div>
@@ -155,7 +159,7 @@ const otherWarnings = computed(() =>
         <UButton color="neutral" variant="outline" @click="open = false">Close</UButton>
         <UButton v-if="card?.approvable" color="primary" :loading="busy" :disabled="!!post?.banned_word_violations?.length" @click="emit('approve')">
           <component :is="post ? Check : Sparkles" class="size-4" />
-          {{ post ? 'Approve post' : 'Approve & generate' }}
+          {{ post ? socialApprovalLabel(post) : 'Approve & generate' }}
         </UButton>
         <UButton v-else-if="canRetry && slot" :loading="busy" @click="emit('retry', slot.id)">
           {{ slot.approved_for_generation ? 'Retry generation' : 'Retry topic selection' }}

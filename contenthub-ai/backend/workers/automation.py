@@ -15,7 +15,7 @@ from app.config import Settings, get_settings
 from app.core.logging import configure_logging, get_logger
 from app.database import get_session_factory, reset_engine
 from app.services.automation import (
-    dispatch_due_article_publications,
+    dispatch_due_publications,
     dispatch_maintenance,
     dispatch_once,
     run_worker_once,
@@ -40,7 +40,7 @@ def serve_worker(settings: Settings) -> None:
         while not stop.is_set():
             try:
                 if publishing:
-                    dispatch_due_article_publications(settings, get_session_factory())
+                    dispatch_due_publications(settings, get_session_factory())
                 worked = run_worker_once(
                     settings,
                     get_session_factory(),

@@ -3,6 +3,7 @@ import type { Component } from 'vue'
 import {
   Activity,
   BarChart3,
+  Bell,
   BookOpen,
   CalendarDays,
   CheckSquare,
@@ -53,6 +54,7 @@ const ICON_MAP: Record<string, Component> = {
   ListTodo,
   RadioTower,
   BarChart3,
+  Bell,
   Activity,
   ScrollText,
   Settings,

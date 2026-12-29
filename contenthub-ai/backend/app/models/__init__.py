@@ -55,6 +55,7 @@ from app.models.medium import (
     MediumReservation,
     WebsiteMediumAssignment,
 )
+from app.models.notification import AdminNotification
 from app.models.platform import Platform
 from app.models.prompt_template import PromptTemplate, PromptTemplateRevision
 from app.models.publishing import (
@@ -104,6 +105,7 @@ __all__ = [
     "ContentSourceWebsite",
     "SportsScheduleItem",
     "ActivityLog",
+    "AdminNotification",
     "AdminSession",
     "AdminTask",
     "AiGenerationJob",

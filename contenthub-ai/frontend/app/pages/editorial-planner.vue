@@ -26,6 +26,7 @@ import {
   mapTopicToPlannerCard,
   moveCardToDateInList,
   PLANNER_TIMEZONE,
+  socialApprovalResult,
   summarizeCardCounts,
   getWeekBounds,
   type PlannerArticleSummary,
@@ -557,8 +558,12 @@ async function approveSocialCard() {
       toast.add({ title: 'Topic approved', description: 'Your post is queued for generation.', color: 'success' })
     }
     else if (card.socialPost) {
-      await request(`/api/v1/social-posts/${card.sourceId}/approve`, { method: 'POST' })
-      toast.add({ title: 'Social post approved', description: 'The post is ready to schedule.', color: 'success' })
+      const approved = await request<SocialPostItem>(`/api/v1/social-posts/${card.sourceId}/approve`, { method: 'POST' })
+      toast.add({
+        title: socialApprovalResult(approved),
+        description: approved.scheduled_for ? formatDateTime(approved.scheduled_for, PLANNER_TIMEZONE) : undefined,
+        color: 'success',
+      })
     }
     await loadWeekData(true)
   }
@@ -589,7 +594,7 @@ async function approveWeeklyPlan() {
           })
         }
         else if (card.sourceKind === 'social_post') {
-          await request(`/api/v1/social-posts/${card.sourceId}/approve`, {
+          return await request<SocialPostItem>(`/api/v1/social-posts/${card.sourceId}/approve`, {
             method: 'POST',
           })
         }
@@ -604,7 +609,11 @@ async function approveWeeklyPlan() {
       && card.mediumId === null,
     ).length
     const queuedSocial = targets.filter((card, i) => card.slot && results[i]?.status === 'fulfilled').length
+    const scheduledPosts = results.filter(result =>
+      result.status === 'fulfilled' && result.value?.publishing_status === 'scheduled',
+    ).length
     const generationMessage = [
+      scheduledPosts ? ` Scheduled ${scheduledPosts} reviewed social post${scheduledPosts === 1 ? '' : 's'}.` : '',
       approvedBlogTopics ? ` Article generation started for ${approvedBlogTopics} Blog Planner topic${approvedBlogTopics === 1 ? '' : 's'}.` : '',
       queuedSocial ? ` Queued ${queuedSocial} social post${queuedSocial === 1 ? '' : 's'} for generation.` : '',
     ].join('')
@@ -1194,7 +1203,7 @@ onUnmounted(() => {
           <NuxtLink to="/automation" class="ml-auto text-primary underline">View queue</NuxtLink>
         </div>
         <progress class="mt-2 h-1.5 w-full accent-emerald-600" :max="generation.planned" :value="generation.generated" aria-label="Generated social posts" />
-        <p class="mt-1 text-muted">Open a social topic to approve generation. Review the finished post here before scheduling.</p>
+        <p class="mt-1 text-muted">Approve a topic to generate a draft. Approving a finished post schedules it for the planned time. Overdue posts can publish immediately.</p>
       </div>
       <p v-if="progress.editorial_status" class="mt-2 text-xs text-muted">
         Editorial preparation · {{ progress.editorial_status }}

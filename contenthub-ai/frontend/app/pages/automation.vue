@@ -475,6 +475,9 @@ onUnmounted(() => {
               <th scope="row" class="min-w-44 px-3 py-3 font-medium">
                 {{ rule.label }}
                 <span class="block text-xs font-normal text-muted">{{ scopes[rule.scope] }}</span>
+                <p v-if="['social_publish', 'article_publish', 'website_blog_publish'].includes(rule.kind)" class="mt-1 max-w-64 text-xs font-normal text-muted">
+                  When enabled, the worker also checks approved posts on every poll and publishes them as they become due.
+                </p>
                 <p v-if="rule.notes" class="mt-1 max-w-64 break-words text-xs font-normal text-muted">{{ rule.notes }}</p>
                 <p v-if="rule.review_reason" class="mt-1 max-w-64 text-xs text-warning">{{ rule.review_reason }}</p>
               </th>
@@ -506,6 +509,11 @@ onUnmounted(() => {
     </section>
 
     <section v-else aria-label="Automation job queue and execution history" class="space-y-4">
+      <p v-if="tab === 'queue'" class="text-sm text-muted">
+        Approved posts appear here when due. Check future posting times in
+        <NuxtLink to="/editorial-planner" class="text-primary underline">Editorial Planner</NuxtLink>
+        or <NuxtLink to="/blog-generation" class="text-primary underline">Blog Generation</NuxtLink>.
+      </p>
       <form class="space-y-3 rounded-lg border border-default bg-default p-4" @submit.prevent="applyFilters">
         <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
           <label class="space-y-1 text-sm">

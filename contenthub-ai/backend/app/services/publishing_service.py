@@ -257,6 +257,7 @@ class PublishingService:
         scheduled_at: datetime,
         planned: bool,
         key_suffix: str,
+        commit: bool = True,
     ) -> int | None:
         if reason := social_match_block_reason(
             self.post_repo, post, getattr(profile, "medium_id", None), scheduled_at
@@ -284,7 +285,7 @@ class PublishingService:
             planned=planned,
             social_profile_id=profile.id,
             social_post_id=post.id,
-            commit=True,
+            commit=commit,
         )
         return reservation.id
 
@@ -419,9 +420,12 @@ class PublishingService:
                     "is_prepared": False,
                 }
             )
+        scheduled = post.status == "approved" and post.scheduled_for is not None
+        if scheduled:
+            self.post_service.cancel_pending_publication(post.id, "Post attachments changed.")
         rows = self.pub_repo.replace_post_media(post.id, items_payload)
         first_asset_id = rows[0].media_asset_id if rows else None
-        if post.featured_media_id != first_asset_id:
+        if scheduled or post.featured_media_id != first_asset_id:
             patch: dict[str, Any] = {"featured_media_id": first_asset_id}
             if first_asset_id is not None:
                 patch["validation_warnings_json"] = [
@@ -598,12 +602,23 @@ class PublishingService:
                         "is_prepared": False,
                     }
                 )
+            invalidate = (
+                post.status == "approved" and post.scheduled_for is not None
+                and post.featured_media_id != target_asset.id
+            )
+            if invalidate:
+                self.post_service.cancel_pending_publication(post.id, "Featured image changed.")
             self.pub_repo.replace_post_media(post.id, next_items)
             if post.featured_media_id != target_asset.id:
+                updates: dict[str, Any] = {"featured_media_id": target_asset.id}
+                if invalidate:
+                    updates.update(
+                        status="pending_review", approved_by=None, approved_at=None,
+                        approved_revision_id=None, publishing_status="pending_approval",
+                    )
                 self.post_repo.update_post(
-                    post.id,
-                    {"featured_media_id": target_asset.id},
-                    create_revision=False,
+                    post.id, updates, create_revision=invalidate, change_type="media_updated",
+                    edited_by=user_id,
                 )
 
         self.activity_repo.create(
@@ -919,6 +934,7 @@ class PublishingService:
         *,
         user_id: int | None,
         ip_address: str | None,
+        on_approval: bool = False,
     ) -> SocialPostResponse:
         post = self.post_repo.get_by_id(post_id)
         if post is None:
@@ -928,6 +944,16 @@ class PublishingService:
         platform: Platform | None = ctx["platform"]
         # Allow rescheduling existing scheduled post cleanly by excluding own queued job check
         active_job = ctx["active_job"]
+        existing_scheds = self.pub_repo.list_active_schedules_for_post(post.id)
+        if on_approval:
+            if active_job or existing_scheds:
+                raise ConflictError("This post already has an active publication.")
+            if profile and profile.publishing_method == "api":
+                connection = ctx["connection"]
+                if not connection or connection.connection_status not in {
+                    "connected", "expiring_soon",
+                }:
+                    raise ValidationAppError("Verify this account before approving a planned post.")
         check_active_job = (
             active_job
             if active_job and active_job.status in {"processing", "verification_required"}
@@ -981,13 +1007,13 @@ class PublishingService:
             platform=platform,
             scheduled_at=sched_utc,
             planned=True,
+            commit=not on_approval,
             key_suffix=f"sched:{sched_utc.strftime('%Y%m%d%H%M%S')}:{uuid.uuid4().hex[:6]}",
         )
 
         revs = self.post_repo.list_revisions(post.id)
         approved_rev_id = post.approved_revision_id or (revs[0].id if revs else None)
 
-        existing_scheds = self.pub_repo.list_active_schedules_for_post(post.id)
         if existing_scheds:
             sched = existing_scheds[0]
             sched = self.pub_repo.update_schedule(
@@ -1012,7 +1038,8 @@ class PublishingService:
                     "display_timezone": tz_name,
                     "status": "scheduled",
                     "created_by": user_id,
-                }
+                },
+                commit=not on_approval,
             )
 
         if profile.publishing_method == "api":
@@ -1048,7 +1075,8 @@ class PublishingService:
                         "timeout_seconds": self.settings.publishing_request_timeout_seconds,
                         "payload_json": {"confirm_paid_api": payload.confirm_paid_api},
                         "created_by": user_id,
-                    }
+                    },
+                    commit=not on_approval,
                 )
 
         updated = self.post_repo.update_post(

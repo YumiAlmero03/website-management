@@ -37,6 +37,7 @@ ORDER_GROUPS = (
     (
         "backlink_detect",
         "backlink_verify",
+        "backlink_live_check",
         "backlink_indexnow",
         "backlink_google_inspect",
         "backlink_index_recheck",

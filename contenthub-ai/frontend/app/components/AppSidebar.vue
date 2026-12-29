@@ -129,6 +129,12 @@ function handleNavClick() {
           {{ uiStore.pendingTasksCount }}
         </span>
         <span
+          v-if="(!uiStore.sidebarCollapsed || uiStore.mobileSidebarOpen) && item.id === 'notifications' && uiStore.unreadNotificationsCount > 0"
+          class="rounded-full bg-rose-600 px-1.5 py-0.5 text-[10px] font-semibold text-white dark:bg-rose-500"
+        >
+          {{ uiStore.unreadNotificationsCount }}
+        </span>
+        <span
           v-if="(!uiStore.sidebarCollapsed || uiStore.mobileSidebarOpen) && item.id === 'content-approval' && uiStore.pendingApprovalsCount > 0"
           class="rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 dark:bg-amber-900/50 dark:text-amber-300"
         >

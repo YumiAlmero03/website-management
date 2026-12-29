@@ -2,6 +2,7 @@ import base64
 import json
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -14,6 +15,7 @@ from app.services.editorial.article_publishing_service import (
     ArticlePublisherHttpClient,
     ArticlePublishingService,
 )
+from app.services.editorial.editorial_service import EditorialService
 from app.services.publishers.exceptions import PublisherError
 
 
@@ -73,7 +75,7 @@ class _EditorialRepo:
             setattr(profile, key, value)
         return profile
 
-    def get_article(self, website_id: int, article_id: int):
+    def get_article(self, website_id: int, article_id: int, *, for_update: bool = False):
         return self.article if website_id == 7 and article_id == self.article.id else None
 
     def list_publication_records(self, article_id: int):
@@ -96,7 +98,7 @@ class _EditorialRepo:
         self.next_job_id += 1
         return job
 
-    def get_publication_job(self, job_id: int):
+    def get_publication_job(self, job_id: int, *, for_update: bool = False):
         return self.jobs.get(job_id)
 
     def claim_publication_job(self, job_id: int, *, stale_before):
@@ -521,3 +523,178 @@ def test_medium_enqueue_auto_schedules_future_reserved_slot_and_blocks_early_exe
     assert early.status == "failed"
     assert "reserved schedule time" in (early.error_message or "")
     assert medium_stub.validate_calls == [False, True]
+
+
+def _planned_draft(platform, *, website=False):
+    repo = _EditorialRepo(platform=platform, credentials={})
+    repo.article.status = "pending_review"
+    repo.article.topic = repo.topic
+    repo.article.featured_media_id = None
+    repo.article.seo_title = repo.article.title
+    repo.article.body_markdown = "Safe content."
+    repo.article.focus_keyphrase = "Safe content"
+    repo.article.secondary_keywords_json = []
+    repo.topic.medium_id = None if website else 2
+    repo.topic.brief_json = {}
+    repo.topic.target_publish_at = (utc_now_naive() + timedelta(hours=2)).replace(microsecond=0)
+    repo.profile.medium_id = repo.topic.medium_id
+    repo.profile.enabled = True
+    repo.profile.auto_publish_enabled = False
+    repo.profile.connection_status = "connected"
+    repo.profile.last_verified_at = utc_now_naive()
+    repo.topic_reference_is_current = Mock(return_value=True)
+    repo.get_profile_for_medium = Mock(return_value=repo.profile)
+    repo.latest_article_revision_id = Mock(return_value=17)
+    repo.website_blog_profile_id = Mock(return_value=repo.profile.id)
+    repo.list_publication_jobs_for_article = lambda _: list(repo.jobs.values())
+    publisher = _service(repo, httpx.MockTransport(lambda _: pytest.fail("Unexpected API call")))
+    publisher.dispatcher = Mock(side_effect=AssertionError("Bypassed the scheduled worker"))
+    publisher.website_repo.get_by_id = lambda _: SimpleNamespace(
+        id=7, domain="cms.example.com", status="active",
+    )
+    publisher.medium_service = Mock()
+    publisher.medium_service.repo.reservation.return_value = SimpleNamespace(
+        status="planned", scheduled_at=repo.topic.target_publish_at,
+    )
+    publisher.medium_service.validate_reservation_for_publication.return_value = None
+    service = EditorialService(
+        settings=publisher.settings, website_repo=publisher.website_repo, content_repo=Mock(),
+        keyword_repo=Mock(), editorial_repo=repo, fetcher=Mock(),
+        article_publishing_service=publisher,
+    )
+    return repo, service, publisher
+
+
+@pytest.mark.parametrize("platform", ["telegraph", "wordpress", "wordpress_com", "blogger"])
+def test_approval_schedules_assigned_editorial_medium_and_only_publishes_once(platform):
+    repo, service, publisher = _planned_draft(platform)
+    reserved_at = repo.topic.target_publish_at + timedelta(minutes=10)
+    publisher.medium_service.repo.reservation.return_value.scheduled_at = reserved_at
+    saved = service.approve_article(7, 3, user_id=11)
+    assert saved.status == "scheduled"
+    job, = repo.jobs.values()
+    assert job.status == "queued" and job.requested_status == "publish"
+    assert job.available_at == reserved_at
+    assert job.result_json["approved_revision_id"] == 17
+    assert repo.records[0].scheduled_at == reserved_at
+    assert repo.records[0].publication_type == "scheduled"
+    publisher.dispatcher.assert_not_called()
+    with pytest.raises(ConflictError):
+        service.approve_article(7, 3, user_id=11)
+    assert len(repo.jobs) == 1
+
+    publisher._publish_article = Mock(return_value={
+        "status": "publish", "external_id": "test-id", "wordpress_site_id": None,
+        "published_url": "https://cms.example.com/approved-article", "response": {},
+        "scheduled_at": job.result_json["scheduled_at"],
+    })
+    # Simulate a worker reaching the reserved time. Claims in production use MySQL.
+    job.available_at = utc_now_naive()
+    assert publisher.execute_job(job.id).status == "completed"
+    assert publisher.execute_job(job.id).status == "completed"
+    publisher._publish_article.assert_called_once()
+    assert saved.status == "published"
+    assert repo.records[0].status == "published"
+
+
+def test_approved_medium_draft_edit_cancels_queued_revision_and_requires_reapproval():
+    repo, service, publisher = _planned_draft("telegraph")
+    service.approve_article(7, 3, user_id=11)
+    job, = repo.jobs.values()
+    edited = service.save_article(
+        7, 3, {"title": "Edited article", "body_html": "<p>Changed body</p>"}, user_id=11,
+    )
+    assert edited.status == "draft"
+    assert repo.records[0].status == job.status == "cancelled"
+    with pytest.raises(ConflictError):
+        publisher.retry_job(job.id)
+    repo.latest_article_revision_id.return_value = 19
+    service.approve_article(7, 3, user_id=11)
+    assert len(repo.jobs) == 2
+    assert repo.jobs[2].result_json["approved_revision_id"] == 19
+
+
+def test_planned_website_article_uses_only_configured_verified_site_and_checks_it_again():
+    repo, service, publisher = _planned_draft("wordpress", website=True)
+    saved = service.approve_article(7, 3, user_id=11)
+    assert saved.status == "scheduled"
+    job, = repo.jobs.values()
+    assert job.profile_id == repo.profile.id
+    assert job.available_at == repo.topic.target_publish_at
+    repo.get_profile_for_medium.assert_not_called()
+    assert job.result_json["website_cms"]
+    with pytest.raises(ConflictError):
+        publisher.execute_job(job.id)
+    repo.website_blog_profile_id.return_value = None
+    job.available_at = utc_now_naive()
+    assert publisher.execute_job(job.id, website_blog_id=7).status == "failed"
+    assert "destination" in job.error_message
+
+
+def test_manual_or_undated_article_approval_does_not_guess_a_destination_or_publish_time():
+    repo, service, _ = _planned_draft("wordpress", website=True)
+    repo.website_blog_profile_id.return_value = None
+    assert service.approve_article(7, 3, user_id=11).status == "approved"
+    assert not repo.jobs
+    repo, service, _ = _planned_draft("telegraph")
+    repo.topic.target_publish_at = None
+    assert service.approve_article(7, 3, user_id=11).status == "approved"
+    assert not repo.jobs
+
+
+def test_website_cms_profile_stays_website_scoped():
+    from app.repositories.editorial_repo import SQLAlchemyEditorialRepository
+
+    db = Mock()
+    profile = SQLAlchemyEditorialRepository(db).create_profile({
+        "website_id": 7, "platform": "wordpress", "name": "My own website",
+    })
+    assert profile.medium_id is None
+    db.add.assert_called_once_with(profile)
+
+
+@pytest.mark.parametrize("hours", [-2, 3])
+def test_weekly_website_blog_queues_approved_slot_including_late_approval(monkeypatch, hours):
+    from app.services.editorial import website_blog_publication as weekly
+
+    repo, service, publisher = _planned_draft("wordpress", website=True)
+    repo.db = Mock()
+    repo.topic.brief_json = {"website_blog": True}
+    repo.article.blog_generation_json = {}
+    service.settings.automation_managed_schedules = True
+    before = utc_now_naive().replace(microsecond=0)
+    slot = SimpleNamespace(
+        id=2, article_id=3, website_id=7, planned_at=before + timedelta(hours=hours),
+        scheduled_at=None, actual_published_at=None, approved_revision_id=None,
+        active_keyword_hash="test", publication_job_id=None,
+    )
+    blogs = Mock()
+    blogs.settings.return_value = SimpleNamespace(
+        publishing_profile_id=12, posts=3, frequency="weekly",
+    )
+    blogs.website.return_value = publisher.website_repo.get_by_id(7)
+    blogs.slot_for_article.return_value = slot
+    blogs.latest_revision_id.return_value = 19
+    blogs.ai_job.return_value = None
+    blogs.active_slots.return_value = [slot]
+    blogs.existing_topics.return_value = []
+    blogs.visible_publication_times.return_value = []
+    monkeypatch.setattr(weekly, "SQLAlchemyBlogGenerationRepository", lambda _db: blogs)
+    validation = Mock()
+    monkeypatch.setattr(weekly, "validate_website_blog", validation)
+    saved = service.approve_article(7, 3, user_id=11)
+    assert saved.status == "scheduled"
+    job, = repo.jobs.values()
+    assert slot.publication_job_id == job.id
+    assert job.result_json["website_blog"] is True
+    assert job.result_json["approved_revision_id"] == 19
+    assert job.available_at == slot.scheduled_at
+    if hours > 0:
+        assert slot.scheduled_at == slot.planned_at
+    else:
+        assert before <= slot.scheduled_at <= utc_now_naive()
+    validation.assert_called_once()
+    publisher.dispatcher.assert_not_called()
+    with pytest.raises(ConflictError):
+        service.approve_article(7, 3, user_id=11)
+    assert len(repo.jobs) == 1

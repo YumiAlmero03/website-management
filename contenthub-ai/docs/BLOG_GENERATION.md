@@ -103,7 +103,12 @@ drafts). All existing article generation rules remain enforced:
 ## Approval, scheduling & publishing
 
 From **Website Blogs**, preview and edit the draft, then approve it for the
-planned time or another future `Asia/Manila` time. **Approve All Eligible
+planned time or another `Asia/Manila` time. Individual approval after
+the planned time queues the post as soon as current limits and source
+checks allow. Choose a verified website profile in Blog Generation settings
+and enable **Scheduled website blog publication** in Automation. The worker
+uses the approved revision and checks the destination again when due.
+**Approve All Eligible
 Articles** approves valid drafts whose publication time is still in the future.
 Edits to approved content revoke approval and cancel any pending publication
 job. Rescheduling preserves the approved content revision. Cancelling or

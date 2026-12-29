@@ -32,6 +32,16 @@ export const SIDEBAR_MODULES: readonly NavModuleItem[] = [
     description: 'Pending and completed operational checks, error follow-ups, and shared manual or database tasks.',
   },
   {
+    id: 'notifications',
+    label: 'Notifications',
+    to: '/notifications',
+    icon: 'Bell',
+    phase: 6,
+    implemented: true,
+    section: 'overview',
+    description: 'Alerts for missing, removed, or broken backlinks discovered by automated link checks.',
+  },
+  {
     id: 'websites',
     label: 'Websites',
     to: '/websites',

@@ -81,7 +81,9 @@ class WebsiteBlogPublication:
         generation = self.repo.ai_job(website_id, article_id)
         if generation and generation.status in {"queued", "processing", "deferred"}:
             raise ConflictError("Wait for the current generation job to finish before approving.")
-        stamp = self._reserve_time(site, slot, scheduled_at or slot.scheduled_at or slot.planned_at)
+        stamp = self._reserve_time(
+            site, slot, scheduled_at or slot.scheduled_at or slot.planned_at, on_approval=True,
+        )
         validate_website_blog(
             site, article, slot, self.editorial.ai_generation_service, reference_time=stamp,
         )
@@ -121,10 +123,15 @@ class WebsiteBlogPublication:
 
     def _reserve_time(
         self, site: Website, slot: WebsiteBlogSlot, timestamp: datetime,
+        *, on_approval: bool = False,
     ) -> datetime:
         stamp = ensure_utc(timestamp).replace(tzinfo=None, microsecond=0)
-        if stamp <= utc_now_naive():
-            raise ValidationAppError("Choose a new future publication date and time.")
+        now = utc_now_naive()
+        if stamp <= now:
+            if not on_approval:
+                raise ValidationAppError("Choose a new future publication date and time.")
+            # A late approval must pass today's capacity and source checks.
+            stamp = now.replace(microsecond=0)
         config = self.repo.settings(site.id)
         start, end = frequency_period(
             as_local_date(stamp), config.frequency if config else "weekly",

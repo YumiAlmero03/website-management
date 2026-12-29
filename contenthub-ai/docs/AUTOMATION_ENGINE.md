@@ -121,8 +121,19 @@ The existing Supervisor command runs one ordinary consumer and one dedicated
 publishing consumer against the same MySQL jobs table. Each has its own
 database advisory lock, including across multiple worker processes. Approved
 scheduled articles, website blogs and social posts can run during long scans
-or generation. New publishing rules default to five-minute checks. Actual
-timing also depends on the dispatcher interval.
+or generation. Approval stores the revision and planned time in the social
+or article publishing queue. **Scheduled social publishing**, **Scheduled
+article publishing** and **Scheduled website blog publication** must be enabled
+in **Automation → Schedules** for the corresponding destinations. Verify
+that managed automation is on, the worker is available and automation is resumed.
+
+The publishing consumer checks all three queues every
+`AUTOMATION_WORKER_POLL_SECONDS` (default 5 seconds). The first poll at or
+after the saved time can dispatch the site task without waiting for the
+next recurring schedule or changing it. Future jobs are visible on the
+post or article. The site task appears in **View Execution Queue** when due.
+Busy workers, pauses, provider limits, retries and failed checks can delay
+publication. Restart the automation worker when deploying worker changes.
 
 Claims record a token, attempt, heartbeat and renewable lease. The worker
 checks the token and pause again before execution. Resource Guardian defers
@@ -182,4 +193,3 @@ See [Blog Generation](BLOG_GENERATION.md), [Medium management](MEDIUM_MANAGEMENT
 - **Task-first social generation queue:** `WeeklyPlanning.prepare()` reserves slots per unique social publishing account (`social_publishing_accounts.id` / `account_key`) and queues `weekly_plan` automation jobs in task-first order: all `backlink_post` batches across unique accounts first, then all `random_post` batches across unique accounts.
 - **Unique-account limits & round-robin distribution:** A Facebook Page connected to multiple websites receives only its single Medium posting allowance, distributed evenly across assigned websites via `distribute_account_slots()`.
 - **Scheduled publishing credential failover:** At execution time, `PublishingService.execute_job()` resolves active Page credentials via `SocialIntegrationService.resolve_publishing_credentials(publishing_account_id, website_id=...)`, automatically failing over across multiple connected OAuth accounts if one expires or is disconnected, and blocking publication if no valid authorization remains.
-- **Automatic due-article publication trigger:** The worker's `scheduled-publishing` lane also calls `dispatch_due_article_publications()` every poll interval so approved medium articles queued for a future Planned post date publish automatically within seconds once due.

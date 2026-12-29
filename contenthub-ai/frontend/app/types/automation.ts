@@ -32,6 +32,7 @@ export type AutomationKind =
   | 'manual_task_creation'
   | 'backlink_detect'
   | 'backlink_verify'
+  | 'backlink_live_check'
   | 'backlink_indexnow'
   | 'backlink_google_inspect'
   | 'backlink_index_recheck'

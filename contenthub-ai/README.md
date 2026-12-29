@@ -140,7 +140,8 @@ Automated tests mock WordPress.com requests and must never publish real articles
 ## Documentation
 
 1. [AGENTS.md](AGENTS.md) — Engineering rules & approved stack
-2. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — System components & workflows
+2. [docs/MEDIUM_RULES.md](docs/MEDIUM_RULES.md) — **Mandatory reference for all AI prompts**: complete Medium, Medium Blogs, Website Blog writing, Editorial Planner, Social, and Prompt Logging rules
+3. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — System components & workflows
 3. [docs/DATABASE.md](docs/DATABASE.md) — MySQL schema & Mermaid ERDs
 4. [docs/API.md](docs/API.md) — Phase 1, Phase 2 & Phase 2.1 REST endpoints
 5. [docs/SECURITY.md](docs/SECURITY.md) — Auth, CSRF, encryption & SSRF controls

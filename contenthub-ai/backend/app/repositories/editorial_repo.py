@@ -6,10 +6,11 @@ from typing import Any, Protocol
 from sqlalchemy import delete, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from sqlalchemy.sql.elements import ColumnElement
 
 from app.core.exceptions import ConflictError
 from app.models.base import utc_now_naive
-from app.models.blog_generation import WebsiteBlogSlot
+from app.models.blog_generation import WebsiteBlogGenerationSettings, WebsiteBlogSlot
 from app.models.content_approval import ContentApproval
 from app.models.content_keyword import ContentKeyword
 from app.models.content_source import (
@@ -47,6 +48,15 @@ from app.services.match_eligibility import (
     first_eligible_start,
     fresh_match_record,
 )
+
+
+def website_publication_filter() -> ColumnElement[bool]:
+    """The website rule owns weekly slots and approved standalone website posts."""
+    result = ArticlePublicationJob.result_json
+    return or_(
+        result["website_blog"].as_boolean().is_(True),
+        result["website_cms"].as_boolean().is_(True),
+    )
 
 
 class EditorialRepositoryProtocol(Protocol):
@@ -131,6 +141,8 @@ class EditorialRepositoryProtocol(Protocol):
         change_note: str | None = None,
         commit: bool = True,
     ) -> EditorialArticle: ...
+    def latest_article_revision_id(self, article_id: int) -> int | None: ...
+    def website_blog_profile_id(self, website_id: int) -> int | None: ...
     def list_article_revisions(self, article_id: int) -> list[EditorialArticleRevision]: ...
     def list_sources(self, article_id: int) -> list[EditorialArticleSource]: ...
     def add_source(self, data: dict[str, Any]) -> EditorialArticleSource: ...
@@ -654,6 +666,19 @@ class SQLAlchemyEditorialRepository:
             self.db.refresh(article)
         return article
 
+    def latest_article_revision_id(self, article_id: int) -> int | None:
+        self.db.flush()
+        return self.db.scalar(
+            select(EditorialArticleRevision.id)
+            .where(EditorialArticleRevision.article_id == article_id)
+            .order_by(EditorialArticleRevision.revision_number.desc())
+            .limit(1)
+        )
+
+    def website_blog_profile_id(self, website_id: int) -> int | None:
+        settings = self.db.get(WebsiteBlogGenerationSettings, website_id)
+        return settings.publishing_profile_id if settings else None
+
     def list_article_revisions(self, article_id: int) -> list[EditorialArticleRevision]:
         statement = (
             select(EditorialArticleRevision)
@@ -1034,7 +1059,8 @@ class SQLAlchemyEditorialRepository:
 
     def create_profile(self, data: dict[str, Any]) -> ArticlePublishingProfile:
         row = ArticlePublishingProfile(**data)
-        if row.medium_id is None:
+        # A CMS profile created in Website Blogs must remain scoped to that website.
+        if row.medium_id is None and row.platform == "telegraph":
             medium = MediumRepository(self.db).create_for_legacy_profile(
                 category="editorial",
                 platform_key=row.platform,
@@ -1184,7 +1210,7 @@ class SQLAlchemyEditorialRepository:
             (ArticlePublicationJob.status == "queued")
             & (ArticlePublicationJob.available_at <= now)
         )
-        website_blog = ArticlePublicationJob.result_json["website_blog"].as_boolean()
+        website_blog = website_publication_filter()
         statement = (
             select(ArticlePublicationJob)
             .join(
@@ -1207,7 +1233,7 @@ class SQLAlchemyEditorialRepository:
         if website_blog_id is None:
             statement = statement.where(
                 due, ArticlePublishingProfile.enabled.is_(True),
-                or_(website_blog.is_(None), website_blog.is_(False)),
+                ~website_blog,
             )
         else:
             if stale_before is not None:
@@ -1218,7 +1244,7 @@ class SQLAlchemyEditorialRepository:
                 )
             statement = statement.where(
                 due, ArticlePublishingProfile.website_id == website_blog_id,
-                website_blog.is_(True),
+                website_blog,
             )
         if platform:
             statement = statement.where(ArticlePublishingProfile.platform == platform)

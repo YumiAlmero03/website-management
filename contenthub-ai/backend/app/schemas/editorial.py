@@ -277,6 +277,7 @@ class EditorialTopicUpdateRequest(BaseModel):
     content_category: str | None = Field(default=None, max_length=150)
     article_type: str | None = Field(default=None, max_length=32)
     target_publish_at: datetime | None = None
+    medium_id: int | None = Field(default=None, gt=0)
     priority: Literal["low", "normal", "high", "urgent"] | None = None
     target_platform: (
         Literal["wordpress", "wordpress_com", "blogger", "hashnode", "custom", "manual"] | None

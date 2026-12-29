@@ -3,10 +3,19 @@
 ## Current Phase
 - **Active Phase:** Phase 6.1 — Medium Management, Content Sources, Docker LocalAI & Centralized Web Fetch
 - **Status:** Docker LocalAI integration and centralized Web Fetch implemented and locally verified; production aaPanel deployment remains pending administrator setup.
-- **Last Updated:** 2026-12-26
+- **Last Updated:** 2026-12-29
 - **Phase 3 Formal QA Audit:** **PASS** — see [docs/PHASE_3_VERIFICATION.md](./PHASE_3_VERIFICATION.md) (verified live Gemini `gemini-3.5-flash-lite`, live LocalAI `:8081` reasoning-model keyword refinement fix + offline fallback, isolated MySQL `8.0.45` E2E cache/draft/Resource Guardian flow, `86` backend tests + `22` Vitest tests + authenticated headless Chrome walkthrough).
 
 ## Completed Tasks
+### Planned publishing on approval (2026-12-29)
+
+- Approving a finished social draft with a planned time saves the schedule and pins the approved revision. API profiles get a publishing job and manual profiles get a reminder. Subsequent edits cancel pending work and keep the planned date available for reapproval. Topic approval still controls draft generation.
+- Medium Blogs queue the approved revision on the assigned, enabled editorial account. Weekly website blogs and dated Blog Planner articles use the website's selected, verified CMS profile. A CMS profile created without a medium stays website-scoped. Existing assignments are unchanged. Undated drafts and manual publishing retain separate controls.
+- The dedicated publishing worker checks all three MySQL queues every poll. Due tasks respect the matching automation rule, emergency pause, retry delays, posting limits and revision checks. Individual overdue approvals can publish on the next eligible poll. No new schema migration is needed for this feature.
+- Telegraph setup now distinguishes account creation from connection testing. MySQL schema and account problems have specific messages. API database logs record the route template, exception type and numeric error code without database values. The existing duplicate-name and account recovery tests passed.
+- Verified the production Nuxt build locally with a signed-in Chrome session and an in-memory sample draft. Approval moved the post to Scheduled at its saved time. API health, unauthenticated access protection and the login page passed. The separate notification and task counters returned 503 without MySQL. A simulated Facebook worker test confirmed one send across two executions. No live account, post or deployment was used.
+- Ruff, 615 backend tests, 111 frontend tests, Nuxt type checking and the production build passed. The isolated MySQL URL was unset, so 33 integration tests skipped. Alembic reports one head at `20261226_0043` and generated SQL for that revision. Full offline SQL generation still stops at the existing database read in `20261127_0003`.
+
 ### Facebook Pages in multiple business portfolios (2026-12-26)
 
 - In **Connected Accounts → Connect OAuth**, **Include business portfolios** requests the optional `business_management` permission. Existing connections need a new Facebook authorization to grant it. The picker merges direct Pages with Pages owned by or shared with each authorized portfolio, follows pagination, and lists each Page ID once. Portfolio names, search and filtering help identify the Page. A warning indicates incomplete results.

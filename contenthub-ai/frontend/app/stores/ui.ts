@@ -8,6 +8,7 @@ import type {
   WebsiteListResponse,
 } from '~/types/api'
 import type { AdminTaskStatsResponse } from '~/types/tasks'
+import type { NotificationStatsResponse } from '~/types/notifications'
 
 export const useUiStore = defineStore('ui', () => {
   const sidebarCollapsed = ref(false)
@@ -19,6 +20,7 @@ export const useUiStore = defineStore('ui', () => {
   const categoriesCatalog = ref<WebsiteCategory[]>([])
   const pendingApprovalsCount = ref<number>(0)
   const pendingTasksCount = ref<number>(0)
+  const unreadNotificationsCount = ref<number>(0)
   const filtersLoaded = ref(false)
 
   function toggleSidebar() {
@@ -44,6 +46,22 @@ export const useUiStore = defineStore('ui', () => {
 
   function setPendingTasksCount(count: number) {
     pendingTasksCount.value = Math.max(0, count)
+  }
+
+  function setUnreadNotificationsCount(count: number) {
+    unreadNotificationsCount.value = Math.max(0, count)
+  }
+
+  async function refreshUnreadNotificationsCount() {
+    try {
+      const stats = await $fetch<NotificationStatsResponse>('/api/v1/notifications/stats', {
+        credentials: 'include',
+      })
+      unreadNotificationsCount.value = stats.unread_count || 0
+    }
+    catch {
+      // Ignore if unauthenticated yet.
+    }
   }
 
   async function refreshPendingTasksCount() {
@@ -73,7 +91,7 @@ export const useUiStore = defineStore('ui', () => {
 
   async function refreshGlobalSelectors() {
     try {
-      const [sitesRes, catsRes, appStats, taskStats] = await Promise.all([
+      const [sitesRes, catsRes, appStats, taskStats, notifStats] = await Promise.all([
         $fetch<WebsiteListResponse>('/api/v1/websites', {
           credentials: 'include',
           query: { page: 1, page_size: 100 },
@@ -89,6 +107,9 @@ export const useUiStore = defineStore('ui', () => {
         $fetch<AdminTaskStatsResponse>('/api/v1/tasks/stats', {
           credentials: 'include',
         }).catch(() => null),
+        $fetch<NotificationStatsResponse>('/api/v1/notifications/stats', {
+          credentials: 'include',
+        }).catch(() => null),
       ])
       websitesCatalog.value = sitesRes.items
       categoriesCatalog.value = catsRes.items
@@ -97,6 +118,9 @@ export const useUiStore = defineStore('ui', () => {
       }
       if (taskStats) {
         pendingTasksCount.value = taskStats.pending_count || 0
+      }
+      if (notifStats) {
+        unreadNotificationsCount.value = notifStats.unread_count || 0
       }
       if (
         selectedWebsiteId.value !== null
@@ -120,6 +144,7 @@ export const useUiStore = defineStore('ui', () => {
     categoriesCatalog,
     pendingApprovalsCount,
     pendingTasksCount,
+    unreadNotificationsCount,
     filtersLoaded,
     toggleSidebar,
     setMobileSidebarOpen,
@@ -127,8 +152,10 @@ export const useUiStore = defineStore('ui', () => {
     setWebsiteFilter,
     setPendingApprovalsCount,
     setPendingTasksCount,
+    setUnreadNotificationsCount,
     refreshPendingApprovalsCount,
     refreshPendingTasksCount,
+    refreshUnreadNotificationsCount,
     refreshGlobalSelectors,
   }
 })

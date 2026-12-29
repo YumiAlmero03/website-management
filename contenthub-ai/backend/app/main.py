@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from pymysql.constants import ER
 from sqlalchemy.exc import DataError, IntegrityError, SQLAlchemyError
 
 from app.cli import (
@@ -19,7 +20,7 @@ from app.cli import (
 )
 from app.config import Settings, get_settings
 from app.core.exceptions import AppError
-from app.core.logging import configure_logging, get_logger, redact_text
+from app.core.logging import configure_logging, get_logger
 from app.database import reset_engine
 from app.routers import (
     ai,
@@ -39,6 +40,7 @@ from app.routers import (
     logs,
     media,
     mediums,
+    notifications,
     publishing,
     scans,
     seo,
@@ -358,13 +360,16 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
 
     @app.exception_handler(SQLAlchemyError)
     async def sqlalchemy_error_handler(request: Request, exc: SQLAlchemyError) -> JSONResponse:
-        raw_detail = str(getattr(exc, "orig", exc))
+        # Database messages may contain bound credentials or the value of a duplicate key.
+        args = getattr(getattr(exc, "orig", None), "args", ())
+        errno = args[0] if args and isinstance(args[0], int) else None
+        route = getattr(request.scope.get("route"), "path", "unknown")
         logger.error(
-            "Database operation failed on %s %s (%s): %s",
+            "Database operation failed on %s %s (%s, MySQL %s)",
             request.method,
-            request.url.path,
+            route,
             type(exc).__name__,
-            redact_text(raw_detail)[:400],
+            errno or "unknown",
         )
         if isinstance(exc, IntegrityError):
             return JSONResponse(
@@ -387,16 +392,20 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                     "code": "DATABASE_DATA_ERROR",
                 },
             )
-        return JSONResponse(
-            status_code=503,
-            content={
-                "detail": (
-                    "Database is currently unavailable. "
-                    "Verify MySQL configuration and run Alembic migrations."
-                ),
-                "code": "DATABASE_UNAVAILABLE",
-            },
-        )
+        code = "DATABASE_UNAVAILABLE"
+        detail = "Database is currently unavailable. Check MySQL connectivity and the API log."
+        if errno in {ER.BAD_FIELD_ERROR, ER.NO_SUCH_TABLE}:
+            code = "DATABASE_SCHEMA_MISMATCH"
+            detail = (
+                "MySQL could not find a required table or column. Check the selected database "
+                "and compare Alembic current with heads in the deployed backend."
+            )
+        elif errno in {ER.DBACCESS_DENIED_ERROR, ER.ACCESS_DENIED_ERROR, ER.BAD_DB_ERROR}:
+            code = "DATABASE_CONFIGURATION_ERROR"
+            detail = "Check the API's configured MySQL database, account and permissions."
+        if request.url.path.endswith("/telegraph/create-account"):
+            detail += " Reopen the medium and check its Telegraph status before creating again."
+        return JSONResponse(status_code=503, content={"detail": detail, "code": code})
 
     api_prefix = "/api/v1"
     app.include_router(cron.router, prefix=api_prefix)
@@ -414,6 +423,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     app.include_router(content_sources.router, prefix=api_prefix)
     app.include_router(media.router, prefix=api_prefix)
     app.include_router(mediums.router, prefix=api_prefix)
+    app.include_router(notifications.router, prefix=api_prefix)
     app.include_router(social_integrations.router, prefix=api_prefix)
     app.include_router(social_profiles.router, prefix=api_prefix)
     app.include_router(ai.router, prefix=api_prefix)

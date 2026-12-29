@@ -7,6 +7,7 @@ describe('sidebar navigation catalog', () => {
     expect(labels).toEqual([
       'Dashboard',
       'Tasks',
+      'Notifications',
       'Websites',
       'Content Library',
       'Content Sources',

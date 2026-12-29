@@ -8,6 +8,7 @@ from fastapi import APIRouter, Body, Depends, Query, Request, status
 from app.core.dependencies import (
     extract_client_ip,
     get_ai_generation_service,
+    get_publishing_service,
     get_social_image_generation_service,
     get_social_post_service,
     require_admin,
@@ -26,6 +27,7 @@ from app.schemas.social_post import (
 from app.services.ai.generation_service import AiGenerationService
 from app.services.auth_service import AuthenticatedSession
 from app.services.media_service import MediaService
+from app.services.publishing_service import PublishingService
 from app.services.social_image_generation_service import SocialImageGenerationService
 from app.services.social_post_service import SocialPostService
 
@@ -123,9 +125,10 @@ def approve_social_post(
     request: Request,
     admin: Annotated[AuthenticatedSession, Depends(require_csrf)],
     service: Annotated[SocialPostService, Depends(get_social_post_service)],
+    publisher: Annotated[PublishingService, Depends(get_publishing_service)],
 ) -> SocialPostResponse:
     return service.approve_post(
-        post_id, user_id=admin.user.id, ip_address=extract_client_ip(request)
+        post_id, user_id=admin.user.id, ip_address=extract_client_ip(request), publisher=publisher,
     )
 
 

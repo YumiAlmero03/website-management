@@ -11,6 +11,21 @@ export interface ScopedProfileLike {
   platform: string
   medium_id: number | null
   enabled: boolean
+  name?: string
+}
+
+export interface SelectablePostingMediumLike {
+  id: number
+  account_name: string
+  platform_name: string
+  is_active?: boolean
+  is_archived?: boolean
+}
+
+export interface SelectablePostingMediumOption {
+  label: string
+  value: number
+  ready: boolean
 }
 
 export function normalizeArticleScope(value: unknown): ArticleScope | null {
@@ -101,4 +116,42 @@ export function filterPublishingProfilesForArticle<T extends ScopedProfileLike>(
     return mediumProfiles.filter(profile => profile.medium_id === articleMediumId)
   }
   return mediumProfiles
+}
+
+export function buildSelectablePostingMediums(
+  mediums: readonly SelectablePostingMediumLike[],
+  profiles: readonly ScopedProfileLike[],
+): SelectablePostingMediumOption[] {
+  const enabledProfileByMedium = new Map<number, ScopedProfileLike>()
+  for (const profile of profiles) {
+    if (profile.enabled && profile.medium_id != null && !enabledProfileByMedium.has(profile.medium_id)) {
+      enabledProfileByMedium.set(profile.medium_id, profile)
+    }
+  }
+
+  const optionsById = new Map<number, SelectablePostingMediumOption>()
+  for (const medium of mediums) {
+    if (medium.is_archived || medium.is_active === false) continue
+    const ready = enabledProfileByMedium.has(medium.id)
+    optionsById.set(medium.id, {
+      label: `${medium.account_name} · ${medium.platform_name} (${ready ? 'Ready' : 'Setup needed'})`,
+      value: medium.id,
+      ready,
+    })
+  }
+
+  for (const [mediumId, profile] of enabledProfileByMedium.entries()) {
+    if (optionsById.has(mediumId)) continue
+    const labelBase = profile.name?.trim() || `Medium #${mediumId}`
+    optionsById.set(mediumId, {
+      label: `${labelBase} · ${profile.platform} (Ready)`,
+      value: mediumId,
+      ready: true,
+    })
+  }
+
+  return Array.from(optionsById.values()).sort((a, b) => {
+    if (a.ready !== b.ready) return a.ready ? -1 : 1
+    return a.label.localeCompare(b.label)
+  })
 }

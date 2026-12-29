@@ -190,6 +190,11 @@ HANDLER_CATALOG = {
         "Backlink accessibility verification",
         "Inspect HTTP accessibility, robots directives, and backlink presence.",
     ),
+    "backlink_live_check": HandlerDefinition(
+        "Backlink link existence check",
+        "Recheck all saved backlinks to verify the pages and links still exist, and log "
+        "Notifications for any missing or removed backlinks.",
+    ),
     "backlink_indexnow": HandlerDefinition(
         "Eligible IndexNow submission",
         "Submit new or materially updated verified-host URLs to IndexNow.",
@@ -534,7 +539,10 @@ class HandlerRegistry:
                 medium_id=medium_id,
                 plans=results,
             )
-        return self.execute(job.kind, job.website_id or params["owner_id"], run_id=job.id)
+        return self.execute(
+            job.kind, job.website_id or params["owner_id"], run_id=job.id,
+            due_only=bool(params.get("due_only")),
+        )
 
     def dry_run(self, kind: str, website_id: int) -> dict[str, Any]:
         dependency = self.readiness(kind, website_id)
@@ -546,7 +554,9 @@ class HandlerRegistry:
             dependency=dependency,
         )
 
-    def execute(self, kind: str, website_id: int, *, run_id: int) -> dict[str, Any]:
+    def execute(
+        self, kind: str, website_id: int, *, run_id: int, due_only: bool = False,
+    ) -> dict[str, Any]:
         dependency = self.readiness(kind, website_id)
         if not dependency["ready"]:
             raise HandlerError(dependency["reason"])
@@ -573,7 +583,7 @@ class HandlerRegistry:
             if kind == "article_generate":
                 return self._article_generate(site, run_id)
             if kind == "article_publish":
-                return self._article_publish(site)
+                return self._article_publish(site, due_only=due_only)
             if kind == "website_blog_prepare":
                 return self._website_blog_prepare(site, run_id)
             if kind == "website_blog_publish":
@@ -605,6 +615,8 @@ class HandlerRegistry:
                 return result
             if kind in MEDIUM_KINDS:
                 return self._medium_work(kind, site)
+            if kind == "backlink_live_check":
+                return self._backlink_live_check(site)
             if kind in _BACKLINK_INDEXING_JOBS:
                 return self._backlink_indexing_work(kind, site)
         except ConflictError as exc:
@@ -1384,52 +1396,54 @@ class HandlerRegistry:
             failed=sum(job.status in {"failed", "verification_required"} for job in jobs),
         )
 
-    def _article_publish(self, site: Website) -> dict[str, Any]:
+    def _article_publish(self, site: Website, *, due_only: bool = False) -> dict[str, Any]:
         from app.cli import _build_article_publishing_service
 
         editorial_repo = SQLAlchemyEditorialRepository(self.db)
         pub_service = _build_article_publishing_service(self.db, self.settings)
-        pub_service.sync_wordpress_com_publications(website_id=site.id)
-        articles = editorial_repo.list_articles(site.id, limit=50)
         queued_now = 0
-        for article in articles:
-            if article.status != "approved" or not (article.body_html or "").strip():
-                continue
-            topic = (
-                editorial_repo.get_topic(site.id, article.topic_id)
-                if getattr(article, "topic_id", None)
-                else None
-            )
-            medium_id = getattr(topic, "medium_id", None) if topic else None
-            if not medium_id:
-                continue
-            profile = editorial_repo.get_profile_for_medium(medium_id)
-            if (
-                profile is None
-                or profile.platform != "telegraph"
-                or not profile.enabled
-                or profile.connection_status != "connected"
-                or not bool(getattr(profile, "auto_publish_enabled", False))
-            ):
-                continue
-            if editorial_repo.has_active_publication_job(article.id, profile.id):
-                continue
-            if any(
-                row.profile_id == profile.id and row.status == "published"
-                for row in editorial_repo.list_publication_records(article.id)
-            ):
-                continue
-            scheduled_at = topic.target_publish_at or utc_now_naive()
-            with contextlib.suppress(ConflictError, ValidationAppError):
-                pub_service.enqueue_publication(
-                    site.id,
-                    article.id,
-                    profile.id,
-                    requested_status="publish",
-                    available_at=scheduled_at,
-                    dispatch=False,
+        if not due_only:
+            # Periodic reconciliation can involve provider requests and a full draft scan.
+            pub_service.sync_wordpress_com_publications(website_id=site.id)
+            articles = editorial_repo.list_articles(site.id, limit=50)
+            for article in articles:
+                if article.status != "approved" or not (article.body_html or "").strip():
+                    continue
+                topic = (
+                    editorial_repo.get_topic(site.id, article.topic_id)
+                    if getattr(article, "topic_id", None)
+                    else None
                 )
-                queued_now += 1
+                medium_id = getattr(topic, "medium_id", None) if topic else None
+                if not medium_id:
+                    continue
+                profile = editorial_repo.get_profile_for_medium(medium_id)
+                if (
+                    profile is None
+                    or profile.platform != "telegraph"
+                    or not profile.enabled
+                    or profile.connection_status != "connected"
+                    or not bool(getattr(profile, "auto_publish_enabled", False))
+                ):
+                    continue
+                if editorial_repo.has_active_publication_job(article.id, profile.id):
+                    continue
+                if any(
+                    row.profile_id == profile.id and row.status == "published"
+                    for row in editorial_repo.list_publication_records(article.id)
+                ):
+                    continue
+                scheduled_at = topic.target_publish_at or utc_now_naive()
+                with contextlib.suppress(ConflictError, ValidationAppError):
+                    pub_service.enqueue_publication(
+                        site.id,
+                        article.id,
+                        profile.id,
+                        requested_status="publish",
+                        available_at=scheduled_at,
+                        dispatch=False,
+                    )
+                    queued_now += 1
         jobs = [
             pub_service.execute_job(row.id)
             for row in editorial_repo.list_due_publication_jobs(limit=10, website_id=site.id)
@@ -1457,6 +1471,34 @@ class HandlerRegistry:
             processed=1,
             succeeded=1,
             activity=summary.model_dump(mode="json"),
+        )
+
+    def _backlink_live_check(self, site: Website) -> dict[str, Any]:
+        from app.services.notification_service import NotificationService
+
+        service = NotificationService(db=self.db, settings=self.settings)
+        summary = service.check_backlinks_for_website(
+            site.id,
+            sync_first=True,
+            max_records=200,
+        )
+        return _result(
+            f"Checked {summary.checked} backlink(s) for {site.name}: "
+            f"{summary.verified} live, {summary.missing} missing/broken "
+            f"({summary.notifications_opened} new alert(s), "
+            f"{summary.notifications_resolved} resolved).",
+            processed=summary.checked,
+            succeeded=summary.checked,
+            failed=0,
+            api_calls=summary.checked,
+            checked=summary.checked,
+            verified=summary.verified,
+            missing=summary.missing,
+            removed=summary.removed,
+            not_found=summary.not_found,
+            inaccessible=summary.inaccessible,
+            notifications_opened=summary.notifications_opened,
+            notifications_resolved=summary.notifications_resolved,
         )
 
     def _backlink_indexing_work(self, kind: str, site: Website) -> dict[str, Any]:

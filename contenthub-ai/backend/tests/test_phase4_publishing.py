@@ -4,9 +4,11 @@ import hashlib
 import io
 from datetime import timedelta
 from typing import Any
+from unittest.mock import Mock
 from urllib.parse import unquote
 
 import httpx
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from PIL import Image
@@ -452,6 +454,109 @@ def test_preflight_approval_gates_material_edit_invalidation_and_utm(
     assert "utm_source=facebook" in (edited["target_url_with_utm"] or "")
     assert "utm_campaign=launch_q4" in (edited["target_url_with_utm"] or "")
     assert memory_repos["publishing"].list_active_schedules_for_post(post.id) == []
+
+
+@pytest.mark.parametrize("method", ["api", "manual"])
+def test_social_approval_schedules_planned_time_once_and_reapproval_pins_new_revision(
+    auth_client: tuple[TestClient, str], memory_repos: dict[str, Any], method: str,
+) -> None:
+    client, csrf = auth_client
+    site = _create_website(client, csrf)
+    profile = _create_connected_profile(
+        client, csrf, memory_repos, site["id"], platform_key="facebook",
+        profile_name="Planned publishing", publishing_method=method,
+    )
+    _, post = _seed_post_with_approvals(
+        memory_repos, website_id=site["id"], profile=profile, draft_status="pending_review",
+    )
+    memory_repos["social_profiles"].get_by_id(profile["id"]).medium_id = 7
+    repo = memory_repos["publishing"]
+    if method == "api":
+        repo.get_connection_by_profile_id(profile["id"]).connection_status = "connected"
+    planned = (utc_now_naive() + timedelta(hours=4)).replace(microsecond=0)
+    post.scheduled_for = planned
+    post.display_timezone = "Asia/Manila"
+    path = f"/api/v1/social-posts/{post.id}"
+    headers = {"X-CSRF-Token": csrf}
+    response = client.post(f"{path}/approve", headers=headers)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["status"] == "approved"
+    assert result["publishing_status"] == "scheduled"
+    assert client.post(f"{path}/approve", headers=headers).status_code == 200
+    schedules = repo.list_active_schedules_for_post(post.id)
+    assert len(schedules) == 1 and schedules[0].scheduled_at == planned
+    assert schedules[0].approved_revision_id == result["approved_revision_id"]
+    assert not repo.list_due_jobs(now=planned - timedelta(seconds=1))
+    if method == "manual":
+        assert not repo.list_due_jobs(now=planned)
+        assert not repo.get_active_job_for_post(post.id)
+        return
+    job, = repo.list_due_jobs(now=planned)
+    assert job.approved_revision_id == result["approved_revision_id"]
+    assert job.scheduled_at == job.available_at == planned
+    assert job.publishing_schedule_id == schedules[0].id
+    edited = client.patch(path, headers=headers, json={"caption": "A reviewed change."})
+    assert edited.status_code == 200
+    assert job.status == "cancelled"
+    assert post.scheduled_for == planned
+    assert not repo.list_due_jobs(now=planned)
+    again = client.post(f"{path}/approve", headers=headers)
+    assert again.status_code == 200, again.text
+    replacement, = repo.list_due_jobs(now=planned)
+    assert replacement.approved_revision_id != job.approved_revision_id
+    assert replacement.approved_revision_id == again.json()["approved_revision_id"]
+    response = client.put(f"{path}/media", headers=headers, json={"attachments": []})
+    assert response.status_code == 200, response.text
+    assert replacement.status == "cancelled"
+    assert not repo.list_active_schedules_for_post(post.id)
+    assert post.status == "pending_review" and post.scheduled_for == planned
+
+
+def test_late_social_approval_is_due_immediately_and_requires_verified_connection(
+    auth_client: tuple[TestClient, str], memory_repos: dict[str, Any],
+    test_settings: Settings, db_diagnostic_ok: Any,
+) -> None:
+    client, csrf = auth_client
+    site = _create_website(client, csrf)
+    profile = _create_connected_profile(
+        client, csrf, memory_repos, site["id"], platform_key="facebook", profile_name="Overdue",
+    )
+    _, post = _seed_post_with_approvals(
+        memory_repos, website_id=site["id"], profile=profile, draft_status="pending_review",
+    )
+    repo = memory_repos["publishing"]
+    conn = repo.get_connection_by_profile_id(profile["id"])
+    conn.connection_status = "configured"
+    post.scheduled_for = utc_now_naive() - timedelta(days=1)
+    path = f"/api/v1/social-posts/{post.id}/approve"
+    headers = {"X-CSRF-Token": csrf}
+    assert client.post(path, headers=headers).status_code == 422
+    assert not repo.get_active_job_for_post(post.id)
+    assert not repo.list_active_schedules_for_post(post.id)
+    conn.connection_status = "connected"
+    assert client.post(path, headers=headers).status_code == 200
+    job, = repo.list_due_jobs()
+    assert job.social_post_id == post.id and job.status == "queued"
+    calls = []
+
+    def provider(request: httpx.Request) -> httpx.Response:
+        if request.url.params.get("fields") == "access_token":
+            return httpx.Response(200, json={"access_token": "fake-page-token"})
+        if request.method == "POST":
+            calls.append(request.url.path)
+        return _ok_fb_handler(request)
+
+    health = Mock()
+    health.get_system_resources.return_value.guardian_status = "normal"
+    worker = _build_pub_service(
+        test_settings=test_settings, memory_repos=memory_repos, db_diagnostic_ok=db_diagnostic_ok,
+        transport=httpx.MockTransport(provider), health_service=health,
+    )
+    for _ in range(2):
+        result = worker.execute_job(job.id, automation_website_id=site["id"])
+        assert result.status == "published", result.error_message
+    assert len(calls) == 1 and calls[0].endswith("/feed")
 
 
 def test_pillow_media_preparation_preserving_original_and_scoped_public_media(

@@ -295,8 +295,9 @@ def test_managed_social_publishing_rejects_wrong_site_and_changed_revision() -> 
     service._prepare_media_inputs.assert_not_called()
 
 
-def test_dispatch_due_article_publications_enqueues_without_waiting_for_daily_rule(
-    test_settings: Settings,
+@pytest.mark.parametrize("kind", ["social_publish", "article_publish", "website_blog_publish"])
+def test_dispatch_due_publications_enqueues_without_waiting_for_daily_rule(
+    test_settings: Settings, kind: str,
 ) -> None:
     from app.models.automation import AutomationRule
 
@@ -305,18 +306,18 @@ def test_dispatch_due_article_publications_enqueues_without_waiting_for_daily_ru
     repo = Mock()
     service.repo = repo
 
-    # Fast lock-free path when no queued article is due yet.
-    repo.article_publish_due_websites.return_value = []
-    assert service.dispatch_due_article_publications() == 0
+    # Fast lock-free path when no queued post is due yet.
+    repo.due_publication_targets.return_value = []
+    assert service.dispatch_due_publications() == 0
     repo.control.assert_not_called()
 
-    # When a queued article hits its planned post date, enqueue article_publish immediately
+    # When a queued post hits its planned post date, enqueue its handler immediately
     # without disturbing the daily rule's next_run_at.
     tomorrow = datetime(2026, 12, 27, 1, 0)
     rule = AutomationRule(
         id=18,
-        kind="article_publish",
-        global_kind="article_publish",
+        kind=kind,
+        global_kind=kind,
         enabled=True,
         frequency="daily",
         time="09:00",
@@ -325,28 +326,63 @@ def test_dispatch_due_article_publications_enqueues_without_waiting_for_daily_ru
         next_run_at=tomorrow,
         review_reason=None,
     )
-    repo.article_publish_due_websites.return_value = [2]
+    repo.due_publication_targets.return_value = [(kind, 2)]
     repo.control.return_value.paused = False
     repo.rule.return_value = rule
     repo.active_job.return_value = None
-    repo.recent_article_publish_failure.return_value = False
+    repo.recent_publish_failure.return_value = False
 
-    assert service.dispatch_due_article_publications() == 1
+    assert service.dispatch_due_publications() == 1
     repo.add_job.assert_called_once()
     enqueued_job = repo.add_job.call_args.args[0]
-    assert enqueued_job.kind == "article_publish"
+    assert enqueued_job.kind == kind
     assert enqueued_job.website_id == 2
+    assert enqueued_job.parameters == {"due_only": True}
     assert rule.next_run_at == tomorrow
     repo.db.commit.assert_called_once()
 
-    # Cooldown prevents tight re-enqueue loops after a recent failure/skip.
     repo.add_job.reset_mock()
-    repo.recent_article_publish_failure.return_value = True
-    assert service.dispatch_due_article_publications() == 0
+    repo.active_job.return_value = enqueued_job
+    assert service.dispatch_due_publications() == 0
+    repo.active_job.return_value = None
+    rule.enabled = False
+    assert service.dispatch_due_publications() == 0
+    rule.enabled = True
+    rule.review_reason = "Needs verification"
+    assert service.dispatch_due_publications() == 0
+    rule.review_reason = None
     repo.add_job.assert_not_called()
 
-    # Emergency pause blocks due-article dispatch.
-    repo.recent_article_publish_failure.return_value = False
-    repo.control.return_value.paused = True
-    assert service.dispatch_due_article_publications() == 0
+    # Cooldown prevents tight re-enqueue loops after a recent failure/skip.
+    repo.add_job.reset_mock()
+    repo.recent_publish_failure.return_value = True
+    assert service.dispatch_due_publications() == 0
     repo.add_job.assert_not_called()
+
+    # Emergency pause blocks due post dispatch.
+    repo.recent_publish_failure.return_value = False
+    repo.control.return_value.paused = True
+    assert service.dispatch_due_publications() == 0
+    repo.add_job.assert_not_called()
+
+
+def test_due_poll_uses_mysql_schedules_and_retry_times_without_loading_content():
+    from sqlalchemy.dialects import mysql
+
+    from app.repositories.automation_repo import AutomationRepository
+
+    db = Mock()
+    db.execute.return_value.tuples.return_value = [("social_publish", 1), ("article_publish", 2)]
+    now = datetime(2026, 12, 29, 3, 0)
+    targets = AutomationRepository(db).due_publication_targets(
+        now, stale_before=now - timedelta(minutes=10),
+    )
+    assert targets == [("social_publish", 1), ("article_publish", 2)]
+    stmt = db.execute.call_args.args[0]
+    sql = str(stmt.compile(dialect=mysql.dialect(), compile_kwargs={"literal_binds": True}))
+    assert "UNION ALL" in sql
+    assert "publishing_jobs.next_retry_at" in sql
+    assert "publishing_jobs.scheduled_at <=" in sql
+    assert "article_publication_jobs.available_at <=" in sql
+    assert "website_blog_publish" in sql and "website_cms" in sql
+    assert "encrypted_credentials" not in sql and "body_html" not in sql

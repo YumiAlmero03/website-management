@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   articleRouteForScope,
+  buildSelectablePostingMediums,
   canUseEditorialArticleAiImages,
   filterPublishingProfilesForArticle,
   normalizeArticleScope,
@@ -96,5 +97,25 @@ describe('articleScope helpers', () => {
       articleMediumId: null,
       editorialMediumIds: [10],
     })).toBe(false)
+  })
+
+  it('builds selectable posting mediums sorted with ready profiles first', () => {
+    const mediums = [
+      { id: 10, account_name: 'Alpha Blog', platform_name: 'WordPress.com', is_active: true, is_archived: false },
+      { id: 20, account_name: 'Raze Telegraph', platform_name: 'Telegraph', is_active: true, is_archived: false },
+      { id: 30, account_name: 'Archived Medium', platform_name: 'Telegraph', is_active: false, is_archived: true },
+    ]
+    const profiles = [
+      { id: 1, platform: 'wordpress', medium_id: null, enabled: true, name: 'Site WP' },
+      { id: 2, platform: 'telegraph', medium_id: 20, enabled: true, name: 'Raze Telegraph' },
+      { id: 3, platform: 'wordpress_com', medium_id: 10, enabled: false, name: 'Alpha Blog' },
+      { id: 4, platform: 'wordpress_com', medium_id: 40, enabled: true, name: 'Extra Ready WP' },
+    ]
+
+    expect(buildSelectablePostingMediums(mediums, profiles)).toEqual([
+      { label: 'Extra Ready WP · wordpress_com (Ready)', value: 40, ready: true },
+      { label: 'Raze Telegraph · Telegraph (Ready)', value: 20, ready: true },
+      { label: 'Alpha Blog · WordPress.com (Setup needed)', value: 10, ready: false },
+    ])
   })
 })

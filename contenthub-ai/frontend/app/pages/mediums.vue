@@ -240,7 +240,11 @@ async function runTelegraphAction(action: 'create-account' | 'test', mediumId: n
   catch (err) {
     const msg = extractErrorMessage(err, 'Telegraph request failed.')
     if (editorOpen.value) saveError.value = msg
-    toast.add({ title: 'Telegraph check failed', description: msg, color: 'error' })
+    toast.add({
+      title: action === 'create-account' ? 'Could not set up Telegraph account' : 'Telegraph connection test failed',
+      description: msg,
+      color: 'error',
+    })
   }
   finally {
     telegraphBusy.value = false

@@ -433,3 +433,95 @@ def test_sqlalchemy_error_handler_distinguishes_integrity_conflicts() -> None:
     )
     assert unavailable_resp.status_code == 503
     assert json.loads(unavailable_resp.body)["code"] == "DATABASE_UNAVAILABLE"
+
+    for errno, expected in [
+        (1054, "DATABASE_SCHEMA_MISMATCH"),
+        (1146, "DATABASE_SCHEMA_MISMATCH"),
+        (1045, "DATABASE_CONFIGURATION_ERROR"),
+    ]:
+        response = asyncio.run(handler(req, OperationalError(
+            "SELECT ...", {}, Exception(errno, "private database values"),
+        )))
+        body = json.loads(response.body)
+        assert body["code"] == expected
+        assert "Reopen the medium" in body["detail"]
+        assert "private database values" not in body["detail"]
+
+
+def test_editorial_topic_can_reassign_posting_medium_when_unpublished() -> None:
+    from types import SimpleNamespace
+
+    from app.services.editorial.editorial_service import EditorialService
+
+    topic = SimpleNamespace(
+        id=44,
+        website_id=7,
+        plan_id=1,
+        medium_id=10,
+        reservation_id=501,
+        post_type="backlink_post",
+        content_source_id=None,
+        source_item_id=None,
+        title="Best Slots Guide",
+        focus_keyphrase="best slots guide",
+        target_publish_at=utc_now_naive() + timedelta(days=1),
+        target_url="https://example.com/slots",
+        target_platform="manual",
+        brief_json={},
+        status="planned",
+    )
+    article = SimpleNamespace(id=88, status="approved")
+
+    reassigned_calls: list[dict] = []
+
+    class _FakeMediums:
+        def validate_assignment(self, medium_id: int, website_id: int, expected_category=None):
+            assert medium_id == 20 and website_id == 7 and expected_category == "editorial"
+
+        def get_medium(self, medium_id: int):
+            return SimpleNamespace(id=medium_id, platform_key="telegraph")
+
+        def reassign_reservation_medium(self, **kwargs):
+            reassigned_calls.append(kwargs)
+            return SimpleNamespace(
+                id=902,
+                medium_id=kwargs["new_medium_id"],
+                post_type="backlink_post",
+                scheduled_at=kwargs["scheduled_at"],
+            )
+
+    class _FakeRepo:
+        def get_topic(self, website_id: int, topic_id: int, *, for_update: bool = False):
+            return topic if (website_id == 7 and topic_id == 44) else None
+
+        def get_article_for_topic(self, website_id: int, topic_id: int):
+            return article
+
+        def list_publication_records(self, article_id: int):
+            return []
+
+        def list_publication_jobs_for_article(self, article_id: int):
+            return []
+
+        def update_topic(self, row, updates: dict):
+            for key, value in updates.items():
+                setattr(row, key, value)
+            return row
+
+    service = EditorialService.__new__(EditorialService)
+    service.editorial_repo = _FakeRepo()  # type: ignore[assignment]
+    service.medium_service = _FakeMediums()  # type: ignore[assignment]
+    service.ai_generation_service = None
+
+    updated = service.update_topic(7, 44, {"medium_id": 20})
+    assert updated.medium_id == 20
+    assert updated.reservation_id == 902
+    assert updated.target_platform == "telegraph"
+    assert len(reassigned_calls) == 1
+    assert reassigned_calls[0]["old_medium_id"] == 10
+    assert reassigned_calls[0]["new_medium_id"] == 20
+
+    # Published article blocks medium reassignment
+    article.status = "published"
+    with pytest.raises(ConflictError, match="already published"):
+        service.update_topic(7, 44, {"medium_id": 21})
